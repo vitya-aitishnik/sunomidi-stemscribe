@@ -1,0 +1,118 @@
+# stemscribe
+
+mp3/wav → стемы → MIDI на каждый стем + `meta.json` с BPM, сеткой долей, размером и тональностью.
+
+Windows-приложение для локальной работы: без облака, без загрузки треков куда-либо.
+Ядро — Python + PyTorch, GUI — PySide6. Полный план и обоснования решений: [PLAN.md](PLAN.md).
+
+Главная ценность не в «ещё одном audio-to-MIDI», а в **честной velocity** и в **отсутствии лишних нот**:
+velocity считается по энергии в момент атаки в полосе инструмента и калибруется по перцентилям песни,
+а дубли между стемами и гармонические призраки отбрасываются с записанной причиной.
+
+## Статус
+
+| Этап | Что делает | Состояние |
+|---|---|---|
+| M0 | каркас: пакет, CLI, конфиг, тесты | ✅ готово |
+| M1 | разделение микса (demucs) | ⬜ заглушка |
+| M2 | BPM, сетка, downbeats, тональность | ⬜ заглушка |
+| M3 | барабаны → MIDI | ⬜ заглушка |
+| M4 | мелодические стемы → MIDI | ⬜ заглушка |
+| M5 | velocity, конфликты, гармоники | ⬜ заглушка |
+| M6 | экспорт `song.mid` + `meta.json` | ⬜ заглушка |
+| M7 | GUI (PySide6) | ⬜ не начато |
+| M8 | сборка PyInstaller | ⬜ не начато |
+| M9 | тест-набор и метрики | ⬜ не начато |
+
+Сейчас CLI полностью рабочий по интерфейсу: справка, разбор аргументов, валидация входа.
+Шаги пайплайна поднимают `NotImplementedStep`, и команда завершается с кодом `3`
+и сообщением, на каком этапе шаг появится.
+
+## Установка
+
+Ядро (CLI, конфиг) не требует зависимостей и запускается на голом Python 3.12+:
+
+```bash
+python -m stemscribe --help          # из корня репозитория
+```
+
+Полная установка (когда понадобятся модели):
+
+```bash
+python -m venv .venv
+. .venv/bin/activate                 # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"              # только разработка
+pip install -e ".[all]"              # torch, demucs, basic-pitch, librosa, PySide6
+```
+
+Python 3.12 (или 3.13). Python 3.14 не использовать: колёса torch под него могут отсутствовать.
+`ffmpeg` нужен для декодирования mp3; в поставку для Windows кладётся бинарником.
+
+## Использование
+
+```bash
+stemscribe run song.mp3 --out out --device cpu --jobs 4   # весь пайплайн
+stemscribe analyze song.wav                              # BPM, сетка, тональность
+stemscribe stems song.mp3 --force                        # только разделение
+stemscribe midi song.mp3                                 # стемы + MIDI + meta.json
+```
+
+Общие опции (для всех подкоманд):
+
+| Опция | Значение |
+|---|---|
+| `--out DIR` | каталог результатов, по умолчанию `./out` |
+| `--device {auto,cpu,cuda,mps}` | устройство вычислений, по умолчанию `auto` |
+| `--jobs N` | число параллельных задач, по умолчанию `1` |
+| `--force` | игнорировать кэш и пересчитать шаги |
+| `-v`, `-vv` | подробный вывод, `-v` печатает итоговые настройки |
+
+Структура результата на песню:
+
+```
+out/<song>/
+├── stems/            drums.wav, bass.wav, other.wav, vocals.wav (+ kick/snare/…)
+├── midi/             song.mid (multitrack) и <stem>.mid
+└── meta.json         BPM, beat grid, downbeats, размер, тональность, confidence нот
+```
+
+Коды возврата: `0` — успех, `1` — ошибка выполнения, `2` — ошибка аргументов,
+`3` — шаг ещё не реализован, `130` — прерывание с клавиатуры.
+
+## Структура
+
+```
+stemscribe/
+├── __init__.py         версия пакета
+├── __main__.py         вход для `python -m stemscribe`
+├── cli.py              argparse: analyze / stems / midi / run
+├── config.py           dataclass Settings: модели, пороги velocity, пути
+├── pipeline.py         оркестратор: порядок шагов, прогресс, отчёт
+├── separation.py       M1: demucs → стемы (+ дробление барабанов)
+├── rhythm.py           M2: BPM, beat grid, downbeats, тональность
+├── transcription.py    M3/M4: стемы → NoteEvent
+├── velocity.py         M5: velocity по перцентилям, конфликты, гармоники
+├── export.py           M6: MIDI + meta.json
+└── errors.py           StemscribeError / NotImplementedStep
+tests/
+├── conftest.py         делает пакет импортируемым без установки
+├── test_cli.py         справка, разбор аргументов, коды возврата
+└── test_config.py      настройки, пути, meta.json, версия
+```
+
+Раскладка плоская (`stemscribe/` в корне), а не `src/`, чтобы `python -m stemscribe --help`
+работал сразу после клонирования, без установки пакета.
+
+Тяжёлые импорты (`torch`, `demucs`, `librosa`) допускаются только **внутри функций** —
+модульный импорт должен оставаться дешёвым, иначе ломается справка и быстрый старт GUI.
+
+## Разработка
+
+```bash
+pytest                    # тесты не требуют torch и ffmpeg
+ruff check . && ruff format --check .
+```
+
+## Лицензия
+
+MIT, см. [LICENSE](LICENSE). Copyright (c) 2026 Ilia.

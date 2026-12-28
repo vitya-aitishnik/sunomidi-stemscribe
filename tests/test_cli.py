@@ -1,0 +1,182 @@
+"""Smoke tests for the argparse CLI skeleton (milestone M0).
+
+Nothing here needs torch, demucs or ffmpeg: the point of M0 is that the
+command runs on a bare interpreter and fails loudly (exit code 3) on the
+stages that are still placeholders.
+"""
+
+from __future__ import annotations
+
+import importlib
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from stemscribe import __version__
+from stemscribe.cli import (
+    EXIT_NOT_IMPLEMENTED,
+    EXIT_OK,
+    EXIT_USAGE,
+    build_parser,
+    main,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMANDS = ("analyze", "stems", "midi", "run")
+STAGE_MODULES = ("separation", "transcription", "rhythm", "velocity", "export", "pipeline")
+
+
+def fake_wav(
+    tmp_path: Path, name: str = "demo.wav", payload: bytes = b"RIFF$\x00\x00\x00WAVEfmt "
+) -> Path:
+    """Write a tiny placeholder file with a real audio extension."""
+    path = tmp_path / name
+    path.write_bytes(payload)
+    return path
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_top_level_help_lists_commands(capsys: pytest.CaptureFixture[str], flag: str) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main([flag])
+    assert exit_info.value.code == EXIT_OK
+    out = capsys.readouterr().out
+    for command in COMMANDS:
+        assert command in out
+
+
+def test_run_help_lists_common_options(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main(["run", "--help"])
+    assert exit_info.value.code == EXIT_OK
+    out = capsys.readouterr().out
+    for option in ("--out", "--device", "--jobs", "--force"):
+        assert option in out
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_every_command_has_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main([command, "--help"])
+    assert exit_info.value.code == EXIT_OK
+    assert "FILE" in capsys.readouterr().out
+
+
+def test_subcommand_is_required(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main([])
+    assert exit_info.value.code == EXIT_USAGE
+    assert "КОМАНДА" in capsys.readouterr().err
+
+
+def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--version"])
+    assert exit_info.value.code == EXIT_OK
+    assert __version__ in capsys.readouterr().out
+
+
+def test_parser_shape() -> None:
+    parser = build_parser()
+    args = parser.parse_args(["run", "song.mp3", "--out", "res", "--device", "cpu", "--jobs", "4"])
+    assert args.command == "run"
+    assert args.out == Path("res")
+    assert args.device == "cpu"
+    assert args.jobs == 4
+    assert args.song == Path("song.mp3")
+
+
+def test_missing_input_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = main(["run", str(tmp_path / "nope.wav")])
+    assert code == EXIT_USAGE
+    assert "не найден" in capsys.readouterr().err
+
+
+def test_unsupported_extension(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "song.flac"
+    path.write_bytes(b"fLaC")
+    code = main(["analyze", str(path)])
+    assert code == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert ".flac" in err
+    assert ".mp3" in err
+
+
+def test_input_path_is_a_directory(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    folder = tmp_path / "song.wav"
+    folder.mkdir()
+    code = main(["stems", str(folder)])
+    assert code == EXIT_USAGE
+    assert "не файл" in capsys.readouterr().err
+
+
+def test_rejects_bad_jobs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    song = fake_wav(tmp_path)
+    code = main(["stems", str(song), "--jobs", "0"])
+    assert code == EXIT_USAGE
+    assert ">= 1" in capsys.readouterr().err
+
+
+def test_rejects_unknown_device(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    song = fake_wav(tmp_path)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["stems", str(song), "--device", "tpu"])
+    assert exit_info.value.code == EXIT_USAGE
+    assert "invalid choice" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_stage_stubs_exit_with_not_implemented(
+    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    song = fake_wav(tmp_path)
+    code = main([command, str(song), "--out", str(tmp_path / "out")])
+    assert code == EXIT_NOT_IMPLEMENTED
+    err = capsys.readouterr().err
+    assert "ещё не реализовано" in err
+    assert "PLAN.md" in err
+
+
+def test_verbose_prints_settings(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    song = fake_wav(tmp_path)
+    code = main(["run", str(song), "-v", "--device", "cpu", "--jobs", "2"])
+    assert code == EXIT_NOT_IMPLEMENTED
+    err = capsys.readouterr().err
+    assert "устройство=cpu" in err
+    assert "задач=2" in err
+
+
+def test_modules_import_without_heavy_dependencies() -> None:
+    for name in STAGE_MODULES:
+        module = importlib.import_module(f"stemscribe.{name}")
+        assert module.__doc__, f"{name} must carry a docstring"
+    for heavy in ("torch", "demucs", "librosa", "pretty_midi", "basic_pitch"):
+        assert heavy not in sys.modules, f"{heavy} must not be imported at import time"
+
+
+def test_python_dash_m_help_runs() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "stemscribe", "--help"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == EXIT_OK, result.stderr
+    for command in COMMANDS:
+        assert command in result.stdout
+
+
+def test_python_dash_m_run_help_runs() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "stemscribe", "run", "--help"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == EXIT_OK, result.stderr
+    for option in ("--out", "--device", "--jobs"):
+        assert option in result.stdout

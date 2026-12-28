@@ -1,0 +1,57 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# --- virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- tooling caches ---
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pytype/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# --- stemscribe artefacts ---
+out/
+.stemscribe/
+*.stemscribe-cache
+
+# --- model weights (downloaded, never committed) ---
+models/
+weights/
+*.ckpt
+*.onnx
+*.pth
+*.pt
+*.safetensors
+*.bin
+
+# --- audio / MIDI produced locally (keep explicit test fixtures) ---
+# out/ already covers pipeline output; ignore stray exports at the root:
+/*.mid
+/*.wav
+/*.mp3
+/*.meta.json
+
+# --- editors / OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
