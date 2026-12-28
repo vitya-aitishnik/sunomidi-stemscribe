@@ -21,6 +21,9 @@ DEVICES: Final[tuple[str, ...]] = ("auto", "cpu", "cuda", "mps")
 #: Stems produced by the base separation model (demucs, 4 sources).
 DEFAULT_STEMS: Final[tuple[str, ...]] = ("drums", "bass", "other", "vocals")
 
+#: demucs checkpoints M1 can drive (see docs/model-notes.md section 1).
+SEPARATION_MODELS: Final[tuple[str, ...]] = ("htdemucs", "htdemucs_ft", "htdemucs_6s")
+
 #: Extra drum pieces the drum stem is split into when drum separation is on.
 DRUM_STEMS: Final[tuple[str, ...]] = ("kick", "snare", "toms", "hihat", "cymbals")
 
@@ -134,6 +137,9 @@ class Settings:
     device: str = "auto"
     jobs: int = 1
     sample_rate: int = DEFAULT_SAMPLE_RATE
+    #: demucs chunk length in seconds; ``None`` keeps the model default and a
+    #: smaller value is the fix for an out-of-memory run.
+    segment: int | None = None
 
     #: split the drum stem into kick/snare/toms/hihat/cymbals (M3).
     split_drums: bool = True
@@ -151,6 +157,8 @@ class Settings:
             raise ValueError(f"jobs must be >= 1, got {self.jobs}")
         if self.sample_rate <= 0:
             raise ValueError(f"sample_rate must be positive, got {self.sample_rate}")
+        if self.segment is not None and self.segment <= 0:
+            raise ValueError(f"segment must be positive or None, got {self.segment}")
 
     # --- paths -----------------------------------------------------------------
 
@@ -186,7 +194,8 @@ class Settings:
 
     @classmethod
     def from_cli(cls, *, out: Path | None = None, device: str = "auto", jobs: int = 1,
-                 force: bool = False) -> Settings:
+                 force: bool = False, model: str | None = None,
+                 segment: int | None = None) -> Settings:
         """Build settings from already-parsed command line options."""
         settings = cls()
         if out is not None:
@@ -194,4 +203,7 @@ class Settings:
         settings.device = device
         settings.jobs = jobs
         settings.force = force
+        settings.segment = segment
+        if model is not None:
+            settings.models = replace(settings.models, separator=model)
         return settings

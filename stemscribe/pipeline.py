@@ -4,6 +4,12 @@ The orchestrator owns ordering, caching decisions and progress reporting.
 Every real stage lives in its own module and is imported here as a plain
 function, which keeps the stages independently testable and lets the GUI call
 them one by one (M7).
+
+A stage that is still a placeholder raises
+:class:`~stemscribe.errors.NotImplementedStep`; the orchestrator records it in
+:attr:`RunReport.blocked` and carries on with the stages that do not depend on
+it, so ``stemscribe run`` produces the stems (M1) even while transcription
+(M3/M4) and export (M6) are stubs.
 """
 
 from __future__ import annotations
@@ -12,9 +18,10 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 from .config import SUPPORTED_EXTENSIONS, Settings
-from .errors import UsageError
+from .errors import NotImplementedStep, UsageError
 from .export import ExportResult, export_song
 from .rhythm import AnalysisResult, estimate_rhythm
 from .separation import SeparationResult, separate_drums, separate_stems
@@ -23,30 +30,43 @@ from .velocity import apply_velocity_calibration, filter_harmonics, resolve_conf
 
 ProgressCallback = Callable[[str], None]
 
+_T = TypeVar("_T")
+
 
 @dataclass(slots=True)
 class RunReport:
-    """Everything one ``stemscribe run`` produced."""
+    """Everything one ``stemscribe run`` produced.
+
+    Stages that are not implemented yet leave their field ``None`` and appear in
+    :attr:`blocked` with the milestone that will fill them in.
+    """
 
     song: Path
     out_dir: Path
-    analysis: AnalysisResult
-    separation: SeparationResult
-    transcription: TranscriptionResult
-    exported: ExportResult
+    analysis: AnalysisResult | None = None
+    separation: SeparationResult | None = None
+    transcription: TranscriptionResult | None = None
+    exported: ExportResult | None = None
     elapsed_s: float = 0.0
     #: stage -> seconds, filled in as the run progresses.
     timings: dict[str, float] = field(default_factory=dict)
+    #: stage -> milestone, for the stages that are still placeholders.
+    blocked: dict[str, str] = field(default_factory=dict)
 
     @property
     def notes(self) -> list[NoteEvent]:
         """All note events, rejected ones included."""
-        return self.transcription.notes
+        return self.transcription.notes if self.transcription is not None else []
 
     @property
     def kept_notes(self) -> list[NoteEvent]:
         """Note events that survived conflict resolution."""
-        return [note for note in self.transcription.notes if not note.rejected]
+        return [note for note in self.notes if not note.rejected]
+
+    @property
+    def ready(self) -> bool:
+        """Whether every stage of the pipeline ran."""
+        return not self.blocked
 
 
 class Pipeline:
@@ -93,10 +113,15 @@ class Pipeline:
         self._notify("разделение микса на стемы")
         result = separate_stems(path, self.settings, progress=self._progress)
         if self.settings.split_drums and "drums" in result.names():
-            self._notify("разделение барабанов на kick/snare/hihat")
-            result.stems.extend(
-                separate_drums(result.by_name("drums"), self.settings, progress=self._progress)
-            )
+            try:
+                self._notify("разделение барабанов на kick/snare/hihat")
+                result.stems.extend(
+                    separate_drums(result.by_name("drums"), self.settings, progress=self._progress)
+                )
+            except NotImplementedStep as exc:
+                # Drum splitting is an optional improvement (M3): the unsplit
+                # drums stem stays usable, so this must not fail the stage.
+                self._notify(f"дробление барабанов пропущено: {exc}")
         return result
 
     def transcribe(self, song: Path, separation: SeparationResult) -> TranscriptionResult:
@@ -120,41 +145,61 @@ class Pipeline:
 
     # --- full run --------------------------------------------------------------
 
+    def _stage(
+        self,
+        name: str,
+        action: Callable[[], _T],
+        *,
+        timings: dict[str, float],
+        blocked: dict[str, str],
+    ) -> _T | None:
+        """Run one stage, timing it and recording a placeholder as blocked."""
+        started = time.perf_counter()
+        try:
+            return action()
+        except NotImplementedStep as exc:
+            blocked[name] = exc.milestone
+            milestone = f" (появится на этапе {exc.milestone})" if exc.milestone else ""
+            self._notify(f"этап «{name}» ещё не реализован{milestone}")
+            return None
+        finally:
+            timings[name] = time.perf_counter() - started
+
     def run(self, song: Path) -> RunReport:
-        """Run the whole pipeline for one song and return a report."""
+        """Run the whole pipeline for one song and return a report.
+
+        Returns a partial report when a later milestone is still a stub; see
+        :attr:`RunReport.blocked`.
+        """
         path = self.validate_song(song)
         started = time.perf_counter()
-        timings: dict[str, float] = {}
+        report = RunReport(song=path, out_dir=self.settings.song_dir(path))
 
-        stage_started = time.perf_counter()
-        analysis = self.analyze(path)
-        timings["analyze"] = time.perf_counter() - stage_started
+        def stage(name: str, action: Callable[[], _T]) -> _T | None:
+            return self._stage(name, action, timings=report.timings, blocked=report.blocked)
 
-        stage_started = time.perf_counter()
-        separation = self.separate(path)
-        timings["separate"] = time.perf_counter() - stage_started
+        report.analysis = stage("analyze", lambda: self.analyze(path))
+        report.separation = stage("separate", lambda: self.separate(path))
 
-        stage_started = time.perf_counter()
-        transcription = self.transcribe(path, separation)
-        timings["transcribe"] = time.perf_counter() - stage_started
+        if report.separation is not None:
+            report.transcription = stage(
+                "transcribe", lambda: self.transcribe(path, report.separation)
+            )
 
-        stage_started = time.perf_counter()
-        transcription.notes = self.refine(transcription.notes)
-        timings["refine"] = time.perf_counter() - stage_started
+        if report.transcription is not None:
+            refined = stage("refine", lambda: self.refine(report.transcription.notes))
+            if refined is not None:
+                report.transcription.notes = refined
 
-        stage_started = time.perf_counter()
-        exported = self.export(path, analysis, transcription.notes)
-        timings["export"] = time.perf_counter() - stage_started
+        if report.analysis is not None and report.transcription is not None:
+            report.exported = stage(
+                "export", lambda: self.export(path, report.analysis, report.transcription.notes)
+            )
 
-        elapsed = time.perf_counter() - started
-        self._notify(f"готово за {elapsed:.1f} с")
-        return RunReport(
-            song=path,
-            out_dir=self.settings.song_dir(path),
-            analysis=analysis,
-            separation=separation,
-            transcription=transcription,
-            exported=exported,
-            elapsed_s=elapsed,
-            timings=timings,
-        )
+        report.elapsed_s = time.perf_counter() - started
+        if report.ready:
+            self._notify(f"готово за {report.elapsed_s:.1f} с")
+        else:
+            self._notify(f"частично готово за {report.elapsed_s:.1f} с: "
+                         f"{', '.join(report.blocked)} ещё не реализовано")
+        return report

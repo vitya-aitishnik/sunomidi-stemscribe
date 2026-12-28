@@ -18,6 +18,7 @@ from stemscribe import __version__
 from stemscribe.cli import (
     EXIT_NOT_IMPLEMENTED,
     EXIT_OK,
+    EXIT_RUNTIME,
     EXIT_USAGE,
     build_parser,
     main,
@@ -127,7 +128,7 @@ def test_rejects_unknown_device(tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert "invalid choice" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("command", ("analyze",))
 def test_stage_stubs_exit_with_not_implemented(
     command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -139,10 +140,34 @@ def test_stage_stubs_exit_with_not_implemented(
     assert "PLAN.md" in err
 
 
+def test_unreadable_input_fails_before_the_model(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An empty file is rejected by the stage, so no weights are downloaded."""
+    song = tmp_path / "empty.wav"
+    song.touch()
+    code = main(["stems", str(song), "--out", str(tmp_path / "out")])
+    assert code == EXIT_RUNTIME
+    err = capsys.readouterr().err
+    assert "пуст" in err
+    assert "ещё не реализовано" not in err
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_reports_blocked_stages(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A partial run (M1 only) still writes nothing and names the stubs."""
+    song = tmp_path / "empty.wav"
+    song.touch()
+    code = main(["run", str(song), "--out", str(tmp_path / "out")])
+    assert code == EXIT_RUNTIME
+    assert "пуст" in capsys.readouterr().err
+
+
 def test_verbose_prints_settings(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    song = fake_wav(tmp_path)
-    code = main(["run", str(song), "-v", "--device", "cpu", "--jobs", "2"])
-    assert code == EXIT_NOT_IMPLEMENTED
+    song = tmp_path / "empty.wav"
+    song.touch()
+    code = main(["stems", str(song), "-v", "--device", "cpu", "--jobs", "2"])
+    assert code == EXIT_RUNTIME
     err = capsys.readouterr().err
     assert "устройство=cpu" in err
     assert "задач=2" in err

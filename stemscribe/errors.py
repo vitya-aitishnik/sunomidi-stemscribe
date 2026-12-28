@@ -11,6 +11,26 @@ class UsageError(StemscribeError):
     """Bad input from the user: missing file, unsupported format, bad flag."""
 
 
+class SeparationError(StemscribeError):
+    """The separation stage failed for a reason the user can act on.
+
+    ``hint`` is a second line the CLI prints right after the message: what to
+    change, not what went wrong inside demucs.
+    """
+
+    def __init__(self, message: str, hint: str = "") -> None:
+        self.hint = hint
+        super().__init__(message)
+
+
+class SeparationOutOfMemory(SeparationError):
+    """demucs ran out of RAM or VRAM while processing a chunk.
+
+    Kept as its own class so the GUI can offer ``--segment`` as a one-click fix
+    instead of showing a raw traceback (M7).
+    """
+
+
 class NotImplementedStep(StemscribeError):
     """A pipeline stage exists as a placeholder only.
 

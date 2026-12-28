@@ -12,10 +12,18 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from .config import APP_NAME, APP_VERSION, DEVICES, SUPPORTED_EXTENSIONS, Settings
-from .errors import NotImplementedStep, StemscribeError
+from .config import (
+    APP_NAME,
+    APP_VERSION,
+    DEVICES,
+    SEPARATION_MODELS,
+    SUPPORTED_EXTENSIONS,
+    Settings,
+)
+from .errors import NotImplementedStep, SeparationError, StemscribeError
 from .pipeline import Pipeline, RunReport
 from .rhythm import AnalysisResult
+from .separation import SeparationResult
 
 EXIT_OK = 0
 EXIT_RUNTIME = 1
@@ -75,6 +83,20 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=1,
         help="число параллельных задач (по умолчанию: 1)",
+    )
+    parser.add_argument(
+        "--model",
+        choices=SEPARATION_MODELS,
+        default=None,
+        help="модель разделения: htdemucs, htdemucs_ft, htdemucs_6s "
+             "(по умолчанию из настроек: htdemucs_ft)",
+    )
+    parser.add_argument(
+        "--segment",
+        metavar="SEC",
+        type=int,
+        default=None,
+        help="длина фрагмента demucs в секундах; меньше — меньше памяти при OOM",
     )
     parser.add_argument(
         "--force",
@@ -138,6 +160,8 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         device=args.device,
         jobs=args.jobs,
         force=args.force,
+        model=args.model,
+        segment=args.segment,
     )
 
 
@@ -156,17 +180,40 @@ def _print_analysis(analysis: AnalysisResult) -> None:
           f"сильных долей: {len(analysis.downbeats)}")
 
 
+def _print_stems(separation: SeparationResult) -> None:
+    """Print the stems of a :class:`~stemscribe.separation.SeparationResult`."""
+    source = "из кэша" if separation.cached else "рассчитаны"
+    print(f"Стемы: {len(separation.stems)} ({source}, модель {separation.model})")
+    for stem in separation.stems:
+        print(f"  {stem.name:<8} {stem.path if stem.path else '—'}")
+    if separation.instrumental is not None:
+        print(f"  {'минусовка':<8} {separation.instrumental}")
+
+
+def _print_blocked(blocked: dict[str, str]) -> None:
+    """Explain which stages are still placeholders and what already works."""
+    if not blocked:
+        return
+    stages = ", ".join(f"{name} ({milestone})" for name, milestone in blocked.items())
+    print(f"Ещё не реализовано: {stages} — см. PLAN.md, раздел 4.", file=sys.stderr)
+
+
 def _print_report(report: RunReport) -> None:
     print(f"Файл: {report.song}")
     print(f"Результаты: {report.out_dir}")
-    _print_analysis(report.analysis)
-    print(f"Стемы: {', '.join(report.separation.names()) or '—'}")
-    print(f"Ноты: {len(report.kept_notes)} принято, "
-          f"{len(report.notes) - len(report.kept_notes)} отброшено")
-    for path in report.exported.midi_files:
-        print(f"MIDI: {path}")
-    if report.exported.meta_path is not None:
-        print(f"meta.json: {report.exported.meta_path}")
+    if report.analysis is not None:
+        _print_analysis(report.analysis)
+    if report.separation is not None:
+        _print_stems(report.separation)
+    if report.transcription is not None:
+        print(f"Ноты: {len(report.kept_notes)} принято, "
+              f"{len(report.notes) - len(report.kept_notes)} отброшено")
+    if report.exported is not None:
+        for path in report.exported.midi_files:
+            print(f"MIDI: {path}")
+        if report.exported.meta_path is not None:
+            print(f"meta.json: {report.exported.meta_path}")
+    _print_blocked(report.blocked)
     print(f"Время: {report.elapsed_s:.1f} с")
 
 
@@ -176,22 +223,27 @@ def _dispatch(command: str, pipeline: Pipeline, song: Path) -> int:
         _print_analysis(pipeline.analyze(song))
         return EXIT_OK
     if command == "stems":
-        separation = pipeline.separate(song)
-        print(f"Стемы ({len(separation.stems)}):")
-        for stem in separation.stems:
-            print(f"  {stem.name:<8} {stem.path if stem.path else '—'}")
+        _print_stems(pipeline.separate(song))
         return EXIT_OK
     if command == "midi":
         report = pipeline.run(song)
-        for path in report.exported.midi_files:
-            print(path)
-        if report.exported.meta_path is not None:
-            print(report.exported.meta_path)
-        return EXIT_OK
+        if report.exported is not None:
+            for path in report.exported.midi_files:
+                print(path)
+            if report.exported.meta_path is not None:
+                print(report.exported.meta_path)
+        _print_blocked(report.blocked)
+        return EXIT_NOT_IMPLEMENTED if report.blocked else EXIT_OK
     if command == "run":
-        _print_report(pipeline.run(song))
-        return EXIT_OK
+        report = pipeline.run(song)
+        _print_report(report)
+        return EXIT_NOT_IMPLEMENTED if report.blocked else EXIT_OK
     raise StemscribeError(f"unknown command: {command}")  # pragma: no cover
+
+
+def _progress_to_stderr(message: str) -> None:
+    """Report stage progress on stderr, one line per update."""
+    print(f"{APP_NAME}: {message}", file=sys.stderr, flush=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -219,7 +271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.verbose:
         _print_settings(settings)
 
-    pipeline = Pipeline(settings)
+    pipeline = Pipeline(settings, progress=_progress_to_stderr)
     try:
         return _dispatch(args.command, pipeline, song)
     except NotImplementedStep as exc:
@@ -227,6 +279,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if exc.milestone:
             print(f"Появится на этапе {exc.milestone} (см. PLAN.md).", file=sys.stderr)
         return EXIT_NOT_IMPLEMENTED
+    except SeparationError as exc:
+        print(f"{APP_NAME}: ошибка разделения — {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"Подсказка: {exc.hint}", file=sys.stderr)
+        return EXIT_RUNTIME
     except StemscribeError as exc:
         print(f"{APP_NAME}: ошибка — {exc}", file=sys.stderr)
         return EXIT_RUNTIME
