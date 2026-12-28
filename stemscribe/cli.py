@@ -8,9 +8,18 @@ heavy audio stack is installed.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+
+# Ограничение потоков ставится ДО импорта torch/librosa: владелец работает на ноутбуке,
+# и полная загрузка четырёх ядер часами заметно греет корпус. Два потока — компромисс:
+# нагрев ниже, время прогона растёт примерно на треть. Переопределяется STEMSCRIBE_THREADS.
+_THREADS = os.environ.get("STEMSCRIBE_THREADS", "2")
+for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_var, _THREADS)
+
 
 from .config import (
     APP_NAME,

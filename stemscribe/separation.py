@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -238,6 +239,11 @@ def _available_devices() -> frozenset[str]:
         except ImportError:  # pragma: no cover - torch is a hard dependency of M1
             _DEVICE_CACHE = frozenset({"cpu"})
         else:
+            # Держим потоки по числу из env (по умолчанию 2): ноутбук владельца греется
+            # от часовой загрузки всех ядер, а разница в скорости не критична.
+            threads = int(os.environ.get("STEMSCRIBE_THREADS", "2"))
+            if threads > 0:
+                torch.set_num_threads(threads)
             found = {"cpu"}
             if torch.cuda.is_available():
                 found.add("cuda")
