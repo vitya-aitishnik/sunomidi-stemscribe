@@ -16,7 +16,7 @@ velocity считается по энергии в момент атаки в п
 | M0 | каркас: пакет, CLI, конфиг, тесты | ✅ готово |
 | M1 | разделение микса (demucs) | ✅ готово |
 | M2 | BPM, сетка, downbeats, тональность | ✅ готово |
-| M3 | барабаны → MIDI | ⬜ заглушка |
+| M3 | барабаны → MIDI | ✅ готово |
 | M4 | мелодические стемы → MIDI | ⬜ заглушка |
 | M5 | velocity, конфликты, гармоники | ⬜ заглушка |
 | M6 | экспорт `song.mid` + `meta.json` | ⬜ заглушка |
@@ -24,12 +24,18 @@ velocity считается по энергии в момент атаки в п
 | M8 | сборка PyInstaller | ⬜ не начато |
 | M9 | тест-набор и метрики | ⬜ не начато |
 
-M0–M2 готовы: `stemscribe stems` реально разделяет микс через `demucs.api` и кэширует
-результат по sha256 файла, а `stemscribe analyze` считает темп, сетку долей, размер и
+M0–M3 готовы: `stemscribe stems` реально разделяет микс через `demucs.api` и кэширует
+результат по sha256 файла, `stemscribe analyze` считает темп, сетку долей, размер и
 тональность по полному миксу (`beat_this final0` с `dbn=False` + `chroma_cens` и профили
-Крумхансля) и пишет `meta.json` с длительностью и sha256 входа. Остальные шаги (M3–M6)
-пока поднимают `NotImplementedStep`: `stemscribe run` доводит работу до стемов и анализа,
-печатает их и называет этап, на котором появится следующий шаг, завершаясь кодом `3`.
+Крумхансля) и пишет `meta.json` с длительностью и sha256 входа, а `stemscribe drums`
+разбирает drums-стем на удары и пишет `midi/drums.mid`: onset-детекция
+(`librosa.onset.onset_detect` с `backtrack`), классификация kick/snare/hihat по энергии в
+полосах и спектральному центроиду, velocity из пика атаки по перцентилям песни, GM-карта
+36/38/42. Модели дробления барабанов не используются — обоснование в
+`docs/model-notes.md` §6, алгоритм и замеры в `docs/drums.md`. Остальные шаги (M4–M6)
+пока поднимают `NotImplementedStep`: `stemscribe run` доводит работу до стемов, анализа и
+барабанов, печатает их и называет этап, на котором появится следующий шаг, завершаясь
+кодом `3`.
 
 ## Установка
 
@@ -57,6 +63,7 @@ Python 3.12 (или 3.13). Python 3.14 не использовать: колёс
 stemscribe run song.mp3 --out out --device cpu --jobs 4   # весь пайплайн
 stemscribe analyze song.wav                              # BPM, сетка, тональность
 stemscribe stems song.mp3 --force                        # только разделение
+stemscribe drums song.mp3                                # барабаны → midi/drums.mid
 stemscribe midi song.mp3                                 # стемы + MIDI + meta.json
 ```
 
@@ -96,12 +103,13 @@ out/<song>/
 stemscribe/
 ├── __init__.py         версия пакета
 ├── __main__.py         вход для `python -m stemscribe`
-├── cli.py              argparse: analyze / stems / midi / run
-├── config.py           dataclass Settings: модели, пороги velocity, пути
+├── cli.py              argparse: analyze / stems / drums / midi / run
+├── config.py           dataclass Settings: модели, пороги velocity, параметры барабанов
 ├── pipeline.py         оркестратор: порядок шагов, прогресс, отчёт
-├── separation.py       M1: demucs → стемы (+ дробление барабанов)
+├── separation.py       M1: demucs → стемы (+ хук на дробление барабанов)
 ├── rhythm.py           M2: BPM, beat grid, downbeats, тональность
-├── transcription.py    M3/M4: стемы → NoteEvent
+├── drums.py            M3: drums-стем → удары kick/snare/hihat → drums.mid
+├── transcription.py    M3/M4: диспетчер по стемам, стемы → NoteEvent
 ├── velocity.py         M5: velocity по перцентилям, конфликты, гармоники
 ├── export.py           M6: MIDI + meta.json
 └── errors.py           StemscribeError / NotImplementedStep
@@ -109,6 +117,7 @@ tests/
 ├── conftest.py         делает пакет импортируемым без установки
 ├── test_cli.py         справка, разбор аргументов, коды возврата
 ├── test_config.py      настройки, пути, meta.json, версия
+├── test_drums.py       M3: классификация, velocity, синтетические удары, MIDI
 ├── test_rhythm.py      M2: темп, размер, тональность, meta.json (мок beat_this)
 └── test_separation.py  M1: стемы, кэш, прогресс, ошибки (мок demucs)
 ```

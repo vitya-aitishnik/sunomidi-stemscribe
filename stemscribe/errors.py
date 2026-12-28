@@ -44,6 +44,19 @@ class AnalysisError(StemscribeError):
         super().__init__(message)
 
 
+class TranscriptionError(StemscribeError):
+    """The transcription stage could not read a stem or produce notes.
+
+    Same shape as :class:`AnalysisError`: ``hint`` is the actionable second
+    line the CLI prints, and a missing heavy dependency is reported here too,
+    so the user sees "install the extra", not an ``ImportError`` traceback.
+    """
+
+    def __init__(self, message: str, hint: str = "") -> None:
+        self.hint = hint
+        super().__init__(message)
+
+
 class NotImplementedStep(StemscribeError):
     """A pipeline stage exists as a placeholder only.
 

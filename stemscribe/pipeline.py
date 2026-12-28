@@ -14,6 +14,7 @@ it, so ``stemscribe run`` produces the stems (M1) even while transcription
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,11 +22,18 @@ from pathlib import Path
 from typing import TypeVar
 
 from .config import SUPPORTED_EXTENSIONS, Settings
+from .drums import DRUM_MIDI_NAME, drum_counts, write_drum_midi
 from .errors import NotImplementedStep, UsageError
 from .export import ExportResult, export_song
 from .rhythm import AnalysisResult, estimate_rhythm
 from .separation import SeparationResult, separate_drums, separate_stems
-from .transcription import NoteEvent, TranscriptionResult, transcribe_stems
+from .transcription import (
+    DRUM_STEM_NAMES,
+    NoteEvent,
+    TranscriptionResult,
+    transcribe_drums,
+    transcribe_stems,
+)
 from .velocity import apply_velocity_calibration, filter_harmonics, resolve_conflicts
 
 ProgressCallback = Callable[[str], None]
@@ -67,6 +75,23 @@ class RunReport:
     def ready(self) -> bool:
         """Whether every stage of the pipeline ran."""
         return not self.blocked
+
+
+@dataclass(slots=True)
+class DrumRunReport:
+    """What ``stemscribe drums`` produced for one song (M3)."""
+
+    song: Path
+    out_dir: Path
+    separation: SeparationResult | None = None
+    notes: list[NoteEvent] = field(default_factory=list)
+    midi_path: Path | None = None
+    #: drum kind -> accepted note count.
+    counts: dict[str, int] = field(default_factory=dict)
+    #: tempo written into the MIDI file; 120 when no analysis was available.
+    bpm: float = 120.0
+    elapsed_s: float = 0.0
+    timings: dict[str, float] = field(default_factory=dict)
 
 
 class Pipeline:
@@ -129,9 +154,67 @@ class Pipeline:
         return result
 
     def transcribe(self, song: Path, separation: SeparationResult) -> TranscriptionResult:
-        """Turn every stem into note events (M3/M4)."""
+        """Turn every stem into note events (M3 drums, M4 melodic)."""
         self._notify("транскрипция стемов в ноты")
-        return transcribe_stems(separation, self.settings, progress=self._progress)
+        result = transcribe_stems(separation, self.settings, progress=self._progress)
+        for stem, milestone in result.pending.items():
+            self._notify(f"стем {stem}: транскрипция появится на этапе {milestone}")
+        return result
+
+    def drums_to_midi(self, song: Path) -> DrumRunReport:
+        """Full drum path: stems (from cache when possible) -> notes -> MIDI.
+
+        This is the M3 deliverable on its own, without the melodic transcription
+        (M4), the velocity/conflict stage (M5) and the multitrack export (M6):
+        the drum track needs none of them, and the owner wants a ``drums.mid``
+        to check against the song now.
+        """
+        path = self.validate_song(song)
+        started = time.perf_counter()
+        report = DrumRunReport(song=path, out_dir=self.settings.song_dir(path))
+
+        stage_started = time.perf_counter()
+        report.separation = self.separate(path)
+        report.timings["separate"] = time.perf_counter() - stage_started
+
+        try:
+            drums = report.separation.by_name(DRUM_STEM_NAMES[0])
+        except KeyError as exc:  # pragma: no cover - the 4-stem model always has drums
+            raise UsageError(
+                f"в стемах нет дорожки барабанов: {', '.join(report.separation.names())}"
+            ) from exc
+
+        stage_started = time.perf_counter()
+        report.notes = transcribe_drums(drums, self.settings, progress=self._progress)
+        report.timings["transcribe"] = time.perf_counter() - stage_started
+        report.counts = drum_counts(report.notes)
+
+        report.bpm = self.cached_bpm(path)
+        target = self.settings.midi_dir(path) / DRUM_MIDI_NAME
+        self._notify("экспорт барабанов в MIDI")
+        report.midi_path = write_drum_midi(report.notes, target, bpm=report.bpm)
+
+        report.elapsed_s = time.perf_counter() - started
+        self._notify(
+            f"барабаны: {len(report.notes)} нот за {report.elapsed_s:.1f} с, "
+            f"MIDI → {report.midi_path}"
+        )
+        return report
+
+    def cached_bpm(self, song: Path) -> float:
+        """Tempo from ``meta.json`` if the analysis has already run, else 120.
+
+        Reading the sidecar keeps ``stemscribe drums`` at a few seconds instead
+        of re-running the 47-second beat tracker just to set the bar ruler.
+        """
+        meta = self.settings.meta_path(Path(song).expanduser())
+        try:
+            payload = json.loads(meta.read_text(encoding="utf-8"))
+            bpm = float(payload["tempo"]["bpm"])
+        except (OSError, KeyError, TypeError, ValueError):
+            self._notify("темп неизвестен: анализ ещё не запускался, в MIDI ставим 120 BPM")
+            return 120.0
+        return bpm if bpm > 0 else 120.0
 
     def refine(self, notes: list[NoteEvent]) -> list[NoteEvent]:
         """Resolve duplicates, drop harmonic ghosts, calibrate velocity (M5)."""
@@ -189,6 +272,9 @@ class Pipeline:
             report.transcription = stage(
                 "transcribe", lambda: self.transcribe(path, report.separation)
             )
+            if report.transcription is not None:
+                for stem, milestone in report.transcription.pending.items():
+                    report.blocked[f"transcribe:{stem}"] = milestone
 
         if report.transcription is not None:
             refined = stage("refine", lambda: self.refine(report.transcription.notes))

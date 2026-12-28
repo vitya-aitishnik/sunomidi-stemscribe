@@ -3,8 +3,13 @@
 Transcription is chosen per stem type, not with one model for everything:
 monophonic stems (bass, vocals, lead) go through a single-line model plus a
 "one note at a time" rule, polyphonic stems (piano, guitars) through a
-multi-instrument model, and drums through onset detection on the split drum
-pieces with a GM drum map.
+multi-instrument model, and drums through onset detection on the drum stem
+with a GM drum map (M3 — see :mod:`stemscribe.drums`).
+
+A stage that is only half implemented must not throw away the half that works,
+so :func:`transcribe_stems` returns what it could transcribe and lists the rest
+in :attr:`TranscriptionResult.pending` with the milestone that will fill it in.
+The pipeline turns that into ``RunReport.blocked``.
 """
 
 from __future__ import annotations
@@ -17,6 +22,9 @@ from .errors import NotImplementedStep
 from .separation import SeparationResult, Stem
 
 ProgressCallback = Callable[[str], None]
+
+#: Stems the M3 drum classifier handles; the split pieces are M5 material.
+DRUM_STEM_NAMES: tuple[str, ...] = ("drums",)
 
 
 @dataclass(slots=True)
@@ -50,6 +58,8 @@ class TranscriptionResult:
     notes: list[NoteEvent] = field(default_factory=list)
     #: stem name -> model identifier, for ``meta.json`` provenance.
     models: dict[str, str] = field(default_factory=dict)
+    #: stem name -> milestone, for the stems this stage could not handle yet.
+    pending: dict[str, str] = field(default_factory=dict)
 
     def by_stem(self) -> dict[str, list[NoteEvent]]:
         """Group notes by stem name, preserving order."""
@@ -58,6 +68,13 @@ class TranscriptionResult:
             grouped.setdefault(note.stem, []).append(note)
         return grouped
 
+    def counts(self) -> dict[str, int]:
+        """Number of accepted notes per stem, for the CLI summary."""
+        return {
+            stem: len([note for note in notes if not note.rejected])
+            for stem, notes in self.by_stem().items()
+        }
+
 
 def transcribe_stems(
     separation: SeparationResult,
@@ -65,13 +82,20 @@ def transcribe_stems(
     *,
     progress: ProgressCallback | None = None,
 ) -> TranscriptionResult:
-    """Transcribe every stem of ``separation`` into note events.
+    """Transcribe every stem of ``separation`` that this milestone supports.
 
-    TODO(M3/M4): dispatch on stem type — ``transcribe_drums`` for drums and
-    split drum pieces, :func:`transcribe_monophonic` for bass/vocals/lead,
-    :func:`transcribe_polyphonic` for other.
+    Drums go through the M3 classifier; the melodic stems are recorded in
+    :attr:`TranscriptionResult.pending` as M4 instead of raising, so one
+    unimplemented model cannot hide the drum track that already works.
     """
-    raise NotImplementedStep("stem transcription", "M4")
+    result = TranscriptionResult(song_stem_names=tuple(separation.names()))
+    for stem in separation.stems:
+        if stem.name in DRUM_STEM_NAMES:
+            result.notes.extend(transcribe_drums(stem, settings, progress=progress))
+            result.models[stem.name] = "onsets+spectral-classifier"
+            continue
+        result.pending[stem.name] = "M4"
+    return result
 
 
 def transcribe_drums(
@@ -80,13 +104,14 @@ def transcribe_drums(
     *,
     progress: ProgressCallback | None = None,
 ) -> list[NoteEvent]:
-    """Onset detection on a drum piece, mapped to GM drum notes.
+    """Onset detection on the drum stem, mapped to GM drum notes (M3).
 
-    TODO(M3): onsets from spectral flux in the piece's band, velocity from the
-    onset peak, pitch fixed by the GM map (kick 36, snare 38, closed hat 42,
-    open hat 46, crash 49, ride 51, toms 45/47/50).
+    Thin delegate to :func:`stemscribe.drums.transcribe_drums`: the import is
+    local so this module stays free of numpy/librosa at import time.
     """
-    raise NotImplementedStep("drum transcription", "M3")
+    from .drums import transcribe_drums as _transcribe_drums  # noqa: PLC0415
+
+    return _transcribe_drums(stem, settings, progress=progress)
 
 
 def transcribe_monophonic(
@@ -112,8 +137,9 @@ def transcribe_polyphonic(
 ) -> list[NoteEvent]:
     """Multi-instrument transcription (``settings.models.poly_transcriber``).
 
-    TODO(M4): run YourMT3+ (license check first, see PLAN.md risks) and keep
-    the per-note instrument assignment for the MIDI export.
+    TODO(M4): basic-pitch per stem (MuScriptor stays an offline experiment,
+    its weights are CC BY-NC) and keep the per-note instrument assignment for
+    the MIDI export.
     """
     raise NotImplementedStep("polyphonic transcription", "M4")
 

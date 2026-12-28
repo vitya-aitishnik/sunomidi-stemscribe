@@ -215,11 +215,15 @@ def separate_drums(
 ) -> list[Stem]:
     """Split the drum stem into :data:`~stemscribe.config.DRUM_STEMS`.
 
-    TODO(M3): run the drum separator, reuse the same cache key as
-    :func:`separate_stems`, fall back to the unsplit stem when the model is
-    unavailable so the pipeline never hard-fails on drums.
+    Not implemented on purpose: no licence-clean drum separator exists for this
+    project (LarsNet is CC BY-NC without a code licence, drumsep has no hi-hat —
+    docs/model-notes.md §6).  M3 classifies the whole stem instead
+    (:mod:`stemscribe.drums`), and this hook stays for a classifier trained on
+    StemGMD.  :attr:`~stemscribe.config.Settings.split_drums` is therefore off
+    by default, and the pipeline treats this as an optional improvement rather
+    than a failure.
     """
-    raise NotImplementedStep("drum separation", "M3")
+    raise NotImplementedStep("drum separation", "M6+")
 
 
 def drum_stem_names() -> tuple[str, ...]:

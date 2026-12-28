@@ -49,8 +49,11 @@ class ModelSettings:
 
     #: demucs checkpoint for the 4-stem split; ``htdemucs_ft`` is the baseline.
     separator: str = "htdemucs_ft"
-    #: drum separator that yields kick/snare/toms/hihat/cymbals.
-    drum_separator: str = "drumsep"
+    #: drum separator that yields kick/snare/toms/hihat/cymbals. ``none`` is
+    #: the shipped answer: LarsNet is NC-only without a code licence and drumsep
+    #: has no hi-hat, so M3 classifies the whole drums stem instead
+    #: (``stemscribe.drums``, docs/model-notes.md §6).
+    drum_separator: str = "none"
     #: monophonic transcriber for bass, vocals and lead lines.
     mono_transcriber: str = "basic-pitch"
     #: polyphonic / multi-instrument transcriber for piano and guitars.
@@ -121,6 +124,83 @@ class ConflictSettings:
             raise ValueError(f"min_confidence must be in [0, 1], got {self.min_confidence}")
 
 
+@dataclass(slots=True, frozen=True)
+class DrumSettings:
+    """Tunables of the M3 drum classifier (see :mod:`stemscribe.drums`).
+
+    The drum stem is not split by a model, so the numbers below are the whole
+    "model": four analysis bands, the score references that turn their energy
+    shares into kick/snare/hi-hat votes, and the onset detector's sensitivity.
+    Defaults were measured on the test recording in ``testdata/`` and verified
+    against the beat grid (kicks land on beat 1, snares on 2 and 4, hats on the
+    off-beats).
+    """
+
+    #: analysis band edges in Hz: sub-bass of the kick, body of the snare and
+    #: toms, the middle where cymbals start, and the air band of the hi-hat.
+    kick_band: tuple[float, float] = (30.0, 150.0)
+    body_band: tuple[float, float] = (150.0, 1500.0)
+    mid_band: tuple[float, float] = (1500.0, 6000.0)
+    high_band: tuple[float, float] = (6000.0, 16000.0)
+
+    #: STFT resolution; a 5.8 ms hop keeps the onset time within one frame.
+    n_fft: int = 2048
+    hop_length: int = 256
+    #: window summed around an onset to describe the attack.
+    attack_window_s: float = 0.05
+    #: window used for the attack peak that becomes velocity.
+    peak_window_s: float = 0.06
+    #: window used for the hat decay test when open hats are detected.
+    tail_window_s: float = 0.35
+
+    #: ``librosa.onset.onset_detect`` sensitivity: higher delta, fewer onsets.
+    onset_delta: float = 0.10
+    #: frames to skip after an onset (``wait`` = hop_length // frames).
+    onset_wait: int = 4
+    #: hits closer than this are one hit; the louder one is kept.
+    min_gap_s: float = 0.04
+
+    #: score references: energy share that counts as a full vote.
+    kick_share_ref: float = 0.12
+    #: a kick's spectrum stays below this centroid.
+    kick_centroid_hz: float = 600.0
+    #: flatness of the snare body band that counts as "noisy enough".
+    snare_flatness_ref: float = 0.25
+    snare_centroid_hz: float = 1000.0
+    snare_centroid_spread: float = 900.0
+    snare_body_ref: float = 0.60
+    #: a hi-hat's centroid starts here and spans ``hat_centroid_span``.
+    hat_centroid_min_hz: float = 1600.0
+    hat_centroid_span: float = 1400.0
+    hat_flatness_ref: float = 0.60
+    high_share_ref: float = 0.03
+
+    #: classify long hi-hats as open (GM 46) instead of closed (GM 42).
+    #: Off by default: on a leaked drum stem the high band is smeared by bleed
+    #: and the decay test is unreliable (measured on the test recording).
+    detect_open_hats: bool = False
+    #: a hat decays to ``decay_ratio`` of its peak in less than this -> closed.
+    open_hat_min_decay_s: float = 0.18
+    decay_ratio: float = 0.25
+
+    #: hits quieter than this share of the stem's p95 peak are bleed, not hits.
+    min_peak_ratio: float = 0.01
+
+    def __post_init__(self) -> None:
+        bands = (self.kick_band, self.body_band, self.mid_band, self.high_band)
+        for name, (low, high) in zip(("kick", "body", "mid", "high"), bands):
+            if not 0.0 < low < high:
+                raise ValueError(f"{name} band must satisfy 0 < low < high, got {low}..{high}")
+        if not 0.0 <= self.min_peak_ratio < 1.0:
+            raise ValueError(f"min_peak_ratio must be in [0, 1), got {self.min_peak_ratio}")
+        if self.hop_length < 1 or self.n_fft < self.hop_length:
+            raise ValueError(
+                f"need n_fft >= hop_length >= 1, got {self.n_fft} and {self.hop_length}"
+            )
+        if not 0.0 < self.decay_ratio < 1.0:
+            raise ValueError(f"decay_ratio must be in (0, 1), got {self.decay_ratio}")
+
+
 @dataclass(slots=True)
 class Settings:
     """Full configuration of one pipeline run."""
@@ -128,6 +208,7 @@ class Settings:
     models: ModelSettings = field(default_factory=ModelSettings)
     velocity: VelocitySettings = field(default_factory=VelocitySettings)
     conflicts: ConflictSettings = field(default_factory=ConflictSettings)
+    drums: DrumSettings = field(default_factory=DrumSettings)
 
     #: root folder for results; each song gets ``<out>/<song-slug>/``.
     out_dir: Path = field(default_factory=lambda: Path("out"))
@@ -141,8 +222,11 @@ class Settings:
     #: smaller value is the fix for an out-of-memory run.
     segment: int | None = None
 
-    #: split the drum stem into kick/snare/toms/hihat/cymbals (M3).
-    split_drums: bool = True
+    #: split the drum stem into kick/snare/toms/hihat/cymbals with a model.
+    #: Off: that model does not exist in this project (licences, see
+    #: docs/model-notes.md §6). The M3 classifier handles the whole stem, so
+    #: splitting stays an option for the day a trainable separator lands.
+    split_drums: bool = False
     #: ignore cached stage results and recompute everything.
     force: bool = False
     #: keep intermediate wav files after export.

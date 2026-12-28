@@ -483,7 +483,7 @@ def test_cli_analyze_reports_an_analysis_error(fake_tracker, song: Path, tmp_pat
 def test_run_no_longer_blocks_the_analysis_stage(fake_tracker, song: Path,
                                                   tmp_path: Path,
                                                   monkeypatch: pytest.MonkeyPatch) -> None:
-    """Analysis is real now; transcription is the next stub, so ``run`` exits 3."""
+    """Analysis and drums are real now; the velocity stage is the next stub."""
     fake_tracker(*_grid())
     pipeline = Pipeline(Settings(out_dir=tmp_path / "out"))
     monkeypatch.setattr(
@@ -494,8 +494,9 @@ def test_run_no_longer_blocks_the_analysis_stage(fake_tracker, song: Path,
     report = pipeline.run(song)
 
     assert report.analysis is not None
-    assert "analyze" not in report.blocked
-    assert report.blocked == {"transcribe": "M4"}
+    assert report.transcription is not None
+    assert "analyze" not in report.blocked and "transcribe" not in report.blocked
+    assert report.blocked == {"refine": "M5", "export": "M6"}
     assert report.timings["analyze"] >= 0.0
 
 
@@ -515,4 +516,4 @@ def test_cli_run_exits_with_not_implemented_for_the_next_stub(
     assert code == EXIT_NOT_IMPLEMENTED
     assert "BPM: 88.24" in captured.out
     assert "meta.json (анализ):" in captured.out
-    assert "transcribe (M4)" in captured.err
+    assert "refine (M5)" in captured.err

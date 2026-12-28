@@ -29,8 +29,14 @@ from .config import (
     SUPPORTED_EXTENSIONS,
     Settings,
 )
-from .errors import AnalysisError, NotImplementedStep, SeparationError, StemscribeError
-from .pipeline import Pipeline, RunReport
+from .errors import (
+    AnalysisError,
+    NotImplementedStep,
+    SeparationError,
+    StemscribeError,
+    TranscriptionError,
+)
+from .pipeline import DrumRunReport, Pipeline, RunReport
 from .rhythm import AnalysisResult
 from .separation import SeparationResult
 
@@ -45,7 +51,21 @@ _EPILOG = (
     f"  {APP_NAME} run song.mp3 --out out --device cpu --jobs 4\n"
     f"  {APP_NAME} analyze song.wav\n"
     f"  {APP_NAME} stems song.mp3 --force\n"
+    f"  {APP_NAME} drums song.mp3\n"
 )
+
+#: Russian names of the drum pieces, for the CLI summary.
+_DRUM_LABELS: dict[str, str] = {
+    "kick": "бочка",
+    "snare": "малый",
+    "hihat": "хэт закр.",
+    "open_hihat": "хэт откр.",
+    "low_tom": "том низк.",
+    "mid_tom": "том сред.",
+    "high_tom": "том выс.",
+    "crash": "крэш",
+    "ride": "райд",
+}
 
 #: command -> (short help for the subcommand list, long description)
 _COMMANDS: dict[str, tuple[str, str]] = {
@@ -58,6 +78,11 @@ _COMMANDS: dict[str, tuple[str, str]] = {
         "разделение микса на стемы (wav)",
         "Разделяет микс на drums/bass/other/vocals и, при включённом флаге, "
         "дробит барабаны на kick/snare/toms/hihat/cymbals.",
+    ),
+    "drums": (
+        "барабаны → drums.mid (kick/snare/hihat)",
+        "Стемы (из кэша, если есть), поиск атак на drums-стеме, классификация "
+        "kick/snare/hihat по спектру и экспорт отдельной MIDI-дорожки на 9-м канале.",
     ),
     "midi": (
         "MIDI на стем плюс meta.json",
@@ -231,6 +256,21 @@ def _print_report(report: RunReport) -> None:
     print(f"Время: {report.elapsed_s:.1f} с")
 
 
+def _print_drums(report: DrumRunReport) -> None:
+    """Print the drum track summary: counts per piece, tempo, files."""
+    transcribe_s = report.timings.get("transcribe", 0.0)
+    print(f"Барабаны: {len(report.notes)} нот за {transcribe_s:.1f} с")
+    if report.counts:
+        for kind, count in report.counts.items():
+            print(f"  {_DRUM_LABELS.get(kind, kind):<11} {count}")
+    else:
+        print("  ударов не найдено: в drums-стеме нет атакующей составляющей")
+    print(f"BPM в MIDI: {report.bpm:.2f}")
+    if report.midi_path is not None:
+        print(f"MIDI: {report.midi_path}")
+    print(f"Время: {report.elapsed_s:.1f} с")
+
+
 def _dispatch(command: str, pipeline: Pipeline, song: Path) -> int:
     """Run one subcommand and print its result."""
     if command == "analyze":
@@ -238,6 +278,9 @@ def _dispatch(command: str, pipeline: Pipeline, song: Path) -> int:
         return EXIT_OK
     if command == "stems":
         _print_stems(pipeline.separate(song))
+        return EXIT_OK
+    if command == "drums":
+        _print_drums(pipeline.drums_to_midi(song))
         return EXIT_OK
     if command == "midi":
         report = pipeline.run(song)
@@ -300,6 +343,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_RUNTIME
     except AnalysisError as exc:
         print(f"{APP_NAME}: ошибка анализа — {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"Подсказка: {exc.hint}", file=sys.stderr)
+        return EXIT_RUNTIME
+    except TranscriptionError as exc:
+        print(f"{APP_NAME}: ошибка транскрипции — {exc}", file=sys.stderr)
         if exc.hint:
             print(f"Подсказка: {exc.hint}", file=sys.stderr)
         return EXIT_RUNTIME

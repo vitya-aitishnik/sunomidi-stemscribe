@@ -24,8 +24,9 @@ from stemscribe.cli import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMANDS = ("analyze", "stems", "midi", "run")
-STAGE_MODULES = ("separation", "transcription", "rhythm", "velocity", "export", "pipeline")
+COMMANDS = ("analyze", "stems", "drums", "midi", "run")
+STAGE_MODULES = ("separation", "transcription", "drums", "rhythm", "velocity", "export",
+                 "pipeline")
 
 
 def fake_wav(
