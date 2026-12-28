@@ -31,6 +31,19 @@ class SeparationOutOfMemory(SeparationError):
     """
 
 
+class AnalysisError(StemscribeError):
+    """The analysis stage (tempo, grid, key) could not deliver a result.
+
+    Same shape as :class:`SeparationError`: ``hint`` is the actionable second
+    line the CLI prints, e.g. which extra to install or whether the file is
+    unreadable.
+    """
+
+    def __init__(self, message: str, hint: str = "") -> None:
+        self.hint = hint
+        super().__init__(message)
+
+
 class NotImplementedStep(StemscribeError):
     """A pipeline stage exists as a placeholder only.
 

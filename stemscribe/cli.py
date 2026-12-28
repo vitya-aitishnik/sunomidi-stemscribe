@@ -20,7 +20,7 @@ from .config import (
     SUPPORTED_EXTENSIONS,
     Settings,
 )
-from .errors import NotImplementedStep, SeparationError, StemscribeError
+from .errors import AnalysisError, NotImplementedStep, SeparationError, StemscribeError
 from .pipeline import Pipeline, RunReport
 from .rhythm import AnalysisResult
 from .separation import SeparationResult
@@ -178,6 +178,8 @@ def _print_analysis(analysis: AnalysisResult) -> None:
     print(f"Тональность: {analysis.key.label()} (уверенность {analysis.key.confidence:.2f})")
     print(f"Длительность: {analysis.duration:.2f} с, долей: {len(analysis.beats)}, "
           f"сильных долей: {len(analysis.downbeats)}")
+    if analysis.meta_path is not None:
+        print(f"meta.json: {analysis.meta_path}")
 
 
 def _print_stems(separation: SeparationResult) -> None:
@@ -213,6 +215,9 @@ def _print_report(report: RunReport) -> None:
             print(f"MIDI: {path}")
         if report.exported.meta_path is not None:
             print(f"meta.json: {report.exported.meta_path}")
+    elif report.analysis is not None and report.analysis.meta_path is not None:
+        # M6 has not rewritten meta.json yet: show the analysis-only sidecar.
+        print(f"meta.json (анализ): {report.analysis.meta_path}")
     _print_blocked(report.blocked)
     print(f"Время: {report.elapsed_s:.1f} с")
 
@@ -281,6 +286,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_NOT_IMPLEMENTED
     except SeparationError as exc:
         print(f"{APP_NAME}: ошибка разделения — {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"Подсказка: {exc.hint}", file=sys.stderr)
+        return EXIT_RUNTIME
+    except AnalysisError as exc:
+        print(f"{APP_NAME}: ошибка анализа — {exc}", file=sys.stderr)
         if exc.hint:
             print(f"Подсказка: {exc.hint}", file=sys.stderr)
         return EXIT_RUNTIME

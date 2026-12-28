@@ -16,7 +16,6 @@ import pytest
 
 from stemscribe import __version__
 from stemscribe.cli import (
-    EXIT_NOT_IMPLEMENTED,
     EXIT_OK,
     EXIT_RUNTIME,
     EXIT_USAGE,
@@ -129,15 +128,16 @@ def test_rejects_unknown_device(tmp_path: Path, capsys: pytest.CaptureFixture[st
 
 
 @pytest.mark.parametrize("command", ("analyze",))
-def test_stage_stubs_exit_with_not_implemented(
-    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    song = fake_wav(tmp_path)
+def test_analyze_rejects_an_empty_file(command: str, tmp_path: Path,
+                                      capsys: pytest.CaptureFixture[str]) -> None:
+    """M2 makes ``analyze`` real: an empty file fails in the stage, not as a stub."""
+    song = tmp_path / "empty.wav"
+    song.touch()
     code = main([command, str(song), "--out", str(tmp_path / "out")])
-    assert code == EXIT_NOT_IMPLEMENTED
+    assert code == EXIT_RUNTIME
     err = capsys.readouterr().err
-    assert "ещё не реализовано" in err
-    assert "PLAN.md" in err
+    assert "пуст" in err
+    assert "ещё не реализовано" not in err
 
 
 def test_unreadable_input_fails_before_the_model(

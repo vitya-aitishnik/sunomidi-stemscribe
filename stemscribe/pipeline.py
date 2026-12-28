@@ -102,7 +102,11 @@ class Pipeline:
     # --- stages ----------------------------------------------------------------
 
     def analyze(self, song: Path) -> AnalysisResult:
-        """Tempo, beat grid, downbeats and tonality of the full mix (M2)."""
+        """Tempo, beat grid, downbeats, tonality and ``meta.json`` (M2).
+
+        The sidecar is written to ``<out>/<song>/meta.json`` inside the stage,
+        so the result carries its own ``meta_path`` and the CLI can point at it.
+        """
         path = self.validate_song(song)
         self._notify("анализ темпа, сетки и тональности")
         return estimate_rhythm(path, self.settings, progress=self._progress)
