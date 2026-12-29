@@ -22,19 +22,23 @@ where the count says, and it must last without a hole in the middle; a long note
 easier to trim in a DAW than a row of fragments to glue back together.  So the
 rules are, in order (this order is the contract — see below):
 
-1. **MERGE** (melodic) — velocity first, gap second, chords decided as a body;
-2. **MIN_GAP + MOTOR** (every stem) — a hard merge: anything still closer than
+1. **REGISTER** (melodic, a stem whose policy states ``pitch_range``) — a note outside
+   the physical range of the instrument (guitar E2..E6, bass E1..C4, piano A0..C8) is a
+   harmonic the model took for a fundamental, dropped with ``out_of_range`` before it
+   can vote in a merge or a median;
+2. **MERGE** (melodic) — velocity first, gap second, chords decided as a body;
+3. **MIN_GAP + MOTOR** (every stem) — a hard merge: anything still closer than
    1/32, *and* anything repeating one pitch faster than a hand can
    (``motor_floor_s`` = 125 ms = 8 attacks a second), whatever the velocities say;
-3. **KEY FILTER** (opt-in) — drop notes outside the key of ``meta.json``, in the
+4. **KEY FILTER** (opt-in) — drop notes outside the key of ``meta.json``, in the
    ``safe`` or ``strict`` way; it runs here because "shorter than a sixteenth" has
    to be measured before MIN_DUR stretches every note to the unit;
-4. **DEBRIS** (melodic) — a blip that is short *and* quiet is deleted before the
+5. **DEBRIS** (melodic) — a blip that is short *and* quiet is deleted before the
    legato pass could hold it until the next real attack;
-5. **LEGATO** (melodic) — carry a clipped tail to the next attack of its stem;
-6. **MIN_DUR** (melodic) — lengthen what is still short after that;
-7. **ALIGN** (every stem) — bring the stems to one offset;
-8. **QUANTIZE** (every melodic stem, and the kit by ``--quantize-percussion``) —
+6. **LEGATO** (melodic) — carry a clipped tail to the next attack of its stem;
+7. **MIN_DUR** (melodic) — lengthen what is still short after that;
+8. **ALIGN** (every stem) — bring the stems to one offset;
+9. **QUANTIZE** (every melodic stem, and the kit by ``--quantize-percussion``) —
    snap attacks to 1/16 within 30 % of a step.  On the kit the default is
    ``kick_snare``: the bass drum and the snare state the beat and belong on the
    grid, while hats and cymbals *play around* it — that 5–30 ms is the groove, and
@@ -106,10 +110,11 @@ run earlier without throwing away a note that a later rule would have saved.
 Nothing is deleted silently: a note that loses its identity to a merge becomes
 ``rejected`` with reason ``merged:<pitch>``, a blip below the song's 20th velocity
 percentile becomes ``rejected`` with ``short_quiet``, a note the key filter dropped
-becomes ``rejected`` with ``out_of_key``, and a note the short-note sweep dropped
-becomes ``rejected`` with ``drop_short``.  All of them stay in the list, and every
-filtered note is listed by pitch and time in ``humanize.json``, so the sidecar keeps
-the evidence and the owner can put a single note back by hand.
+becomes ``rejected`` with ``out_of_key``, a note the register filter found impossible
+on the instrument becomes ``rejected`` with ``out_of_range``, and a note the
+short-note sweep dropped becomes ``rejected`` with ``drop_short``.  All of them stay in
+the list, and every filtered note is listed by pitch and time in ``humanize.json``, so
+the sidecar keeps the evidence and the owner can put a single note back by hand.
 """
 
 from __future__ import annotations
@@ -133,6 +138,7 @@ from .config import (
     StemResolution,
     preset_block,
 )
+from .melodic import pitch_name
 from .rhythm import KEY_NAMES, AnalysisResult, KeyEstimate
 from .transcription import NoteEvent
 from .velocity import PERCUSSION_STEMS
@@ -149,6 +155,11 @@ REASON_OUT_OF_KEY: Final[str] = "out_of_key"
 #: Reject reason of a melodic note still shorter than the sweep's threshold after every
 #: other rule had its chance to save it (``--drop-short``).
 REASON_DROP_SHORT: Final[str] = "drop_short"
+
+#: Reject reason of a note outside the physical register of its instrument: a
+#: harmonic the transcriber took for a fundamental (E7 on a guitar is 2637 Hz, which
+#: no guitar can play), dropped before anything else touches the note.
+REASON_OUT_OF_RANGE: Final[str] = "out_of_range"
 
 #: Suffix of the accompaniment track a dense melodic stem is split into
 #: (``--split-duration``): notes at least a threshold long — chords, a pad, a held
@@ -946,6 +957,114 @@ def filter_by_key(
                 }
             )
             report.per_stem[stem] = report.per_stem.get(stem, 0) + 1
+    return report
+
+
+# --- the physical register of the instrument -------------------------------------
+
+
+@dataclass(slots=True)
+class PitchRangeReport:
+    """What the register filter did — written into ``humanize.json`` as ``pitch_range``."""
+
+    #: whether any stem of the run carried a range at all.
+    enabled: bool = False
+    #: stem -> ``[low, high]`` in MIDI, or ``None`` for a stem the table leaves open
+    #: (``other``: a synth layer can be anything).
+    ranges: dict[str, list[int] | None] = field(default_factory=dict)
+    #: every dropped note, so the owner can put one back by hand.
+    removed: list[dict[str, Any]] = field(default_factory=list)
+    per_stem: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def removed_total(self) -> int:
+        """How many notes the register filter dropped."""
+        return len(self.removed)
+
+    def as_dict(self) -> dict[str, Any]:
+        """Payload of the ``pitch_range`` block: the ranges, what went, why."""
+        return {
+            "enabled": self.enabled,
+            "ranges": dict(self.ranges),
+            "removed_total": len(self.removed),
+            "per_stem": dict(self.per_stem),
+            "removed": self.removed,
+        }
+
+
+def pitch_ranges(
+    policies: StemPolicySettings | None, stems: Sequence[str]
+) -> dict[str, tuple[int, int] | None]:
+    """The register of every stem of a run, read off the policy table.
+
+    A stem the table does not know (``vocals``) and a policy that states no range
+    (``other``, the kit) both answer ``None``: nothing is cut, which is the only safe
+    default — a wrong range would delete music, a missing one only leaves a harmonic.
+    A table switched off (``--stem-policies off``) is no table at all: every stem is
+    ``None``, because the register is a row of that table and not a global setting.
+    The lookup is :meth:`StemPolicySettings.for_stem`, so a split stem keeps the range
+    of the stem it came from (``guitar.lead`` -> ``guitar``).
+    """
+    if policies is not None and not policies.enabled:
+        policies = None
+    ranges: dict[str, tuple[int, int] | None] = {}
+    for stem in sorted(set(stems)):
+        if not stem or stem in PERCUSSION_STEMS:
+            continue
+        policy = policies.for_stem(stem) if policies is not None else None
+        ranges[stem] = None if policy is None else policy.pitch_range
+    return ranges
+
+
+def filter_by_pitch_range(
+    notes: Sequence[NoteEvent],
+    ranges: Mapping[str, tuple[int, int] | None],
+) -> PitchRangeReport:
+    """Drop notes the instrument cannot physically play, before anything else.
+
+    A guitar is an E2..E6 instrument; basic-pitch happily reports F#2..E7 on a guitar
+    stem, and 2637 Hz is a harmonic of the string, not a note — the model heard the
+    second partial of a high note and called it a fundamental.  The same is true of a
+    bass above C4 (a leaking guitar, a fifth harmonic) and of a piano outside A0..C8.
+    Those notes are not debris of the *performance*, they are impossible on the
+    instrument, so the stage marks them ``rejected`` with ``out_of_range`` and the
+    export never sees them; the count and the list land in the ``pitch_range`` block
+    of ``humanize.json``.
+
+    Running first is the point: a harmonic must not have voted in MERGE, in the
+    velocity median or in the key filter before being cut, and the reasons of the
+    sidecar stay honest (``_drop`` keeps the first reason a note got).
+
+    ``ranges`` maps a stem to its ``(low, high)`` in MIDI, or to ``None`` when the
+    stem is unbounded (``other``, the kit, a stem the table does not know).  A note of
+    an unbounded stem is never touched.
+    """
+    report = PitchRangeReport(enabled=any(value is not None for value in ranges.values()))
+    report.ranges = {
+        stem: None if value is None else [int(value[0]), int(value[1])]
+        for stem, value in sorted(ranges.items())
+    }
+    for note in sorted(notes, key=lambda item: (item.stem, item.start, item.pitch)):
+        if note.rejected:
+            continue
+        bounds = ranges.get(note.stem)
+        if bounds is None:
+            continue
+        low, high = bounds
+        if low <= note.pitch <= high:
+            continue
+        _drop(note, REASON_OUT_OF_RANGE)
+        report.removed.append(
+            {
+                "stem": note.stem,
+                "pitch": note.pitch,
+                "name": pitch_name(note.pitch),
+                "start": round(note.start, 3),
+                "velocity": note.velocity,
+                "duration_ms": round(note.duration * 1000.0, 1),
+            }
+        )
+        report.per_stem[note.stem] = report.per_stem.get(note.stem, 0) + 1
     return report
 
 
@@ -3364,6 +3483,9 @@ class HumanizeStats:
     totals: dict[str, Any] = field(default_factory=dict)
     #: what the key filter did; see :class:`KeyFilterReport`.
     key_filter: dict[str, Any] = field(default_factory=dict)
+    #: what the register filter did — notes impossible on the instrument; see
+    #: :class:`PitchRangeReport`.
+    pitch_range: dict[str, Any] = field(default_factory=dict)
     #: what the short-note sweep did; see :class:`DropShortReport`.
     drop_short: dict[str, Any] = field(default_factory=dict)
     #: what the percussion mode did; see :class:`PercussionQuantizeReport`.
@@ -3399,6 +3521,7 @@ class HumanizeStats:
             "totals": self.totals,
             "acceptance": self.acceptance(),
             "key_filter": self.key_filter,
+            "pitch_range": self.pitch_range,
             "drop_short": self.drop_short,
             "percussion_quantize": self.percussion_quantize,
             "split": self.split,
@@ -3460,6 +3583,7 @@ class HumanizeStats:
             f"(короче 1/16 — {totals.get('short_share_of_sixteenth', 0.0) * 100.0:.1f}%); "
             f"нот {totals.get('notes_before', 0)} → {totals.get('notes_after', 0)}"
             + self._key_line()
+            + self._pitch_range_line()
             + self._drop_short_line()
             + self._percussion_line()
             + self._split_line()
@@ -3589,6 +3713,21 @@ class HumanizeStats:
             f"({block.get('mode')}, {block.get('tonic')} {block.get('key_mode')})"
         )
 
+    def _pitch_range_line(self) -> str:
+        """The register part of the summary: nothing when nothing was cut."""
+        block = self.pitch_range
+        if not block or not block.get("enabled"):
+            return ""
+        if not block.get("removed_total"):
+            return "; вне диапазона инструмента ничего не убрано"
+        per_stem = ", ".join(
+            f"{stem} {count}" for stem, count in sorted((block.get("per_stem") or {}).items())
+        )
+        return (
+            f"; вне диапазона инструмента убрано {block.get('removed_total', 0)}"
+            + (f" ({per_stem})" if per_stem else "")
+        )
+
     def _drop_short_line(self) -> str:
         """The short-note sweep part of the summary: nothing in ``off``."""
         block = self.drop_short
@@ -3629,9 +3768,10 @@ def humanize(
 ) -> HumanizeStats:
     """Clean the note text up so the MIDI sounds played instead of transcribed.
 
-    Runs MERGE → MIN_GAP+MOTOR → KEY FILTER → DEBRIS → LEGATO → MIN_DUR → ALIGN →
-    QUANTIZE → LEGATO-TOUCH → DROP-SHORT → SPLIT over ``notes`` in place.  The order is
-    the contract the module docstring explains: a fragment is merged before it can be
+    Runs REGISTER → MERGE → MIN_GAP+MOTOR → KEY FILTER → DEBRIS → LEGATO → MIN_DUR →
+    ALIGN → QUANTIZE → LEGATO-TOUCH → DROP-SHORT → SPLIT over ``notes`` in place.  The
+    order is the contract the module docstring explains: a harmonic of the instrument
+    is cut before it can vote in a merge, a fragment is merged before it can be
     judged too short, the motor ceiling is applied to every stem before any tail is
     carried, the touch-up pass comes last because only the grid move can re-open a
     joint, and the short-note sweep comes after all of them because it deletes what
@@ -3725,6 +3865,33 @@ def humanize(
     # profile by definition.  A slow profile never loosens it.
     short_threshold = min(thresholds.unit_s, thresholds.min_duration_s)
     before = _stem_snapshot(notes, grid, thresholds.unit_s, short_threshold)
+
+    # 0. REGISTER — a note the instrument cannot physically play is not a note to
+    #    clean up but a harmonic the model took for a fundamental: a guitar stem came
+    #    back with F#2..E7 and 2637 Hz is beyond any fretboard.  It runs before MERGE
+    #    so a phantom does not vote in a merge, a velocity median or the key filter,
+    #    and before the "before" snapshot is compared with the "after" one — the owner
+    #    sees how many of the 315 guitar notes were harmonics, which is the number he
+    #    asked for.  No range on the stem (``other``, the kit, an unknown stem) means
+    #    no cut: a synth layer can be anything.
+    range_by_stem = pitch_ranges(policies, melodic)
+    range_report = filter_by_pitch_range(notes, range_by_stem)
+    if range_report.enabled:
+        if range_report.removed:
+            per_stem = ", ".join(
+                f"{stem} {count}" for stem, count in sorted(range_report.per_stem.items())
+            )
+            _emit(
+                progress,
+                "нормализация: вне диапазона инструмента убрано "
+                f"{range_report.removed_total} ({per_stem})",
+            )
+        else:
+            _emit(
+                progress,
+                "нормализация: вне диапазона инструмента ничего не убрано",
+            )
+
     # The weighted split's features are measured here, on the **raw** notes: from the
     # next line on, MERGE folds fragments, LEGATO carries tails and MIN_DUR stretches
     # short notes, and a stretched length is how one line came to look like a
@@ -4063,6 +4230,7 @@ def humanize(
         notes, config, policies, bpm=thresholds.bpm, quantize=mode
     )
     stats.key_filter = key_report.as_dict()
+    stats.pitch_range = range_report.as_dict()
     stats.drop_short = drop_report.as_dict()
     stats.percussion_quantize = percussion_report.as_dict()
     stats.reference_stem = align.reference
@@ -4240,6 +4408,10 @@ def stem_policy_block(
             quantize=quantize,
             drop_short=resolution.settings.drop_short,
         )
+        policy = policies.for_stem(stem) if policies.enabled else None
+        register = (
+            None if policy is None or policy.pitch_range is None else list(policy.pitch_range)
+        )
         block["stems"][stem] = {
             "policy": resolution.policy,
             "applied": resolution.applied,
@@ -4248,6 +4420,10 @@ def stem_policy_block(
             "drop_short": resolution.settings.drop_short,
             "key_filter": resolution.settings.key_filter,
             "split_basis": resolution.settings.split_basis,
+            # The register is not a knob of the stage but physics of the instrument:
+            # it is written here so a row says why the guitar of this run has no note
+            # above E6, ``None`` meaning "unbounded" (``other``, the kit).
+            "pitch_range": register,
             "min_duration_ms": _ms(thresholds.min_duration_s),
             "merge_gap_ms": _ms(thresholds.merge_gap_s),
             "drop_short_ms": _ms(thresholds.drop_short_s),

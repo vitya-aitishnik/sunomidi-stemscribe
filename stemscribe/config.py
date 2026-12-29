@@ -124,9 +124,9 @@ STEM_POLICY_MODES: Final[tuple[str, ...]] = ("on", "off")
 #: ``two`` is the five-track mode of the owner's second listening: ``other`` is
 #: divided into **exactly two** tracks by its own median note length
 #: (``other.long``/``other.short``, no k-means, both with the strictest filter of the
-#: table), ``guitar`` is played one step stricter than the soft default (1.25/``strict``
-#: /``safe``), ``bass`` and ``drums`` keep the policies they had.  Five tracks:
-#: ``bass``, ``other.long``, ``other.short``, ``guitar``, ``drums``.
+#: table), ``guitar`` is played two steps stricter than the soft default
+#: (1.5/``strict``/``strict``), ``bass`` and ``drums`` keep the policies they had.
+#: Five tracks: ``bass``, ``other.long``, ``other.short``, ``guitar``, ``drums``.
 PRESET_MODES: Final[tuple[str, ...]] = ("full", "simple", "two")
 
 #: The preset a run gets when the owner did not name one.
@@ -146,6 +146,10 @@ PRESET_DESCRIPTIONS: Final[dict[str, str]] = {
 #: :class:`HumanizeSettings` stays global: a policy describes an *instrument*, and
 #: an instrument changes how much room the hands need, how strictly a wrong note is
 #: cut and how a dense part is divided — not the motor ceiling of a hand.
+#:
+#: :attr:`StemPolicy.pitch_range` is deliberately absent: it is not a setting of the
+#: stage (nothing in :class:`HumanizeSettings` mirrors it) but physics of the
+#: instrument, applied by the stage itself to every stem of the table.
 STEM_POLICY_FIELDS: Final[tuple[str, ...]] = (
     "play_speed",
     "drop_short",
@@ -1218,10 +1222,42 @@ class StemPolicy:
     key_filter: str | None = None
     #: ``--split-basis``: ``off`` or ``weights``.
     split_basis: str | None = None
+    #: lowest and highest MIDI pitch the instrument can physically play.  A note
+    #: outside it is a harmonic the transcriber took for a fundamental (E7 on a
+    #: guitar) and is dropped by the stage with ``out_of_range`` instead of being
+    #: exported.  ``None`` is "anything goes" and is right for a synth layer.
+    #:
+    #: This knob is *not* one of :data:`STEM_POLICY_FIELDS`: those four are fields
+    #: of :class:`HumanizeSettings` and are copied onto it by
+    #: :meth:`StemPolicySettings.resolve`, while the register is physics of the
+    #: instrument and is applied by the stage itself, stem by stem.
+    pitch_range: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.label, str) or not self.label.strip():
             raise ValueError(f"stem policy label must be a non-empty string, got {self.label!r}")
+        if self.pitch_range is not None:
+            if not isinstance(self.pitch_range, (tuple, list)):
+                raise ValueError(
+                    f"stem policy pitch_range must be a (low, high) pair, got {self.pitch_range!r}"
+                )
+            low_high = tuple(self.pitch_range)
+            if len(low_high) != 2:
+                raise ValueError(
+                    f"stem policy pitch_range must be a (low, high) pair, got {self.pitch_range!r}"
+                )
+            low, high = low_high
+            if not isinstance(low, int) or not isinstance(high, int):
+                raise ValueError(
+                    f"stem policy pitch_range must hold two MIDI numbers, got {self.pitch_range!r}"
+                )
+            if not 0 <= low < high <= 127:
+                raise ValueError(
+                    "stem policy pitch_range must satisfy 0 <= low < high <= 127, "
+                    f"got {low}..{high}"
+                )
+            if not isinstance(self.pitch_range, tuple):  # a list is accepted, normalised
+                object.__setattr__(self, "pitch_range", (low, high))
         if self.play_speed is not None:
             play_speed_multiplier(self.play_speed)  # a typo must fail here
         if self.drop_short is not None and self.drop_short not in DROP_SHORT_MODES:
@@ -1250,7 +1286,7 @@ class StemPolicy:
 
     def is_empty(self) -> bool:
         """Whether the policy sets nothing at all (``drums``: no policy, by design)."""
-        return not self.values()
+        return not self.values() and self.pitch_range is None
 
     def as_dict(self) -> dict[str, Any]:
         """The policy as written into ``humanize.json``: its label and its knobs."""
@@ -1276,22 +1312,47 @@ STRICT_STEM_POLICY: Final[StemPolicy] = StemPolicy(
 #: rolled chord, a hammer-on — and those are the music, not debris, so nothing is
 #: lengthened (``normal``), only a short *and* quiet out-of-scale note is dropped
 #: (``safe``/``safe``), and the stem keeps every melisma it was played with.
+#:
+#: The register is the one thing the two instruments do **not** share: a guitar
+#: stops at E6 (MIDI 88, the 24th fret of the high E) and a piano runs A0..C8.  A
+#: guitar note above E6 is never a guitar note — it is a harmonic of the string
+#: basic-pitch mistook for a fundamental (the guitar stem of ``track3`` came back
+#: with F#2–E7, and 2637 Hz cannot be played on the instrument), so the stage cuts
+#: it with ``out_of_range`` instead of exporting it.
+GUITAR_PITCH_RANGE: Final[tuple[int, int]] = (40, 88)   # E2..E6
+PIANO_PITCH_RANGE: Final[tuple[int, int]] = (21, 108)   # A0..C8
+BASS_PITCH_RANGE: Final[tuple[int, int]] = (28, 60)     # E1..C4, as M4 flags it
+
 SOFT_STEM_POLICY: Final[StemPolicy] = StemPolicy(
     "soft",
     play_speed="normal",
     drop_short="safe",
     key_filter="safe",
+    pitch_range=GUITAR_PITCH_RANGE,
+)
+
+#: ``piano``: the same soft hand on a much wider keyboard.  A separate object only
+#: because of the register — the four cleanup knobs are the soft row of the table.
+PIANO_STEM_POLICY: Final[StemPolicy] = StemPolicy(
+    "soft",
+    play_speed="normal",
+    drop_short="safe",
+    key_filter="safe",
+    pitch_range=PIANO_PITCH_RANGE,
 )
 
 #: ``bass``: the slow hand, the strict ear.  One note at a time and no room to play
 #: fast (``slow``, k = 1.25), a wrong pitch is a wrong pitch whatever its length
 #: (``strict`` key filter), but the sweep stays ``safe``: a short bass note is often
 #: a real ghost note under the groove.  No split — ``bass`` is one line by definition.
+#: E1..C4 is the same register M4 flags, now enforced: a bass note above C4 is a
+#: harmonic of the line, not the line.
 BASS_STEM_POLICY: Final[StemPolicy] = StemPolicy(
     "bass",
     play_speed="slow",
     drop_short="safe",
     key_filter="strict",
+    pitch_range=BASS_PITCH_RANGE,
 )
 
 #: ``other`` under ``--preset two``: the strict profile of the table — the widest
@@ -1307,17 +1368,19 @@ TWO_OTHER_POLICY: Final[StemPolicy] = StemPolicy(
     split_basis="median",
 )
 
-#: ``guitar`` under ``--preset two``: the soft hand of the table, one step stricter.
-#: The owner's "для гитары чуть строже": the hands are a little slower (k = 1.25
-#: instead of 1.0, so the minimum note and the merge window widen), a note still
-#: short after the clean-up goes (``strict`` instead of ``safe``), but the key filter
-#: stays ``safe`` — a blue note the player meant is the music, not debris, and the
-#: guitar keeps every ornament it was played with.
+#: ``guitar`` under ``--preset two``: the soft hand of the table, two steps stricter.
+#: The owner's "можем чуть строже гитару парсить", measured against the first ``two``
+#: run: the hands are slower (k = 1.5, so the minimum note and the merge window widen)
+#: and the key filter goes ``strict`` — on a guitar solo a note outside the scale is
+#: more often a harmonic the model read as a pitch than a blue note meant by the
+#: player.  The sweep stays ``strict`` as before, and the register is the guitar's
+#: E2..E6, which is what actually removes the impossible high notes of the stem.
 TWO_GUITAR_POLICY: Final[StemPolicy] = StemPolicy(
     "strict-guitar",
-    play_speed=1.25,
+    play_speed=1.5,
     drop_short="strict",
-    key_filter="safe",
+    key_filter="strict",
+    pitch_range=GUITAR_PITCH_RANGE,
 )
 
 #: ``drums``: no policy at all.  A hit is short by nature, has no length to stretch
@@ -1334,7 +1397,7 @@ DEFAULT_STEM_POLICIES: Final[dict[str, StemPolicy]] = {
     "other.pad": STRICT_STEM_POLICY,
     "pad": STRICT_STEM_POLICY,
     "guitar": SOFT_STEM_POLICY,
-    "piano": SOFT_STEM_POLICY,
+    "piano": PIANO_STEM_POLICY,
     "bass": BASS_STEM_POLICY,
     "drums": NO_STEM_POLICY,
 }

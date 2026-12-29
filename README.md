@@ -149,7 +149,7 @@ out/<song>/
 | Стем при `two` | play_speed | drop_short | key_filter | split_basis |
 |---|---|---|---|---|
 | `other` | `2.0` | `strict` | `strict` | `median` |
-| `guitar` | `1.25` | `strict` | `safe` | — |
+| `guitar` | `1.5` | `strict` | `strict` | — |
 | `bass`, `piano`, `drums` | как обычной таблицей | | | |
 
 `median` — новое значение `--split-basis`: k-means не запускается вообще, порог —
@@ -176,9 +176,19 @@ out/<song>/
 | Стем | play_speed | drop_short | key_filter | split_basis |
 |---|---|---|---|---|
 | `other`, `other.pad`, `pad` | `2.0` (самый широкий кламп) | `strict` | `strict` | `weights` |
-| `guitar`, `piano` | `normal` | `safe` | `safe` | — |
+| `guitar` | `normal` | `safe` | `safe` | — |
+| `piano` | `normal` | `safe` | `safe` | — |
 | `bass` | `slow` | `safe` | `strict` | — |
 | `drums` | — | — | — | — (политик нет) |
+
+Пятое поле политики — `pitch_range`: физический регистр инструмента в MIDI, а не
+настройка строгости. `guitar` — E2–E6 (40–88), `bass` — E1–C4 (28–60), `piano` —
+A0–C8 (21–108), `other` — без ограничения (синт может быть любым). Нота вне
+диапазона — это гармоника, которую basic-pitch принял за основную (E7 на гитаре =
+2637 Гц, на грифе недостижимо), поэтому стадия помечает её `rejected` с причиной
+`out_of_range` и не экспортирует; счёт и список — блок `pitch_range` в
+`midi/humanize.json` (`ranges` по стемам, `removed_total`, `per_stem`, `removed`).
+Фильтр работает во всех пресетах, потому что это физика инструмента, а не строгость.
 
 Политика применяется к стему по точному имени, затем по базе (`guitar.lead` →
 `guitar`). Явный флаг (`--play-speed`, `--drop-short`, `--key-filter`,

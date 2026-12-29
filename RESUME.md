@@ -14,7 +14,7 @@
 ## Пресеты (главное для продолжения)
 - `--preset full` (по умолчанию) — other делится k-means на chords/lead/pad.
 - `--preset simple` — other одной дорожкой, 4 дорожки в файле.
-- `--preset two` — other ровно на две дорожки по медианной длительности (other.long / other.short), обе с максимальной чисткой (2.0 / strict / strict), k-means не запускается; гитара строже (play_speed 1.25, drop_short strict, лад safe); bass и drums как в таблице. 5 дорожек.
+- `--preset two` — other ровно на две дорожки по медианной длительности (other.long / other.short), обе с максимальной чисткой (2.0 / strict / strict), k-means не запускается; гитара строже (play_speed 1.5, drop_short strict, лад strict); bass и drums как в таблице. 5 дорожек. Диапазон инструмента (`pitch_range` политики) режет гармоники во всех пресетах: guitar E2–E6, bass E1–C4, piano A0–C8, other без ограничения.
   Порог = медиана длительности other после нормализации, но до удаления коротких (`median_s` меряется перед DROP-SHORT); короткая половина растягивается до минимальной ноты +20 %, не выше 250 мс.
 
 ## Пост-процессинг

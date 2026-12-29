@@ -295,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
                      "политик); two — пять дорожек: other ровно двумя по медианной "
                      "длине (other.long/other.short, обе — самый строгий фильтр: "
                      "play_speed 2.0, drop-short strict, лад strict), guitar строже "
-                     "(play_speed 1.25, drop-short strict, лад safe), bass и drums "
+                     "(play_speed 1.5, drop-short strict, лад strict), bass и drums "
                      "как в таблице. --play-speed, --drop-short и --key-filter "
                      "сильнее пресета. simple и two несовместимы с --split-basis "
                      "и --split-duration",

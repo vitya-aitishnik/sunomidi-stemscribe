@@ -33,6 +33,7 @@ from stemscribe.humanize import (
     REASON_DROP_SHORT,
     REASON_MERGED,
     REASON_OUT_OF_KEY,
+    REASON_OUT_OF_RANGE,
     REASON_SHORT_QUIET,
     align_stems,
     attack_density,
@@ -46,6 +47,7 @@ from stemscribe.humanize import (
     enforce_min_duration,
     extend_legato,
     filter_by_key,
+    filter_by_pitch_range,
     grid_times,
     humanize,
     kmeans_vectors,
@@ -58,6 +60,7 @@ from stemscribe.humanize import (
     overlap_polyphony,
     percussion_family,
     percussion_pitch_quantized,
+    pitch_ranges,
     quantize_notes,
     snapshot_percussion,
     split_by_duration,
@@ -3212,10 +3215,11 @@ def test_the_two_preset_rows_of_the_sidecar_are_the_stricter_ones(tmp_path: Path
 
     guitar = rows["guitar"]
     assert guitar["policy"] == "strict-guitar"
-    assert guitar["play_speed"] == 1.25
+    assert guitar["play_speed"] == 1.5
     assert guitar["drop_short"] == "strict"      # was ``safe`` in the soft default
-    assert guitar["key_filter"] == "safe"        # the blue note still stays
-    assert guitar["play_speed_k"] == pytest.approx(1.25)
+    assert guitar["key_filter"] == "strict"      # a harmonic is no blue note
+    assert guitar["play_speed_k"] == pytest.approx(1.5)
+    assert guitar["pitch_range"] == [40, 88]     # E2..E6, the instrument itself
 
     # bass and drums are the rows of the default table, unchanged.
     plain = Settings()
@@ -3237,3 +3241,154 @@ def test_the_two_preset_rows_of_the_sidecar_are_the_stricter_ones(tmp_path: Path
             else:
                 assert two_row["split_basis"] == expected.split_basis
 
+
+
+# --- the physical register of the instrument ------------------------------------
+
+
+def test_a_note_the_instrument_cannot_play_is_rejected_with_out_of_range() -> None:
+    """E7 on a guitar is 2637 Hz: a harmonic, not a note.  The stage cuts it."""
+    notes = [
+        note(64, 0.0, 0.5, stem="guitar"),        # E4, the instrument plays it
+        note(88, 1.0, 1.5, stem="guitar"),        # E6, the top of the fretboard
+        note(100, 2.0, 2.5, stem="guitar"),       # E7, impossible on a guitar
+        note(38, 3.0, 3.5, stem="guitar"),        # D2, below the low E
+    ]
+
+    report = filter_by_pitch_range(notes, {"guitar": (40, 88)})
+
+    assert [item.pitch for item in accepted(notes)] == [64, 88]
+    assert [item.reject_reason for item in notes if item.rejected] == ["out_of_range"] * 2
+    assert report.removed_total == 2
+    assert report.per_stem == {"guitar": 2}
+    assert report.ranges == {"guitar": [40, 88]}
+    payload = report.as_dict()
+    assert payload["enabled"] is True
+    assert payload["removed_total"] == 2
+    dropped = payload["removed"]
+    assert [entry["pitch"] for entry in dropped] == [100, 38]
+    assert [entry["name"] for entry in dropped] == ["E7", "D2"]
+    assert set(dropped[0]) == {"stem", "pitch", "name", "start", "velocity", "duration_ms"}
+
+
+def test_a_stem_without_a_range_keeps_every_pitch() -> None:
+    """``other`` is a synth layer: 120 is as legal there as 30, and nothing is cut."""
+    notes = [note(120, 0.0, 0.5, stem="other"), note(30, 1.0, 1.5, stem="other")]
+
+    report = filter_by_pitch_range(notes, {"other": None})
+
+    assert len(accepted(notes)) == 2
+    assert report.removed_total == 0
+    assert report.per_stem == {}
+    assert report.enabled is False          # nothing was bounded, nothing was tested
+    assert report.as_dict()["ranges"] == {"other": None}
+
+
+def test_the_register_filter_leaves_notes_another_rule_already_rejected() -> None:
+    """A note the key filter dropped keeps its own reason; the first reason wins."""
+    notes = [
+        note(100, 0.0, 0.5, stem="guitar", rejected=True, reason=REASON_OUT_OF_KEY),
+        note(100, 1.0, 1.5, stem="guitar"),
+    ]
+
+    report = filter_by_pitch_range(notes, {"guitar": (40, 88)})
+
+    assert notes[0].reject_reason == REASON_OUT_OF_KEY
+    assert notes[1].reject_reason == REASON_OUT_OF_RANGE
+    assert report.removed_total == 1
+
+
+def test_the_register_of_a_stem_is_read_off_the_policy_table() -> None:
+    """A split stem keeps the register of the stem it came from, the kit has none."""
+    ranges = pitch_ranges(
+        StemPolicySettings(), ["guitar", "guitar.lead", "bass", "piano", "other", "drums", "kazoo"]
+    )
+
+    assert ranges == {
+        "guitar": (40, 88),
+        "guitar.lead": (40, 88),
+        "bass": (28, 60),
+        "piano": (21, 108),
+        "other": None,
+        "kazoo": None,          # a stem the table does not know: never cut
+    }
+    assert pitch_ranges(None, ["guitar"]) == {"guitar": None}   # a bare call cuts nothing
+
+
+def test_the_stage_cuts_the_impossible_notes_and_writes_them_down(tmp_path: Path) -> None:
+    """``--preset two``: the guitar loses its harmonics, ``other`` loses nothing."""
+    notes = [
+        note(64, 0.0, 0.6, stem="guitar", velocity=100),
+        note(100, 1.0, 1.6, stem="guitar", velocity=100),   # E7: a harmonic of E5
+        note(96, 2.0, 2.6, stem="guitar", velocity=100),    # C7: above the fretboard
+        note(48, 0.0, 0.6, stem="bass", velocity=100),
+        note(65, 1.0, 1.6, stem="bass", velocity=100),      # F4: no bass plays that
+        note(110, 0.0, 0.6, stem="other", velocity=100),    # a synth pad: kept
+    ]
+    settings = Settings.from_cli(out=tmp_path, preset="two")
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+    payload = json.loads(write_stats(stats, tmp_path / "humanize.json").read_text("utf-8"))
+
+    assert [item.pitch for item in notes if item.reject_reason == "out_of_range"] == [100, 96, 65]
+    assert notes[5].rejected is False                     # ``other`` has no register
+    block = payload["pitch_range"]
+    assert block["enabled"] is True
+    assert block["removed_total"] == 3
+    assert block["per_stem"] == {"bass": 1, "guitar": 2}
+    assert block["ranges"]["guitar"] == [40, 88]
+    assert block["ranges"]["bass"] == [28, 60]
+    assert block["ranges"]["other"] is None
+    assert [(entry["stem"], entry["pitch"]) for entry in block["removed"]] == [
+        ("bass", 65),
+        ("guitar", 100),
+        ("guitar", 96),
+    ]
+    # The register is physics, so the preset of the run does not move it.
+    assert payload["stem_policies"]["stems"]["guitar"]["pitch_range"] == [40, 88]
+    assert "вне диапазона инструмента убрано 3" in stats.summary_line()
+
+
+def test_the_register_filter_cuts_before_a_harmonic_can_join_the_cleanup() -> None:
+    """A phantom 30 ms after a real note must be gone, not glued to it or carried on."""
+    notes = [
+        note(64, 1.0, 1.4, stem="guitar", velocity=100),
+        note(100, 1.03, 1.4, stem="guitar", velocity=98),   # 30 ms later, impossible
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=Settings.from_cli())
+
+    assert [item.pitch for item in accepted(notes)] == [64]
+    assert notes[1].reject_reason == "out_of_range"
+    # The real note kept the length the player gave it: no tail of the phantom, no
+    # merge window it never entered.  ALIGN may move both ends, the length stays.
+    assert notes[0].duration == pytest.approx(0.4, abs=1e-3)
+    # The sidecar counts the pair as it came in, so the cut is visible, not silent.
+    assert stats.stems["guitar"]["notes_before"] == 2
+    assert stats.stems["guitar"]["notes_after"] == 1
+    assert stats.pitch_range["per_stem"] == {"guitar": 1}
+
+
+def test_a_bare_humanize_settings_has_no_register_to_enforce() -> None:
+    """A direct call carries no policy table: E7 stays, and the block says so."""
+    notes = [note(100, 0.0, 0.5, stem="guitar", velocity=100)]
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=HumanizeSettings())
+
+    assert notes[0].rejected is False
+    assert stats.pitch_range["enabled"] is False
+    assert stats.pitch_range["removed_total"] == 0
+    assert "вне диапазона" not in stats.summary_line()
+
+
+def test_switching_the_policy_table_off_switches_the_register_off_too() -> None:
+    """The register lives in the table: no table, no cut, and the block says so."""
+    notes = [note(100, 0.0, 0.6, stem="guitar", velocity=100)]
+    settings = Settings.from_cli(stem_policies="off")
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+
+    assert notes[0].rejected is False
+    assert stats.pitch_range["enabled"] is False
+    assert stats.pitch_range["ranges"] == {"guitar": None}
+    assert stats.stem_policies["stems"]["guitar"]["pitch_range"] is None

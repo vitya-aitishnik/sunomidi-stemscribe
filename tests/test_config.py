@@ -15,6 +15,8 @@ from stemscribe.config import (
     DEFAULT_STEMS,
     DRUM_STEMS,
     PRESET_DESCRIPTIONS,
+    PRESET_MODES,
+    STEM_POLICY_FIELDS,
     HumanizeSettings,
     Settings,
     SplitWeights,
@@ -289,7 +291,11 @@ def test_the_owner_s_table_is_the_default_and_on_by_default() -> None:
     assert soft.label == "soft"
     assert (soft.play_speed, soft.drop_short, soft.key_filter) == ("normal", "safe", "safe")
     assert soft.split_basis is None            # the guitar is not divided
-    assert DEFAULT_STEM_POLICIES["piano"] is soft
+    assert soft.pitch_range == (40, 88)        # E2..E6, the instrument's own register
+    # The piano plays the same soft hand on a wider keyboard: one row, two registers.
+    piano = DEFAULT_STEM_POLICIES["piano"]
+    assert (piano.play_speed, piano.drop_short, piano.key_filter) == ("normal", "safe", "safe")
+    assert piano.pitch_range == (21, 108)      # A0..C8
 
     bass = DEFAULT_STEM_POLICIES["bass"]
     assert (bass.play_speed, bass.drop_short, bass.key_filter) == ("slow", "safe", "strict")
@@ -551,13 +557,15 @@ def test_preset_two_is_the_owner_s_five_track_combination() -> None:
     )
     assert other.settings.split_basis == "median"     # two tracks, no k-means
 
-    # A guitar one step stricter than the soft row of the table, the key filter kept.
+    # A guitar two steps stricter than the soft row of the table, key filter included.
     guitar = two.stem_policies.resolve("guitar", two.humanize)
     assert guitar.policy == "strict-guitar"
-    assert guitar.settings.play_speed == 1.25
+    assert guitar.settings.play_speed == 1.5
     assert guitar.settings.drop_short == "strict"
-    assert guitar.settings.key_filter == "safe"
+    assert guitar.settings.key_filter == "strict"
     assert guitar.settings.split_basis == "off"      # the guitar is not divided
+    # The register is physics, not strictness: it is the same E2..E6 in every preset.
+    assert two.stem_policies.for_stem("guitar").pitch_range == (40, 88)
 
     # The halves keep the row of the stem they came from, so both are strict.
     for half in ("other.long", "other.short"):
@@ -688,3 +696,56 @@ def test_the_median_base_is_a_named_split_basis() -> None:
     row = StemPolicy("strict-two", split_basis="median")
     assert row.values()["split_basis"] == "median"
 
+
+
+# --- the register of the instrument (pitch_range) -------------------------------
+
+
+def test_every_instrument_states_the_register_it_can_play() -> None:
+    """Guitar E2..E6, bass E1..C4, piano A0..C8; ``other`` is a synth and stays open."""
+    assert DEFAULT_STEM_POLICIES["guitar"].pitch_range == (40, 88)    # E2..E6
+    assert DEFAULT_STEM_POLICIES["bass"].pitch_range == (28, 60)      # E1..C4
+    assert DEFAULT_STEM_POLICIES["piano"].pitch_range == (21, 108)    # A0..C8
+    # A pad can be any synth, and a kit has no pitch to speak of.
+    assert DEFAULT_STEM_POLICIES["other"].pitch_range is None
+    assert DEFAULT_STEM_POLICIES["other.pad"].pitch_range is None
+    assert DEFAULT_STEM_POLICIES["drums"].pitch_range is None
+    assert StemPolicy("free").pitch_range is None
+
+
+def test_the_register_is_physics_and_survives_every_preset() -> None:
+    """full/simple/two differ in strictness, not in what an instrument can play."""
+    for preset in PRESET_MODES:
+        table = preset_stem_policies(preset)
+        assert table["guitar"].pitch_range == (40, 88)
+        assert table["bass"].pitch_range == (28, 60)
+        assert table["piano"].pitch_range == (21, 108)
+        assert table["other"].pitch_range is None
+
+
+def test_the_register_is_not_one_of_the_four_stage_knobs() -> None:
+    """``pitch_range`` is not copied onto ``HumanizeSettings``: the stage applies it."""
+    policy = StemPolicy("soft", play_speed="normal", pitch_range=(40, 88))
+
+    assert "pitch_range" not in STEM_POLICY_FIELDS
+    assert policy.values() == {"play_speed": "normal"}
+    assert policy.as_dict() == {"label": "soft", "play_speed": "normal"}
+    assert not policy.is_empty()          # a register alone is a policy that does something
+    assert StemPolicy("register", pitch_range=(0, 127)).values() == {}
+    assert not StemPolicy("register", pitch_range=(0, 127)).is_empty()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [(88, 40), (40, 40), (-1, 88), (40, 128), (40,), (40, 88, 90), "E2-E6", 88, (40.0, 88)],
+)
+def test_a_register_that_is_not_a_midi_pair_of_low_then_high_fails(value: object) -> None:
+    with pytest.raises(ValueError, match="pitch_range"):
+        StemPolicy("soft", pitch_range=value)  # type: ignore[arg-type]
+
+
+def test_a_list_register_is_normalised_to_an_integer_pair() -> None:
+    policy = StemPolicy("soft", pitch_range=[40, 88])  # type: ignore[arg-type]
+
+    assert policy.pitch_range == (40, 88)
+    assert isinstance(policy.pitch_range, tuple)
