@@ -13,6 +13,7 @@ from stemscribe.config import (
     APP_NAME,
     DEFAULT_STEMS,
     DRUM_STEMS,
+    HumanizeSettings,
     Settings,
     VelocitySettings,
     slugify,
@@ -103,3 +104,56 @@ def test_version_matches_pyproject() -> None:
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert metadata["project"]["version"] == __version__
     assert metadata["project"]["name"] == APP_NAME
+
+
+# --- --split-duration -----------------------------------------------------------
+
+
+def test_split_duration_is_off_by_default() -> None:
+    humanize = HumanizeSettings()
+
+    assert humanize.split_duration == "off"
+    assert humanize.split_duration_s(88.24) is None
+    assert humanize.split_duration_name(88.24) == "off"
+
+
+def test_split_duration_auto_is_one_and_a_half_sixteenths() -> None:
+    """The line is drawn at a bit over a sixteenth, so a held chord is on one side."""
+    auto = HumanizeSettings(split_duration="auto")
+
+    assert auto.split_duration_s(96.77) == pytest.approx(0.2325, abs=0.001)  # unit 155 ms
+    assert auto.split_duration_s(120.0) == pytest.approx(0.1875)             # unit 125 ms
+    # Deliberately not scaled by the profile: slow hands do not move the chord line.
+    slow = HumanizeSettings(split_duration="auto", play_speed="slow")
+    assert slow.split_duration_s(96.77) == auto.split_duration_s(96.77)
+
+
+def test_split_duration_auto_is_clamped_to_playable_milliseconds() -> None:
+    auto = HumanizeSettings(split_duration="auto")
+
+    assert auto.split_duration_s(240.0) == pytest.approx(0.120)  # 94 ms, clamped up
+    assert auto.split_duration_s(30.0) == pytest.approx(0.600)   # 750 ms, clamped down
+
+
+def test_split_duration_number_is_explicit_milliseconds() -> None:
+    explicit = HumanizeSettings(split_duration="250")
+
+    assert explicit.split_duration_s(96.77) == pytest.approx(0.250)
+    assert explicit.split_duration_name(96.77) == "250"
+    # The number is the owner's own line: it is not clamped the way ``auto`` is.
+    assert HumanizeSettings(split_duration="80").split_duration_s(96.77) == pytest.approx(0.080)
+    assert HumanizeSettings(split_duration=220).split_duration_s(96.77) == pytest.approx(0.220)
+
+
+@pytest.mark.parametrize("value", ["loud", "", -5, 0, float("inf"), True])
+def test_split_duration_rejects_a_bad_value(value: object) -> None:
+    with pytest.raises(ValueError):
+        HumanizeSettings(split_duration=value)  # type: ignore[arg-type]
+
+
+def test_cli_builds_the_split_duration_setting() -> None:
+    settings = Settings.from_cli(split_duration="auto")
+
+    assert settings.humanize.split_duration == "auto"
+    settings.validate()
+    assert Settings.from_cli().humanize.split_duration == "off"

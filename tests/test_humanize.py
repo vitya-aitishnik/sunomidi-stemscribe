@@ -52,6 +52,7 @@ from stemscribe.humanize import (
     percussion_pitch_quantized,
     quantize_notes,
     snapshot_percussion,
+    split_by_duration,
     thresholds_for,
     tremolo_mask,
     velocity_floor,
@@ -1945,3 +1946,185 @@ def test_a_dense_part_is_measured_between_its_attacks() -> None:
     assert attack_density(dense_run()) == pytest.approx(39 / (39 * 0.070), rel=1e-3)
     assert attack_density([]) == 0.0
     assert attack_density([note(60, 1.0, 1.2)]) == 0.0
+
+
+# --- split by note length (--split-duration) -----------------------------------
+
+
+def dense_other(*, long_at: tuple[int, ...] = (0, 4), step: float = 0.25) -> list[NoteEvent]:
+    """A busy ``other``: twelve attacks four a second, a couple of them held.
+
+    The held ones (1.2 s) are the accompaniment the owner hears, the 80 ms ones
+    become 170 ms after MIN_DUR — both sides of any line in between.
+    """
+    return [
+        note(
+            60 + index,
+            index * step,
+            index * step + (1.2 if index in long_at else 0.08),
+            stem="other",
+            velocity=100,
+        )
+        for index in range(12)
+    ]
+
+
+def split_auto() -> HumanizeSettings:
+    """The stage's settings with ``--split-duration auto`` on."""
+    return HumanizeSettings(split_duration="auto")
+
+
+def test_split_by_duration_divides_a_strum_by_its_median_length() -> None:
+    """A chord goes whole: the median 100 ms makes the 395 ms top voice a melody too."""
+    notes = [
+        note(60, 1.000, 1.100, stem="other"),
+        note(64, 1.005, 1.400, stem="other"),   # held top voice of the same strum
+        note(67, 1.010, 1.110, stem="other"),
+    ]
+
+    report = split_by_duration(notes, 0.232)
+
+    assert [item.stem for item in notes] == ["other.lead"] * 3
+    assert (report.acc, report.lead) == (0, 3)
+    assert report.as_dict()["chords"] == {"total": 1, "torn_without_grouping": 1}
+
+
+def test_split_by_duration_sends_the_long_notes_to_the_accompaniment() -> None:
+    notes = [
+        note(60, 1.0, 1.6, stem="other"),
+        note(64, 1.0, 1.6, stem="other"),
+        note(67, 1.5, 1.56, stem="other"),
+    ]
+
+    report = split_by_duration(notes, 0.232)
+
+    assert [item.stem for item in notes] == ["other.acc", "other.acc", "other.lead"]
+    assert (report.acc, report.lead) == (2, 1)
+    assert report.would_tear == 0  # both chords are one length on each side
+
+
+def test_split_by_duration_only_touches_the_stems_it_is_given() -> None:
+    notes = [note(40, 0.0, 1.0, stem="bass"), note(60, 0.0, 1.0, stem="other")]
+
+    split_by_duration(notes, 0.232, stems=["other"])
+
+    assert [item.stem for item in notes] == ["bass", "other.acc"]
+
+
+def test_split_by_duration_ignores_rejected_notes() -> None:
+    notes = [
+        note(60, 0.0, 1.0, stem="other"),
+        note(64, 0.0, 0.1, stem="other", rejected=True),
+    ]
+
+    report = split_by_duration(notes, 0.232)
+
+    assert (report.acc, report.lead) == (1, 0)
+    assert notes[1].stem == "other" and notes[1].rejected
+
+
+def test_the_split_is_off_by_default() -> None:
+    notes = dense_other()
+
+    stats = humanize(notes, bpm=BPM)
+
+    assert {item.stem for item in notes} == {"other"}
+    assert stats.split["mode"] == "off"
+    assert stats.split["enabled"] is False
+    assert (stats.split["acc"], stats.split["lead"]) == (0, 0)
+    assert "деление по длине" not in stats.summary_line()
+
+
+def test_auto_splits_a_dense_stem_at_one_and_a_half_sixteenths() -> None:
+    """88.24 BPM: a unit is 170 ms, so the line is 255 ms — the held chords go to acc."""
+    notes = dense_other()
+
+    stats = humanize(notes, bpm=BPM, settings=split_auto())
+
+    assert stats.split["mode"] == "auto"
+    assert stats.split["enabled"] is True
+    assert stats.split["threshold_ms"] == pytest.approx(255.0, abs=0.5)
+    assert (stats.split["acc"], stats.split["lead"]) == (2, 10)
+    held = sorted(item.start for item in notes if item.stem == "other.acc")
+    assert held == [pytest.approx(0.0), pytest.approx(1.0)]
+
+
+def test_an_explicit_threshold_is_taken_as_milliseconds() -> None:
+    """``100`` is 100 ms, not a mode and not clamped: every 170 ms note is long."""
+    notes = dense_other()
+
+    stats = humanize(notes, bpm=BPM, settings=HumanizeSettings(split_duration=100))
+
+    assert stats.split["mode"] == "100"
+    assert stats.split["threshold_ms"] == 100.0
+    assert (stats.split["acc"], stats.split["lead"]) == (12, 0)
+
+
+def test_bass_and_the_kit_are_never_divided() -> None:
+    """A bass is one line by definition and a hit has no ``.acc`` to give."""
+    notes = [
+        *(
+            note(40, index * 0.25, index * 0.25 + (1.0 if index % 3 == 0 else 0.06), velocity=100)
+            for index in range(12)
+        ),
+        *(
+            note(36, index * 0.25, index * 0.25 + 0.05, stem="drums", velocity=110)
+            for index in range(12)
+        ),
+    ]
+
+    stats = humanize(notes, bpm=BPM, settings=split_auto())
+
+    assert {item.stem for item in notes} == {"bass", "drums"}
+    assert stats.split["applied"] is False
+    assert stats.split["stems"] == {}
+    assert stats.split["warnings"]
+
+
+def test_a_sparse_stem_is_left_whole_with_a_reason() -> None:
+    """One attack a second is a solo line already: nothing to divide."""
+    notes = [
+        note(60 + index, index * 1.0, index * 1.0 + (1.2 if index % 2 else 0.08), stem="other",
+             velocity=100)
+        for index in range(6)
+    ]
+
+    stats = humanize(notes, bpm=BPM, settings=split_auto())
+
+    assert {item.stem for item in notes} == {"other"}
+    assert stats.split["applied"] is False
+    assert "плотнее 2 атак/с" in stats.split["warnings"][0]
+
+
+def test_the_split_is_written_into_the_sidecar(tmp_path: Path) -> None:
+    notes = dense_other()
+
+    stats = humanize(notes, bpm=BPM, settings=split_auto())
+    payload = json.loads(
+        write_stats(stats, tmp_path / "midi" / "humanize.json").read_text(encoding="utf-8")
+    )
+
+    block = payload["split"]
+    assert block["enabled"] is True and block["applied"] is True
+    assert block["mode"] == "auto"
+    assert block["threshold_ms"] == pytest.approx(255.0, abs=0.5)
+    assert (block["acc"], block["lead"]) == (2, 10)
+    assert block["stems"]["other"]["attack_rate"] == pytest.approx(4.0, abs=0.01)
+    assert block["chords"]["torn_without_grouping"] == 0
+
+
+def test_the_summary_line_names_the_two_halves() -> None:
+    stats = humanize(dense_other(), bpm=BPM, settings=split_auto())
+
+    line = stats.summary_line()
+
+    assert "деление по длине (auto, порог" in line
+    assert "аккомпанемент 2, мелодия 10" in line
+
+
+def test_a_sparse_run_does_not_get_a_split_line() -> None:
+    notes = [note(60 + index, index * 1.0, index * 1.0 + 0.5, stem="other") for index in range(6)]
+
+    line = humanize(notes, bpm=BPM, settings=split_auto()).summary_line()
+
+    assert "деление по длине (auto) не применялось" in line

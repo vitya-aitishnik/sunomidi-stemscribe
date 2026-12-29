@@ -44,7 +44,7 @@ from typing import Any, Final
 
 from .config import MIDI_TICKS_PER_BEAT, MelodicSettings, Settings, VelocitySettings
 from .errors import TranscriptionError
-from .export import GM_PROGRAMS
+from .export import program_for
 from .separation import Stem
 from .transcription import NoteEvent
 from .velocity import velocity_from_percentiles
@@ -443,9 +443,10 @@ def write_melodic_midi(
     """Write ``notes`` as one melodic track and return the file path.
 
     Melodic tracks are not drum tracks: no channel 9, and the General MIDI
-    program comes from :data:`stemscribe.export.GM_PROGRAMS` so that M6 and the
-    per-stem files agree.  Rejected notes are skipped, flagged ones are not —
-    a flagged note is one the owner should look at, not one to hide.
+    program comes from :func:`stemscribe.export.program_for` so that M6 and the
+    per-stem files agree — including the ``.acc``/``.lead`` halves of a stem
+    divided by ``--split-duration``.  Rejected notes are skipped, flagged ones
+    are not — a flagged note is one the owner should look at, not one to hide.
     """
     pretty_midi = _pretty_midi()
     midi = pretty_midi.PrettyMIDI(
@@ -453,7 +454,7 @@ def write_melodic_midi(
         initial_tempo=float(bpm) if bpm > 0 else 120.0,
     )
     instrument = pretty_midi.Instrument(
-        program=GM_PROGRAMS.get(name, 0) if program is None else int(program),
+        program=program_for(name) if program is None else int(program),
         is_drum=False,
         name=name or "melodic",
     )

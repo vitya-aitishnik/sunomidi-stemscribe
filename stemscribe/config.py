@@ -64,6 +64,23 @@ PLAY_SPEED_PROFILES: Final[dict[str, float]] = {"slow": 1.25, "normal": 1.0, "fa
 PLAY_SPEED_K_MIN: Final[float] = 0.5
 PLAY_SPEED_K_MAX: Final[float] = 2.5
 
+#: Named values of ``--split-duration``.  ``off`` never divides a stem; ``auto``
+#: takes the threshold from the tempo (see :data:`SPLIT_DURATION_AUTO_FACTOR`), and
+#: any other value is an explicit threshold in milliseconds (``250``).
+SPLIT_DURATION_MODES: Final[tuple[str, ...]] = ("off", "auto")
+
+#: ``auto`` threshold as a share of the unit (a sixteenth): one and a half units.
+#: At 96.77 BPM a unit is 155 ms, so the line lands at 232 ms — half a beat — and
+#: a chord of whole notes goes to the accompaniment while a sixteenth-note line
+#: stays in the melody.
+SPLIT_DURATION_AUTO_FACTOR: Final[float] = 1.5
+
+#: The two ends ``auto`` is clamped to.  Below 120 ms the rule would divide on the
+#: debris of a fast song, and above 600 ms a slow ballad would put its whole
+#: accompaniment in one track: the owner cannot check such a split by ear.
+SPLIT_DURATION_MIN_S: Final[float] = 0.120
+SPLIT_DURATION_MAX_S: Final[float] = 0.600
+
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 
 
@@ -397,6 +414,39 @@ def play_speed_profile(value: str | float) -> str:
     return "custom"
 
 
+def split_duration_ms(value: str | float) -> float | None:
+    """Explicit threshold of one ``--split-duration`` value, in milliseconds.
+
+    ``off`` and ``auto`` name no fixed number and return ``None``; anything else
+    must be a positive, finite number of milliseconds.  A typo fails here, naming
+    the accepted values: a silently wrong threshold would divide the stem along
+    the wrong length, and that is heard as notes jumping between two tracks.
+    """
+    if isinstance(value, bool):
+        raise ValueError(
+            f"split_duration must be off, auto or a number of milliseconds, got {value!r}"
+        )
+    if isinstance(value, (int, float)):
+        milliseconds = float(value)
+    else:
+        text = str(value).strip().lower().replace(",", ".")
+        if text in SPLIT_DURATION_MODES:
+            return None
+        try:
+            milliseconds = float(text)
+        except (TypeError, ValueError):
+            accepted = ", ".join(SPLIT_DURATION_MODES)
+            raise ValueError(
+                f"split_duration must be one of {accepted} or a number of "
+                f"milliseconds, got {value!r}"
+            ) from None
+    if not math.isfinite(milliseconds) or milliseconds <= 0.0:
+        raise ValueError(
+            f"split_duration threshold must be a positive number of milliseconds, got {value!r}"
+        )
+    return milliseconds
+
+
 @dataclass(slots=True, frozen=True)
 class HumanizeSettings:
     """Tunables of the notation cleanup before export (see :mod:`stemscribe.humanize`).
@@ -545,6 +595,27 @@ class HumanizeSettings:
     #: must not delete notes, the sidecar says so instead.
     key_confidence_min: float = 0.60
 
+    #: SPLIT: divide a dense melodic stem into two tracks by note length —
+    #: ``off`` (default, nothing changes), ``auto`` (see
+    #: :attr:`split_duration_share`) or an explicit threshold in milliseconds.  A
+    #: note at least that long is the accompaniment (``<stem>.acc``), a shorter one
+    #: the melody (``<stem>.lead``).
+    split_duration: str | float = "off"
+    #: SPLIT: threshold of ``auto`` as a share of the unit: 1.5 sixteenths, clamped to
+    #: ``split_duration_min_s..split_duration_max_s``.  Deliberately not scaled by
+    #: :attr:`play_speed`: the line between a chord and a line is the music, not the
+    #: hands that play it.
+    split_duration_share: float = 1.5
+    split_duration_min_s: float = 0.120
+    split_duration_max_s: float = 0.600
+    #: SPLIT: attacks within this window are one chord, and a chord is decided as a
+    #: body by the median duration of its notes — otherwise a strum with a held top
+    #: voice and short inner strings lands half in each track and comes back torn.
+    split_chord_window_s: float = 0.015
+    #: SPLIT: a stem that attacks less often than this (attacks per second) has no
+    #: accompaniment to separate — a solo line of 837 notes is already one part.
+    split_min_attack_rate: float = 2.0
+
     def __post_init__(self) -> None:
         for name in ("merge_min_s", "merge_max_s", "min_duration_min_s",
                      "min_duration_max_s", "min_gap_min_s", "min_gap_max_s",
@@ -637,6 +708,25 @@ class HumanizeSettings:
             raise ValueError(
                 f"key_confidence_min must be in [0, 1], got {self.key_confidence_min}"
             )
+        # A typo in the split threshold must fail here, not split at 0 ms.
+        split_duration_ms(self.split_duration)
+        if self.split_duration_share <= 0.0:
+            raise ValueError(
+                f"split_duration_share must be positive, got {self.split_duration_share}"
+            )
+        if not 0.0 < self.split_duration_min_s < self.split_duration_max_s:
+            raise ValueError(
+                "split_duration clamps must satisfy 0 < min < max, got "
+                f"{self.split_duration_min_s} and {self.split_duration_max_s}"
+            )
+        if self.split_chord_window_s < 0.0:
+            raise ValueError(
+                f"split_chord_window_s must be >= 0, got {self.split_chord_window_s}"
+            )
+        if self.split_min_attack_rate <= 0.0:
+            raise ValueError(
+                f"split_min_attack_rate must be positive, got {self.split_min_attack_rate}"
+            )
 
     # --- tempo-dependent thresholds -------------------------------------------
 
@@ -712,6 +802,32 @@ class HumanizeSettings:
         division = 2 if selected == "1/8" else 4
         return self.unit_s(bpm) * (4.0 / division)
 
+    def split_duration_s(self, bpm: float) -> float | None:
+        """Length that divides a dense stem into accompaniment and melody.
+
+        ``None`` when :attr:`split_duration` is ``off``.  ``auto`` is
+        :attr:`split_duration_share` units — one and a half sixteenths — clamped to
+        :attr:`split_duration_min_s`..:attr:`split_duration_max_s`; a number is an
+        explicit threshold in milliseconds, taken exactly as typed.
+        """
+        fixed = split_duration_ms(self.split_duration)
+        if fixed is not None:
+            return fixed / 1000.0
+        if str(self.split_duration).strip().lower() == "auto":
+            return _clamp(
+                self.split_duration_share * self.unit_s(bpm),
+                self.split_duration_min_s,
+                self.split_duration_max_s,
+            )
+        return None
+
+    def split_duration_name(self, bpm: float) -> str:
+        """``off``, ``auto`` or the explicit threshold of the value, in ms, as text."""
+        fixed = split_duration_ms(self.split_duration)
+        if fixed is not None:
+            return f"{fixed:g}"
+        return str(self.split_duration).strip().lower()
+
 
 @dataclass(slots=True)
 class Settings:
@@ -775,6 +891,7 @@ class Settings:
                 f"expected one of {expected}"
             )
         self.humanize.play_speed_k()  # a typo in the profile name is a usage error
+        self.humanize.split_duration_s(DEFAULT_BPM)  # so is a typo in the split mode
 
     # --- paths -----------------------------------------------------------------
 
@@ -814,7 +931,8 @@ class Settings:
                  segment: int | None = None, quantize: str | None = None,
                  key_filter: str | None = None,
                  quantize_percussion: str | None = None,
-                 play_speed: str | float | None = None) -> Settings:
+                 play_speed: str | float | None = None,
+                 split_duration: str | float | None = None) -> Settings:
         """Build settings from already-parsed command line options."""
         settings = cls()
         if out is not None:
@@ -835,4 +953,6 @@ class Settings:
             settings.humanize = replace(settings.humanize, key_filter=key_filter)
         if play_speed is not None:
             settings.humanize = replace(settings.humanize, play_speed=play_speed)
+        if split_duration is not None:
+            settings.humanize = replace(settings.humanize, split_duration=split_duration)
         return settings

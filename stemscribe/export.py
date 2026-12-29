@@ -72,6 +72,31 @@ GM_PROGRAMS: Final[dict[str, int]] = {
     "piano": 0,      # acoustic grand
 }
 
+#: Programs of the two halves of a stem divided by ``--split-duration``, keyed by
+#: the suffix: the long notes are the accompaniment and go to the acoustic grand
+#: (0), the short ones are the melody and go to the steel guitar (25).  A suffix
+#: rather than a stem name, so any dense stem (``other``, ``piano``, ``guitar``)
+#: split the same way gets the same pair of voices.
+SPLIT_PROGRAMS: Final[dict[str, int]] = {".acc": 0, ".lead": 25}
+
+
+def program_for(name: str) -> int:
+    """GM program of a track: the stem's own, or the one its split suffix names."""
+    if name in GM_PROGRAMS:
+        return GM_PROGRAMS[name]
+    for suffix, program in SPLIT_PROGRAMS.items():
+        if name.endswith(suffix):
+            return program
+    return 0
+
+
+def base_stem(name: str) -> str:
+    """``other.acc`` -> ``other``; a name without a split suffix is returned as is."""
+    for suffix in SPLIT_PROGRAMS:
+        if name.endswith(suffix) and len(name) > len(suffix):
+            return name[: -len(suffix)]
+    return name
+
 #: Wire channel of the GM percussion track (0-based; DAW channel 10).
 DRUM_CHANNEL: Final[int] = 9
 
@@ -517,14 +542,16 @@ def ordered_stems(names: Iterable[str]) -> list[str]:
 
     Percussion goes last (channel 10 either way, but a stable order keeps the
     file comparable between runs), then :data:`STEM_ORDER`, then the rest
-    alphabetically.
+    alphabetically.  A split track is ordered by its **base** stem
+    (``other.acc`` right behind ``other``), so dividing a stem keeps it in the
+    place its instrument had in the file.
     """
     order = {name: index for index, name in enumerate(STEM_ORDER)}
     return sorted(
         names,
         key=lambda name: (
             name in PERCUSSION_STEMS,
-            order.get(name, len(STEM_ORDER)),
+            order.get(base_stem(name), len(STEM_ORDER)),
             name,
         ),
     )
@@ -653,9 +680,10 @@ def _write_stem_files(
 ) -> dict[str, Path]:
     """Rewrite ``<stem>.mid`` per stem from the final notes (M6 keeps them)."""
     from .drums import write_drum_midi  # noqa: PLC0415 - avoids a cycle via melodic
-    from .melodic import write_melodic_midi  # noqa: PLC0415 - melodic imports GM_PROGRAMS
+    from .melodic import write_melodic_midi  # noqa: PLC0415 - melodic imports program_for
 
     midi_dir = project / MIDI_DIR_NAME
+    _drop_unsplit_stem_files(midi_dir, grouped)
     written: dict[str, Path] = {}
     for name, notes in grouped.items():
         target = midi_dir / f"{name}.mid"
@@ -664,6 +692,34 @@ def _write_stem_files(
         else:
             written[name] = write_melodic_midi(notes, target, bpm=bpm, name=name)
     return written
+
+
+def _drop_unsplit_stem_files(
+    midi_dir: Path, grouped: Mapping[str, list[NoteEvent]]
+) -> list[str]:
+    """Delete ``<stem>.mid`` of a stem this run divided into ``.acc``/``.lead``.
+
+    The previous stage wrote the whole instrument to ``<stem>.mid``.  If it stays
+    next to the two halves, a later ``stemscribe midi`` — which reads
+    ``midi/*.mid`` back — would export the stem once more and the sidecar would
+    list a track the file does not have.  Only a file of *this* project is touched,
+    and only when both halves are present, so an unrelated leftover is never
+    removed.
+    """
+    removed: list[str] = []
+    for name in list(grouped):
+        base = base_stem(name)
+        if base == name:
+            continue  # not a split track
+        if f"{base}.acc" not in grouped or f"{base}.lead" not in grouped:
+            continue  # a half without its twin keeps its whole-stem file
+        if base in grouped:
+            continue  # the undivided stem is still part of this export
+        stale = midi_dir / f"{base}.mid"
+        if stale.is_file():
+            stale.unlink()
+            removed.append(stale.name)
+    return removed
 
 
 def _stem_files(project: Path, target: Path) -> list[Path]:
@@ -852,7 +908,7 @@ def _build_midi(
     for name in order:
         group = grouped[name]
         is_drum = name in PERCUSSION_STEMS
-        program = GM_PROGRAMS.get(name, 0)
+        program = program_for(name)
         instrument = pretty_midi.Instrument(program=program, is_drum=is_drum, name=name)
         for note in group:
             start = max(0.0, float(note.start))
@@ -1098,14 +1154,17 @@ __all__ = [
     "DriftReport",
     "ExportResult",
     "GM_PROGRAMS",
+    "SPLIT_PROGRAMS",
     "TempoMark",
     "TrackInfo",
+    "base_stem",
     "dumps_meta",
     "export",
     "free_channels",
     "measure_drift",
     "meta_payload",
     "ordered_stems",
+    "program_for",
     "tempo_map",
     "write_meta",
 ]

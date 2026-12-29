@@ -41,7 +41,16 @@ rules are, in order (this order is the contract — see below):
    snapping the whole kit (``all``) is what moved 280 of 326 hits on the test
    recording and left a straight pattern where the player had a feel.  ``off``
    leaves the kit entirely alone.
-9. **LEGATO-TOUCH** (melodic) — whatever the grid move left half-open is closed.
+9. **LEGATO-TOUCH** (melodic) — whatever the grid move left half-open is closed;
+10. **SPLIT** (opt-in, ``--split-duration``) — the *last* step: a dense melodic
+   stem is divided by note length into ``<stem>.acc`` (the accompaniment: chords,
+   a pad, a held underlay) and ``<stem>.lead`` (the melody: a solo line, a
+   counter-melody).  It runs here because the line must be drawn on the duration
+   the owner will hear, after MERGE and MIN_DUR stretched every fragment; the
+   notes themselves are only renamed, never moved, so ``off`` puts the two halves
+   back together.  A chord — notes attacking within ±15 ms — is decided as a body
+   by the *median* duration of its notes, otherwise a strum with a held top voice
+   would come back as two attacks in two tracks.
 
 The motor ceiling is the one rule the owner stated as absolute: an amateur cannot
 "jump like a grasshopper" on one key, so two attacks of one pitch less than 125 ms
@@ -113,6 +122,15 @@ REASON_SHORT_QUIET: Final[str] = "short_quiet"
 
 #: Reject reason of a note outside the key, dropped by the key filter.
 REASON_OUT_OF_KEY: Final[str] = "out_of_key"
+
+#: Suffix of the accompaniment track a dense melodic stem is split into
+#: (``--split-duration``): notes at least a threshold long — chords, a pad, a held
+#: underlay.
+SPLIT_SUFFIX_ACC: Final[str] = ".acc"
+
+#: Suffix of the melody track of the same split: notes shorter than the threshold —
+#: the solo line, a counter-melody, a fill.
+SPLIT_SUFFIX_LEAD: Final[str] = ".lead"
 
 #: Intervals of a major scale plus the blue notes (b3, b5, b7).  The owner plays
 #: blues and passing tones on purpose; a filter that calls them mistakes would
@@ -1644,6 +1662,182 @@ def _strictly_nearer(time_s: float, grid: Sequence[float], target: float) -> boo
     return abs(time_s - target) + 1e-9 < abs(time_s - other)
 
 
+# --- split by note length -------------------------------------------------------
+
+
+@dataclass(slots=True)
+class SplitReport:
+    """What ``--split-duration`` did — the ``split`` block of ``humanize.json``."""
+
+    #: ``off``, ``auto`` or the explicit threshold as text (``250``).
+    mode: str = "off"
+    #: threshold the stems were divided at, milliseconds.
+    threshold_ms: float | None = None
+    #: whether any stem was actually divided.
+    applied: bool = False
+    #: original stem -> its numbers; see :meth:`as_dict`.
+    stems: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: notes that went to ``<stem>.acc`` (the accompaniment) and ``<stem>.lead``.
+    acc: int = 0
+    lead: int = 0
+    #: chords (one attack within ±15 ms) seen in the divided stems...
+    chords: int = 0
+    #: ...and how many of them had notes on both sides of the threshold, i.e. would
+    #: have been torn in two tracks without the body rule.
+    would_tear: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the mode asked for a split at all (``off`` did not)."""
+        return self.mode != "off"
+
+    def as_dict(self) -> dict[str, Any]:
+        """Payload of the ``split`` block of ``humanize.json``."""
+        return {
+            "mode": self.mode,
+            "enabled": self.enabled,
+            "applied": self.applied,
+            "threshold_ms": self.threshold_ms,
+            "acc": self.acc,
+            "lead": self.lead,
+            "chords": {"total": self.chords, "torn_without_grouping": self.would_tear},
+            "stems": self.stems,
+            "warnings": list(self.warnings),
+        }
+
+
+def split_by_duration(
+    notes: Sequence[NoteEvent],
+    threshold_s: float,
+    *,
+    stems: Sequence[str] | None = None,
+    chord_window_s: float = 0.015,
+) -> SplitReport:
+    """Give every accepted note the suffix its length earns.
+
+    A note at least ``threshold_s`` long is the **accompaniment** — a chord, a
+    pad, a held underlay — and becomes ``<stem>.acc``; a shorter one is the
+    **melody** — a solo line, a counter-melody, a fill — and becomes
+    ``<stem>.lead``.  Only :attr:`~stemscribe.transcription.NoteEvent.stem` is
+    rewritten: nothing is deleted or moved in time, so ``off`` puts the two halves
+    back together exactly.
+
+    **A chord is decided as a body.**  Notes whose attacks lie within
+    ``chord_window_s`` of each other (the owner's ±15 ms — the width of a strum or
+    a rolled chord, not of a played rhythm) form one chord, and the chord goes
+    where the *median* duration of its notes says.  Judged note by note, a strum
+    with a held top voice and three short inner strings would land half in each
+    track and come back in the DAW as two attacks.  The chords that would have been
+    torn this way are counted in :attr:`SplitReport.would_tear`.
+
+    ``stems`` limits the rename to those stems (the caller has already decided
+    which ones are dense enough and melodic enough); ``None`` renames every
+    accepted note.
+    """
+    report = SplitReport(mode="ms", threshold_ms=_ms(threshold_s))
+    grouped: dict[str, list[NoteEvent]] = {}
+    for note in notes:
+        if note.rejected:
+            continue
+        if stems is not None and note.stem not in stems:
+            continue
+        grouped.setdefault(note.stem, []).append(note)
+
+    for stem, group in sorted(grouped.items()):
+        chords = chords_of(group, chord_window_s)
+        acc = lead = torn = 0
+        for chord in chords:
+            members = chord._alive  # noqa: SLF001 - the module's own chord type
+            if not members:
+                continue
+            long_members = sum(
+                1 for note in members if note.duration >= threshold_s - DURATION_EPS_S
+            )
+            if 0 < long_members < len(members):
+                torn += 1
+            accompaniment = median(note.duration for note in members) >= (
+                threshold_s - DURATION_EPS_S
+            )
+            target = f"{stem}{SPLIT_SUFFIX_ACC if accompaniment else SPLIT_SUFFIX_LEAD}"
+            for note in members:
+                note.stem = target
+            if accompaniment:
+                acc += len(members)
+            else:
+                lead += len(members)
+        report.stems[stem] = {
+            "notes": len(group),
+            "attack_rate": round(attack_density(group), 2),
+            "acc": acc,
+            "lead": lead,
+            "chords": len(chords),
+            "would_tear": torn,
+        }
+        report.acc += acc
+        report.lead += lead
+        report.chords += len(chords)
+        report.would_tear += torn
+    report.applied = bool(report.acc or report.lead)
+    return report
+
+
+def _split_stems(
+    notes: Sequence[NoteEvent],
+    thresholds: Thresholds,
+    config: HumanizeSettings,
+    melodic: Sequence[str],
+) -> SplitReport:
+    """Run ``--split-duration`` on the stems that need it, or say why not.
+
+    The stage divides **dense melodic stems**: ``bass`` is one line by definition
+    (M4 already forces one note at a time) and the kit has no ``.acc`` to give, so
+    both are left whole.  A melodic stem that attacks no faster than
+    ``config.split_min_attack_rate`` times a second is a solo line as it stands —
+    the owner's own test is density, and dividing a sparse part would tear a
+    phrase, not an accompaniment.
+    """
+    threshold = config.split_duration_s(thresholds.bpm)
+    mode = config.split_duration_name(thresholds.bpm)
+    if threshold is None:
+        return SplitReport(mode="off")
+
+    rates: dict[str, float] = {}
+    candidates: list[str] = []
+    for stem in melodic:
+        if stem in PERCUSSION_STEMS or stem == "bass":
+            continue
+        if stem.endswith((SPLIT_SUFFIX_ACC, SPLIT_SUFFIX_LEAD)):
+            continue
+        group = [note for note in notes if not note.rejected and note.stem == stem]
+        if not group:
+            continue
+        rate = attack_density(group)
+        rates[stem] = rate
+        if rate > config.split_min_attack_rate:
+            candidates.append(stem)
+
+    report = split_by_duration(
+        notes,
+        threshold,
+        stems=candidates,
+        chord_window_s=config.split_chord_window_s,
+    )
+    report.mode = mode
+    report.threshold_ms = _ms(threshold)
+    if not candidates:
+        report.warnings.append(
+            "делить нечего: нет мелодического стема плотнее "
+            f"{config.split_min_attack_rate:g} атак/с (плотность: "
+            + (
+                ", ".join(f"{stem} {rate:.1f}" for stem, rate in sorted(rates.items()))
+                or "—"
+            )
+            + ")"
+        )
+    return report
+
+
 # --- orchestration --------------------------------------------------------------
 
 
@@ -1664,6 +1858,9 @@ class HumanizeStats:
     #: the profile of the hands and the milliseconds it produced; see
     #: :func:`_play_speed_block`.
     play_speed: dict[str, Any] = field(default_factory=dict)
+    #: what ``--split-duration`` did: mode, threshold and the two note counts; see
+    #: :class:`SplitReport`.
+    split: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -1680,6 +1877,7 @@ class HumanizeStats:
             "acceptance": self.acceptance(),
             "key_filter": self.key_filter,
             "percussion_quantize": self.percussion_quantize,
+            "split": self.split,
             "warnings": self.warnings,
         }
 
@@ -1738,6 +1936,7 @@ class HumanizeStats:
             f"нот {totals.get('notes_before', 0)} → {totals.get('notes_after', 0)}"
             + self._key_line()
             + self._percussion_line()
+            + self._split_line()
         )
 
     def _play_speed_suffix(self) -> str:
@@ -1774,6 +1973,24 @@ class HumanizeStats:
             f"хэт/тарелки оставлены {hats - moved} из {hats} ударов, "
             f"медиана {offset_text} от сетки"
         )
+
+    def _split_line(self) -> str:
+        """The split-by-length part of the summary: nothing when the mode is off."""
+        block = self.split
+        if not block or block.get("mode") in (None, "off"):
+            return ""
+        if not block.get("applied"):
+            return f"; деление по длине ({block.get('mode')}) не применялось"
+        chords = block.get("chords") or {}
+        torn = int(chords.get("torn_without_grouping") or 0)
+        line = (
+            f"; деление по длине ({block.get('mode')}, порог "
+            f"{block.get('threshold_ms')} мс): аккомпанемент "
+            f"{block.get('acc', 0)}, мелодия {block.get('lead', 0)}"
+        )
+        if torn:
+            line += f", аккордов сохранено целиком {torn}"
+        return line
 
     def _key_line(self) -> str:
         """The key-filter part of the summary: nothing when the filter is off."""
@@ -2047,6 +2264,24 @@ def humanize(
     )
     stats.totals["short_without_room"] = starved
     stats.totals["short_without_room_share"] = _share(starved, total_unit)
+
+    # 10. SPLIT — the last step, after the durations are final: the line between a
+    #     chord and a line is the *length of the note as it will be heard*, not the
+    #     length the model first reported.  Renaming the stem is all that happens
+    #     (the notes keep their time and velocity), so ``off`` restores one track.
+    split_report = _split_stems(notes, thresholds, config, melodic)
+    stats.split = split_report.as_dict()
+    for warning in split_report.warnings:
+        stats.warnings.append(warning)
+        _emit(progress, f"нормализация: {warning}")
+    if split_report.applied:
+        _emit(
+            progress,
+            f"нормализация: деление по длине ({split_report.mode}, порог "
+            f"{split_report.threshold_ms} мс) — аккомпанемент {split_report.acc}, "
+            f"мелодия {split_report.lead}; аккордов целиком "
+            f"{split_report.would_tear} из {split_report.chords}",
+        )
     _emit(progress, stats.summary_line())
     return stats
 

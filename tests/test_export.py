@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -28,10 +29,12 @@ from stemscribe.errors import ExportError
 from stemscribe.export import (
     DRUM_CHANNEL,
     GM_PROGRAMS,
+    base_stem,
     export,
     free_channels,
     measure_drift,
     ordered_stems,
+    program_for,
     tempo_map,
 )
 from stemscribe.melodic import write_melodic_midi
@@ -644,3 +647,116 @@ def test_cli_reports_an_empty_stem_set(
     assert code == EXIT_RUNTIME
     assert "ошибка экспорта" in err
     assert "Подсказка" in err
+
+
+# --- a stem divided by --split-duration ----------------------------------------
+
+
+def test_split_tracks_get_their_own_channels_and_programs(tmp_path: Path) -> None:
+    """bass 1/33, then the two halves on the next free channels with 0 and 25."""
+    project = make_project(tmp_path)
+    notes = [
+        note(40, 0.5, 1.2, stem="bass", velocity=101),
+        note(60, 0.5, 1.4, stem="other.acc", velocity=80),
+        note(67, 0.5, 0.7, stem="other.lead", velocity=70),
+        note(36, 0.34, 0.44, stem="drums", velocity=118),
+    ]
+
+    result = export(project, notes=notes)
+
+    tracks = read_tracks(result.midi_path)
+    assert list(tracks) == ["bass", "other.acc", "other.lead", "drums"]
+    assert (tracks["other.acc"][0], tracks["other.acc"][1]) == (1, 0)   # grand piano
+    assert (tracks["other.lead"][0], tracks["other.lead"][1]) == (2, 25)  # steel guitar
+    assert tracks["drums"][0] == DRUM_CHANNEL and tracks["drums"][2] is True
+    # The track name is the stem name, halves included: that is how the DAW shows it.
+    info = {track.name: track for track in result.tracks}
+    assert (info["other.acc"].channel, info["other.acc"].program) == (2, 0)
+    assert (info["other.lead"].channel, info["other.lead"].program) == (3, 25)
+    assert result.note_counts == {
+        "bass": 1, "other.acc": 1, "other.lead": 1, "drums": 1,
+    }
+
+
+def test_programs_and_order_follow_the_split_suffix() -> None:
+    """The suffix, not the stem name, decides the voice and the place of a track."""
+    assert program_for("other.acc") == 0
+    assert program_for("other.lead") == 25
+    assert program_for("bass") == 33
+    assert program_for("other") == 25
+    assert program_for("mystery") == 0
+
+    assert base_stem("other.acc") == "other"
+    assert base_stem("piano.lead") == "piano"
+    assert base_stem("other") == "other"
+
+    assert ordered_stems(["drums", "other.lead", "bass", "other.acc"]) == [
+        "bass", "other.acc", "other.lead", "drums",
+    ]
+
+
+def test_a_divided_stem_replaces_its_whole_stem_file(tmp_path: Path) -> None:
+    """``other.mid`` must not stay next to its two halves, or a re-export doubles it."""
+    project = make_project(tmp_path)
+    midi_dir = project / "midi"
+    midi_dir.mkdir(parents=True)
+    write_melodic_midi(
+        [note(60, 0.0, 0.5, stem="other")], midi_dir / "other.mid", bpm=BPM, name="other"
+    )
+
+    result = export(
+        project,
+        notes=[
+            note(60, 0.0, 1.0, stem="other.acc", velocity=80),
+            note(67, 0.0, 0.3, stem="other.lead", velocity=70),
+        ],
+    )
+
+    assert not (midi_dir / "other.mid").exists()
+    assert (midi_dir / "other.acc.mid").is_file() and (midi_dir / "other.lead.mid").is_file()
+    assert {path.name for path in result.midi_files} == {
+        "other.acc.mid", "other.lead.mid", "sample.mid",
+    }
+    acc = _pretty_midi().PrettyMIDI(str(midi_dir / "other.acc.mid"))
+    lead = _pretty_midi().PrettyMIDI(str(midi_dir / "other.lead.mid"))
+    assert acc.instruments[0].program == 0 and acc.instruments[0].name == "other.acc"
+    assert lead.instruments[0].program == 25 and lead.instruments[0].name == "other.lead"
+
+
+def test_pipeline_run_with_split_duration_exports_the_two_halves(
+    tmp_path: Path, song: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end: a dense ``other`` comes out as ``.acc`` plus ``.lead``, and says so."""
+    pipeline = _fake_pipeline(monkeypatch, tmp_path)
+    dense = [
+        note(
+            60 + index,
+            1.0 + index * 0.25,
+            1.0 + index * 0.25 + (1.2 if index in (0, 4) else 0.08),
+            stem="other",
+            velocity=100,
+        )
+        for index in range(12)
+    ]
+    monkeypatch.setattr(
+        pipeline_module,
+        "transcribe_stems",
+        lambda *a, **k: TranscriptionResult(notes=dense, models={"other": "basic-pitch"}),
+    )
+    pipeline.settings.humanize = replace(
+        pipeline.settings.humanize, split_duration="auto"
+    )
+
+    report = pipeline.run(song)
+
+    assert report.ready is True and report.exported is not None
+    tracks = read_tracks(report.exported.midi_path)
+    assert set(tracks) == {"other.acc", "other.lead"}
+    assert tracks["other.acc"][1] == 0 and tracks["other.lead"][1] == 25
+
+    payload = json.loads(
+        (tmp_path / "out" / "sample" / "midi" / "humanize.json").read_text(encoding="utf-8")
+    )
+    assert payload["split"]["enabled"] is True and payload["split"]["applied"] is True
+    assert payload["split"]["acc"] + payload["split"]["lead"] == 12
+    assert payload["split"]["acc"] >= 1 and payload["split"]["lead"] >= 1

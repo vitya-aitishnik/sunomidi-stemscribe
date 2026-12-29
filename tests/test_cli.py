@@ -212,6 +212,28 @@ def test_python_dash_m_help_runs() -> None:
         assert command in result.stdout
 
 
+def test_split_duration_flag_is_parsed() -> None:
+    """``--split-duration`` takes a mode name or a raw threshold; the config reads it."""
+    parser = build_parser()
+
+    auto = parser.parse_args(["run", "song.mp3", "--split-duration", "auto"])
+    threshold = parser.parse_args(["midi", "song.mp3", "--split-duration", "250"])
+    assert auto.split_duration == "auto"
+    assert threshold.split_duration == "250"
+    assert parser.parse_args(["run", "song.mp3"]).split_duration is None
+
+
+def test_a_typo_in_split_duration_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    song = fake_wav(tmp_path)
+
+    code = main(["run", str(song), "--split-duration", "loud"])
+
+    assert code == EXIT_USAGE
+    assert "split_duration" in capsys.readouterr().err
+
+
 def test_python_dash_m_run_help_runs() -> None:
     result = subprocess.run(
         [sys.executable, "-m", "stemscribe", "run", "--help"],

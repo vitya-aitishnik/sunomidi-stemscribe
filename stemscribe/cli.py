@@ -233,6 +233,18 @@ def build_parser() -> argparse.ArgumentParser:
                      "legato-триггеру, legato-хвосту и склейке; моторика 125 мс "
                      "и min_gap — константы тела и не масштабируются",
             )
+            sub.add_argument(
+                "--split-duration",
+                metavar="{off,auto|МС}",
+                default=None,
+                help="делить плотный мелодический стем по длине нот: off "
+                     "(по умолчанию, дорожек как раньше), auto (порог 1.5×1/16, "
+                     "clamp 120–600 мс) или явный порог в мс, например 250. "
+                     "Длинные ноты → <стем>.acc (аккомпанемент, program 0), "
+                     "короткие → <стем>.lead (мелодия, program 25); аккорды "
+                     "(общая атака ±15 мс) решаются целиком по медианной длине. "
+                     "bass и барабаны не делятся",
+            )
     return parser
 
 
@@ -262,6 +274,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         quantize_percussion=getattr(args, "quantize_percussion", None),
         key_filter=getattr(args, "key_filter", None),
         play_speed=getattr(args, "play_speed", None),
+        split_duration=getattr(args, "split_duration", None),
     )
 
 
