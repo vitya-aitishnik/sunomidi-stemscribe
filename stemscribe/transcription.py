@@ -18,13 +18,27 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 from .config import Settings
-from .errors import NotImplementedStep
+from .errors import TranscriptionError
 from .separation import SeparationResult, Stem
 
 ProgressCallback = Callable[[str], None]
 
 #: Stems the M3 drum classifier handles; the split pieces are M5 material.
 DRUM_STEM_NAMES: tuple[str, ...] = ("drums",)
+
+#: Stems that are never transcribed: the owner sings them himself, so the vocal
+#: stem is only the thing to subtract (PLAN.md, intro).
+VOCAL_STEM_NAMES: tuple[str, ...] = ("vocals", "vocal")
+
+#: Stems that must play one note at a time (M4 rule); everything else that is
+#: not a drum or a vocal is treated as polyphonic.
+MONOPHONIC_STEM_NAMES: tuple[str, ...] = ("bass", "lead")
+
+#: Russian reason written into :attr:`TranscriptionResult.skipped` for vocals.
+VOCALS_SKIPPED_REASON: str = "вокал не транскрибируется: владелец поёт сам"
+
+#: Provenance string written into ``meta.json`` for every melodic stem.
+MELODIC_MODEL: str = "basic-pitch-onnx"
 
 
 @dataclass(slots=True)
@@ -43,6 +57,12 @@ class NoteEvent:
     #: set by the conflict resolver when the note was dropped.
     rejected: bool = False
     reject_reason: str = ""
+    #: raw model amplitude in ``0..1``; the M4 velocity is derived from it and
+    #: the value itself goes to the sidecar so calibration can be replayed.
+    amplitude: float = 0.0
+    #: marks that keep a note in the track without hiding it, e.g.
+    #: ``above_register`` for a bass note above C4.
+    flags: tuple[str, ...] = ()
 
     @property
     def duration(self) -> float:
@@ -60,6 +80,12 @@ class TranscriptionResult:
     models: dict[str, str] = field(default_factory=dict)
     #: stem name -> milestone, for the stems this stage could not handle yet.
     pending: dict[str, str] = field(default_factory=dict)
+    #: stem name -> reason, for the stems that are deliberately not transcribed
+    #: (vocals: the owner sings them himself, PLAN.md intro).
+    skipped: dict[str, str] = field(default_factory=dict)
+    #: stem name -> error message, for stems that failed on their own.  One
+    #: broken stem must not cost the tracks that already worked.
+    failed: dict[str, str] = field(default_factory=dict)
 
     def by_stem(self) -> dict[str, list[NoteEvent]]:
         """Group notes by stem name, preserving order."""
@@ -81,20 +107,46 @@ def transcribe_stems(
     settings: Settings,
     *,
     progress: ProgressCallback | None = None,
+    predictor: Callable[[object], object] | None = None,
+    include_drums: bool = True,
 ) -> TranscriptionResult:
-    """Transcribe every stem of ``separation`` that this milestone supports.
+    """Transcribe every stem of ``separation``.
 
-    Drums go through the M3 classifier; the melodic stems are recorded in
-    :attr:`TranscriptionResult.pending` as M4 instead of raising, so one
-    unimplemented model cannot hide the drum track that already works.
+    Routing follows PLAN.md section 2 and is chosen per stem, not per song:
+    drums through the M3 classifier, bass and lead as single lines, everything
+    else (``other``, ``piano``, ``guitar``) polyphonically, and ``vocals`` not at
+    all — they land in :attr:`TranscriptionResult.skipped` with the reason, not
+    in :attr:`TranscriptionResult.pending`, because nothing is missing there.
+    ``include_drums=False`` leaves the drum stem alone, which is what the M4
+    ``stemscribe melodic`` command needs: the drum track is already M3's job.
+
+    ``predictor`` is passed down to basic-pitch; the tests inject a fake so that
+    no model is loaded.
     """
     result = TranscriptionResult(song_stem_names=tuple(separation.names()))
     for stem in separation.stems:
         if stem.name in DRUM_STEM_NAMES:
+            if not include_drums:
+                continue
             result.notes.extend(transcribe_drums(stem, settings, progress=progress))
             result.models[stem.name] = "onsets+spectral-classifier"
             continue
-        result.pending[stem.name] = "M4"
+        if stem.name in VOCAL_STEM_NAMES:
+            result.skipped[stem.name] = VOCALS_SKIPPED_REASON
+            continue
+        if stem.name in MONOPHONIC_STEM_NAMES:
+            run_one = transcribe_monophonic
+        else:
+            run_one = transcribe_polyphonic
+        try:
+            notes = run_one(stem, settings, progress=progress, predictor=predictor)
+        except TranscriptionError as exc:
+            # One unreadable stem must not throw away the tracks that worked:
+            # the report keeps the failure and the pipeline shows it.
+            result.failed[stem.name] = str(exc)
+            continue
+        result.notes.extend(notes)
+        result.models[stem.name] = MELODIC_MODEL
     return result
 
 
@@ -119,14 +171,20 @@ def transcribe_monophonic(
     settings: Settings,
     *,
     progress: ProgressCallback | None = None,
+    predictor: Callable[[object], object] | None = None,
 ) -> list[NoteEvent]:
-    """Single-line transcription (``settings.models.mono_transcriber``).
+    """Single-line transcription (``settings.models.mono_transcriber``, M4).
 
-    TODO(M4): run basic-pitch, then enforce monophony — overlapping notes at
-    the same onset keep the strongest, and a note above the stem's register
-    ceiling (bass above C4) is dropped or flagged.
+    basic-pitch plus the monophonic rule of :mod:`stemscribe.melodic`: one note
+    at a time, the bass register E1..C4 flagged rather than pruned, notes under
+    50 ms dropped as debris, velocity from the model amplitude calibrated over
+    the song's percentiles.
     """
-    raise NotImplementedStep("monophonic transcription", "M4")
+    from .melodic import transcribe_melodic_stem  # noqa: PLC0415 - keeps numpy out
+
+    return transcribe_melodic_stem(
+        stem, settings, monophonic=True, progress=progress, predictor=predictor
+    )
 
 
 def transcribe_polyphonic(
@@ -134,17 +192,22 @@ def transcribe_polyphonic(
     settings: Settings,
     *,
     progress: ProgressCallback | None = None,
+    predictor: Callable[[object], object] | None = None,
 ) -> list[NoteEvent]:
-    """Multi-instrument transcription (``settings.models.poly_transcriber``).
+    """Multi-instrument transcription (``settings.models.poly_transcriber``, M4).
 
-    TODO(M4): basic-pitch per stem (MuScriptor stays an offline experiment,
-    its weights are CC BY-NC) and keep the per-note instrument assignment for
-    the MIDI export.
+    basic-pitch per stem — MuScriptor stays an offline experiment (CC BY-NC
+    weights) and Transkun is the optional solo-piano path, so ``other``,
+    ``piano`` and ``guitar`` all go through the same ONNX model here, without
+    the monophonic rule: chords are legitimate on these stems.
     """
-    raise NotImplementedStep("polyphonic transcription", "M4")
+    from .melodic import transcribe_melodic_stem  # noqa: PLC0415 - keeps numpy out
+
+    return transcribe_melodic_stem(
+        stem, settings, monophonic=False, progress=progress, predictor=predictor
+    )
 
 
 def monophonic_stems(names: Sequence[str]) -> list[str]:
     """Which of ``names`` must be transcribed as a single line (M4 rule)."""
-    monophonic = {"bass", "vocals", "vocal", "lead"}
-    return [name for name in names if name in monophonic]
+    return [name for name in names if name in MONOPHONIC_STEM_NAMES]

@@ -57,7 +57,11 @@ class ModelSettings:
     #: monophonic transcriber for bass, vocals and lead lines.
     mono_transcriber: str = "basic-pitch"
     #: polyphonic / multi-instrument transcriber for piano and guitars.
-    poly_transcriber: str = "yourmt3"
+    #: ``basic-pitch`` (ONNX, Apache-2.0) since M4: YourMT3+ is GPL-3.0 on the
+    #: code and MuScriptor is CC BY-NC on the weights (docs/model-notes.md §4,
+    #: §8), so neither can ship. ``transkun-v2`` stays the optional solo-piano
+    #: specialist and is not wired into the pipeline yet.
+    poly_transcriber: str = "basic-pitch"
     #: piano specialist with the best velocity and duration estimates.
     piano_transcriber: str = "transkun-v2"
     #: beat and downbeat tracker run on the full mix.
@@ -201,6 +205,57 @@ class DrumSettings:
             raise ValueError(f"decay_ratio must be in (0, 1), got {self.decay_ratio}")
 
 
+@dataclass(slots=True, frozen=True)
+class MelodicSettings:
+    """Tunables of the M4 melodic transcription (see :mod:`stemscribe.melodic`).
+
+    basic-pitch itself is an 88-key piano model: it happily reports two or three
+    pitches at once on a bass or vocal stem, because the second harmonic of the
+    note and a leaking guitar look exactly like extra voices.  The numbers below
+    are the rules that turn its output back into something playable.
+    """
+
+    #: notes shorter than this are model debris, not playing (< 50 ms).
+    min_note_s: float = 0.05
+    #: two note starts closer than this are one attack, not two notes.
+    same_onset_s: float = 0.03
+    #: onset/frame thresholds handed to basic-pitch; defaults from its README.
+    onset_threshold: float = 0.5
+    frame_threshold: float = 0.3
+
+    #: bass register: E1..C4.  A bass stem above C4 is a harmonic of the same
+    #: note or a leaking guitar, not a bass line — those notes stay in the track
+    #: but carry the ``above_register`` flag, so M5 can decide about them.
+    bass_low_pitch: int = 28
+    bass_high_pitch: int = 60
+    #: everything below the register is flagged the same way.
+    flag_out_of_register: bool = True
+
+    def __post_init__(self) -> None:
+        if self.min_note_s <= 0.0:
+            raise ValueError(f"min_note_s must be positive, got {self.min_note_s}")
+        if self.same_onset_s < 0.0:
+            raise ValueError(f"same_onset_s must be >= 0, got {self.same_onset_s}")
+        if not 0.0 <= self.onset_threshold <= 1.0:
+            raise ValueError(f"onset_threshold must be in [0, 1], got {self.onset_threshold}")
+        if not 0.0 <= self.frame_threshold <= 1.0:
+            raise ValueError(f"frame_threshold must be in [0, 1], got {self.frame_threshold}")
+        if self.same_onset_s >= self.min_note_s:
+            raise ValueError(
+                "same_onset_s must be smaller than min_note_s, otherwise a note "
+                f"can be merged away entirely ({self.same_onset_s} >= {self.min_note_s})"
+            )
+        if not 0 <= self.bass_low_pitch < self.bass_high_pitch <= 127:
+            raise ValueError(
+                "bass register must satisfy 0 <= low < high <= 127, got "
+                f"{self.bass_low_pitch}..{self.bass_high_pitch}"
+            )
+
+    def register_of(self, stem: str) -> tuple[int, int] | None:
+        """Pitch range a stem is allowed to play, or ``None`` if unbounded."""
+        return (self.bass_low_pitch, self.bass_high_pitch) if stem == "bass" else None
+
+
 @dataclass(slots=True)
 class Settings:
     """Full configuration of one pipeline run."""
@@ -209,6 +264,7 @@ class Settings:
     velocity: VelocitySettings = field(default_factory=VelocitySettings)
     conflicts: ConflictSettings = field(default_factory=ConflictSettings)
     drums: DrumSettings = field(default_factory=DrumSettings)
+    melodic: MelodicSettings = field(default_factory=MelodicSettings)
 
     #: root folder for results; each song gets ``<out>/<song-slug>/``.
     out_dir: Path = field(default_factory=lambda: Path("out"))

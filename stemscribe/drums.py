@@ -38,6 +38,7 @@ from .config import DrumSettings, Settings, VelocitySettings
 from .errors import TranscriptionError
 from .separation import Stem
 from .transcription import NoteEvent
+from .velocity import velocity_from_percentiles
 
 ProgressCallback = Callable[[str], None]
 
@@ -372,23 +373,15 @@ def calibrate_velocities(hits: list[DrumHit], settings: VelocitySettings) -> Non
     ``min_velocity``, p95 becomes ``max_velocity``, everything outside is
     clamped.  That is what keeps a quiet mix and a loud mix comparable, and it
     is why :mod:`stemscribe.velocity` (M5) can leave already-calibrated drum
-    hits alone.
+    hits alone.  The arithmetic itself lives in
+    :func:`stemscribe.velocity.velocity_from_percentiles`, shared with the M4
+    melodic path.
     """
-    np = _numpy()
     if not hits:
         return
-    peaks = np.array([hit.peak for hit in hits], dtype=float)
-    low = float(np.percentile(peaks, settings.low_percentile))
-    high = float(np.percentile(peaks, settings.high_percentile))
-    span = high - low
-    lo, hi = settings.min_velocity, settings.max_velocity
-    for hit in hits:
-        if span <= 0.0:
-            hit.velocity = settings.fallback_velocity
-            continue
-        position = (hit.peak - low) / span
-        clamped = min(1.0, max(0.0, position))
-        hit.velocity = int(round(lo + clamped * (hi - lo)))
+    velocities = velocity_from_percentiles([hit.peak for hit in hits], settings)
+    for hit, velocity in zip(hits, velocities, strict=True):
+        hit.velocity = velocity
 
 
 def to_note_event(hit: DrumHit, *, stem: str = "drums") -> NoteEvent:

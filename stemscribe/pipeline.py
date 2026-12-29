@@ -25,10 +25,12 @@ from .config import SUPPORTED_EXTENSIONS, Settings
 from .drums import DRUM_MIDI_NAME, drum_counts, write_drum_midi
 from .errors import NotImplementedStep, UsageError
 from .export import ExportResult, export_song
+from .melodic import MelodicSummary, summarize, write_melodic_midi, write_melodic_notes_json
 from .rhythm import AnalysisResult, estimate_rhythm
 from .separation import SeparationResult, separate_drums, separate_stems
 from .transcription import (
     DRUM_STEM_NAMES,
+    VOCAL_STEM_NAMES,
     NoteEvent,
     TranscriptionResult,
     transcribe_drums,
@@ -92,6 +94,35 @@ class DrumRunReport:
     bpm: float = 120.0
     elapsed_s: float = 0.0
     timings: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class MelodicRunReport:
+    """What ``stemscribe melodic`` produced for one song (M4)."""
+
+    song: Path
+    out_dir: Path
+    separation: SeparationResult | None = None
+    #: stem name -> its notes, rejected and flagged ones included.
+    notes: dict[str, list[NoteEvent]] = field(default_factory=dict)
+    #: stem name -> counts, pitch range and velocity spread.
+    summaries: dict[str, MelodicSummary] = field(default_factory=dict)
+    #: stem name -> written ``.mid`` file.
+    midi_paths: dict[str, Path] = field(default_factory=dict)
+    #: stem name -> per-note sidecar with flags, confidence and amplitude.
+    notes_json: dict[str, Path] = field(default_factory=dict)
+    #: stem name -> why it was left alone (vocals, drums).
+    skipped: dict[str, str] = field(default_factory=dict)
+    #: model names, for provenance next to the drum track.
+    models: dict[str, str] = field(default_factory=dict)
+    bpm: float = 120.0
+    elapsed_s: float = 0.0
+    timings: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def total_notes(self) -> int:
+        """Accepted notes over every melodic stem."""
+        return sum(summary.accepted for summary in self.summaries.values())
 
 
 class Pipeline:
@@ -159,6 +190,10 @@ class Pipeline:
         result = transcribe_stems(separation, self.settings, progress=self._progress)
         for stem, milestone in result.pending.items():
             self._notify(f"стем {stem}: транскрипция появится на этапе {milestone}")
+        for stem, reason in result.skipped.items():
+            self._notify(f"стем {stem}: пропущен — {reason}")
+        for stem, reason in result.failed.items():
+            self._notify(f"стем {stem}: не транскрибирован — {reason}")
         return result
 
     def drums_to_midi(self, song: Path) -> DrumRunReport:
@@ -198,6 +233,69 @@ class Pipeline:
         self._notify(
             f"барабаны: {len(report.notes)} нот за {report.elapsed_s:.1f} с, "
             f"MIDI → {report.midi_path}"
+        )
+        return report
+
+    def melodic_to_midi(self, song: Path) -> MelodicRunReport:
+        """Full melodic path: stems -> basic-pitch -> rules -> per-stem MIDI (M4).
+
+        This is the M4 deliverable on its own, the way M3 delivered ``drums.mid``:
+        the drum stem is left alone (M3 owns it), vocals are not transcribed at
+        all (the owner sings them), and each melodic stem gets its own
+        ``<stem>.mid`` with the General MIDI program from
+        :data:`stemscribe.export.GM_PROGRAMS`.  The multitrack file, the conflict
+        resolver and the harmonic filter stay in M5/M6.
+        """
+        path = self.validate_song(song)
+        started = time.perf_counter()
+        report = MelodicRunReport(song=path, out_dir=self.settings.song_dir(path))
+
+        stage_started = time.perf_counter()
+        report.separation = self.separate(path)
+        report.timings["separate"] = time.perf_counter() - stage_started
+
+        for name in DRUM_STEM_NAMES:
+            if name in report.separation.names():
+                report.skipped[name] = "барабаны — этап M3, отдельная команда stemscribe drums"
+
+        stage_started = time.perf_counter()
+        result = transcribe_stems(
+            report.separation,
+            self.settings,
+            progress=self._progress,
+            include_drums=False,
+        )
+        report.timings["transcribe"] = time.perf_counter() - stage_started
+        report.skipped.update(result.skipped)
+        report.models = dict(result.models)
+
+        grouped = result.by_stem()
+        report.bpm = self.cached_bpm(path)
+        for stem, notes in grouped.items():
+            if stem in VOCAL_STEM_NAMES:
+                continue
+            report.notes[stem] = notes
+            summary = summarize(
+                notes, stem, register=self.settings.melodic.register_of(stem)
+            )
+            report.summaries[stem] = summary
+            target = self.settings.midi_dir(path) / f"{stem}.mid"
+            self._notify(f"{stem}: экспорт в MIDI")
+            report.midi_paths[stem] = write_melodic_midi(
+                notes, target, bpm=report.bpm, name=stem
+            )
+            report.notes_json[stem] = write_melodic_notes_json(
+                notes,
+                target.with_suffix(".notes.json"),
+                summary=summary,
+                bpm=report.bpm,
+                model=report.models.get(stem, ""),
+            )
+
+        report.elapsed_s = time.perf_counter() - started
+        self._notify(
+            f"мелодия: {report.total_notes} нот на {len(report.midi_paths)} дорожках "
+            f"за {report.elapsed_s:.1f} с"
         )
         return report
 

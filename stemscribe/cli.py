@@ -36,7 +36,8 @@ from .errors import (
     StemscribeError,
     TranscriptionError,
 )
-from .pipeline import DrumRunReport, Pipeline, RunReport
+from .melodic import pitch_name
+from .pipeline import DrumRunReport, MelodicRunReport, Pipeline, RunReport
 from .rhythm import AnalysisResult
 from .separation import SeparationResult
 
@@ -83,6 +84,13 @@ _COMMANDS: dict[str, tuple[str, str]] = {
         "барабаны → drums.mid (kick/snare/hihat)",
         "Стемы (из кэша, если есть), поиск атак на drums-стеме, классификация "
         "kick/snare/hihat по спектру и экспорт отдельной MIDI-дорожки на 9-м канале.",
+    ),
+    "melodic": (
+        "бас и остальные инструменты → <стем>.mid (без вокала)",
+        "basic-pitch по мелодическим стемам: бас — одной линией (не более одной ноты "
+        "одновременно, диапазон E1–C4, ноты выше C4 помечаются), other/piano/guitar — "
+        "полифонически, velocity по перцентилям песни, ноты короче 50 мс отбрасываются. "
+        "Вокал не транскрибируется: владелец поёт сам.",
     ),
     "midi": (
         "MIDI на стем плюс meta.json",
@@ -271,6 +279,35 @@ def _print_drums(report: DrumRunReport) -> None:
     print(f"Время: {report.elapsed_s:.1f} с")
 
 
+def _print_melodic(report: MelodicRunReport) -> None:
+    """Print the melodic summary: notes per stem, range, velocity spread, files."""
+    transcribe_s = report.timings.get("transcribe", 0.0)
+    print(f"Мелодия: {report.total_notes} нот за {transcribe_s:.1f} с")
+    for stem, summary in report.summaries.items():
+        span = f"{pitch_name(summary.pitch_min)}–{pitch_name(summary.pitch_max)}"
+        dropped = summary.dropped_short + summary.dropped_overlap + summary.dropped_fragment
+        print(f"  {stem:<8} {summary.accepted} нот из {summary.total} "
+              f"(отброшено {dropped}: коротких {summary.dropped_short}, "
+              f"наложений {summary.dropped_overlap}, фрагментов {summary.dropped_fragment})")
+        in_range = ""
+        if summary.register is not None:
+            low, high = summary.register
+            in_range = (f", в диапазоне {pitch_name(low)}–{pitch_name(high)} "
+                        f"{summary.in_register}, вне его помечено {summary.flagged}")
+        print(f"  {'':<8} диапазон {span}{in_range}")
+        print(f"  {'':<8} velocity {summary.velocity_min}–{summary.velocity_max}, "
+              f"медиана {summary.velocity_median}, разных значений "
+              f"{summary.distinct_velocities}")
+        if stem in report.midi_paths:
+            print(f"  {'':<8} MIDI: {report.midi_paths[stem]}")
+        if stem in report.notes_json:
+            print(f"  {'':<8} ноты с флагами: {report.notes_json[stem]}")
+    for stem, reason in report.skipped.items():
+        print(f"  {stem:<8} пропущен: {reason}")
+    print(f"BPM в MIDI: {report.bpm:.2f}")
+    print(f"Время: {report.elapsed_s:.1f} с")
+
+
 def _dispatch(command: str, pipeline: Pipeline, song: Path) -> int:
     """Run one subcommand and print its result."""
     if command == "analyze":
@@ -281,6 +318,9 @@ def _dispatch(command: str, pipeline: Pipeline, song: Path) -> int:
         return EXIT_OK
     if command == "drums":
         _print_drums(pipeline.drums_to_midi(song))
+        return EXIT_OK
+    if command == "melodic":
+        _print_melodic(pipeline.melodic_to_midi(song))
         return EXIT_OK
     if command == "midi":
         report = pipeline.run(song)

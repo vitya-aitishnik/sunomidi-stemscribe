@@ -377,31 +377,66 @@ def test_transcribe_drums_returns_calibrated_notes(tmp_path: Path, monkeypatch: 
 # --- dispatch in the transcription stage -------------------------------------
 
 
-def test_transcribe_stems_keeps_drums_and_defers_melodic_stems(
+def test_transcribe_stems_routes_melodic_stems_and_skips_vocals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """M4 routing: drums by M3, bass/other by basic-pitch, vocals not at all."""
     separation = SeparationResult(
         song=Path("song.mp3"),
-        stems=[Stem(name="drums"), Stem(name="bass"), Stem(name="other"), Stem(name="vocals")],
+        stems=[
+            Stem(name="drums"),
+            Stem(name="bass", path=Path("bass.wav")),
+            Stem(name="other", path=Path("other.wav")),
+            Stem(name="vocals", path=Path("vocals.wav")),
+        ],
     )
     fake_notes = [NoteEvent(pitch=36, start=0.5, end=0.6, velocity=100, stem="drums")]
     monkeypatch.setattr(drums, "transcribe_drums", lambda *a, **k: list(fake_notes))
+    raw = [(0.0, 0.5, 40, 0.5), (0.5, 1.0, 43, 0.6)]
+
+    result = transcribe_stems(separation, Settings(), predictor=lambda path: raw)
+
+    assert [note.stem for note in result.notes] == ["drums", "bass", "bass", "other", "other"]
+    assert result.models["drums"] == "onsets+spectral-classifier"
+    assert result.models["bass"] == "basic-pitch-onnx"
+    assert result.skipped == {"vocals": transcription.VOCALS_SKIPPED_REASON}
+    assert result.pending == {}
+    assert result.failed == {}
+    assert result.counts() == {"drums": 1, "bass": 2, "other": 2}
+
+
+def test_transcribe_stems_survives_a_broken_melodic_stem(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stem without a file is reported, not fatal: the drum track still exists."""
+    separation = SeparationResult(
+        song=Path("song.mp3"), stems=[Stem(name="drums"), Stem(name="bass")]
+    )
+    monkeypatch.setattr(drums, "transcribe_drums", lambda *a, **k: [
+        NoteEvent(pitch=36, start=0.5, end=0.6, velocity=100, stem="drums")
+    ])
 
     result = transcribe_stems(separation, Settings())
 
-    assert result.notes == fake_notes
-    assert result.models["drums"] == "onsets+spectral-classifier"
-    assert result.pending == {"bass": "M4", "other": "M4", "vocals": "M4"}
     assert result.counts() == {"drums": 1}
+    assert "нет файла" in result.failed["bass"]
+    assert "bass" not in result.skipped
 
 
-def test_melodic_transcription_is_still_a_placeholder() -> None:
-    from stemscribe.errors import NotImplementedStep
+def test_melodic_transcribers_differ_by_monophony() -> None:
+    """Bass goes through the one-note rule; `other` keeps its chord."""
+    raw = [(0.0, 0.4, 40, 0.5), (0.01, 0.4, 52, 0.9)]
+    settings = Settings()
 
-    with pytest.raises(NotImplementedStep):
-        transcription.transcribe_monophonic(Stem(name="bass"), Settings())
-    with pytest.raises(NotImplementedStep):
-        transcription.transcribe_polyphonic(Stem(name="other"), Settings())
+    mono = transcription.transcribe_monophonic(
+        Stem(name="bass", path=Path("bass.wav")), settings, predictor=lambda path: raw
+    )
+    poly = transcription.transcribe_polyphonic(
+        Stem(name="other", path=Path("other.wav")), settings, predictor=lambda path: raw
+    )
+
+    assert [note.pitch for note in mono if not note.rejected] == [52]
+    assert [note.pitch for note in poly if not note.rejected] == [40, 52]
 
 
 # --- pipeline ----------------------------------------------------------------
@@ -488,7 +523,7 @@ def test_drums_to_midi_uses_the_analysed_tempo(tmp_path: Path, song: Path,
 
 def test_run_records_deferred_stems_as_blocked(tmp_path: Path, song: Path,
                                                monkeypatch: pytest.MonkeyPatch) -> None:
-    """A half-implemented M3 must not hide what it did produce."""
+    """A half-implemented pipeline must not hide what it did produce."""
     from stemscribe.rhythm import AnalysisResult
 
     stems = [Stem(name="drums", path=tmp_path / "drums.wav"), Stem(name="bass")]
@@ -510,7 +545,10 @@ def test_run_records_deferred_stems_as_blocked(tmp_path: Path, song: Path,
 
     assert report.transcription is not None
     assert report.notes[0].pitch == 36
-    assert report.blocked["transcribe:bass"] == "M4"
+    # M5/M6 are still placeholders; the bass stem had no file (M4 reported it).
+    assert report.blocked["refine"] == "M5"
+    assert report.blocked["export"] == "M6"
+    assert "bass" in report.transcription.failed
     assert report.ready is False
 
 

@@ -17,14 +17,14 @@ velocity считается по энергии в момент атаки в п
 | M1 | разделение микса (demucs) | ✅ готово |
 | M2 | BPM, сетка, downbeats, тональность | ✅ готово |
 | M3 | барабаны → MIDI | ✅ готово |
-| M4 | мелодические стемы → MIDI | ⬜ заглушка |
+| M4 | мелодические стемы → MIDI | ✅ готово |
 | M5 | velocity, конфликты, гармоники | ⬜ заглушка |
 | M6 | экспорт `song.mid` + `meta.json` | ⬜ заглушка |
 | M7 | GUI (PySide6) | ⬜ не начато |
 | M8 | сборка PyInstaller | ⬜ не начато |
 | M9 | тест-набор и метрики | ⬜ не начато |
 
-M0–M3 готовы: `stemscribe stems` реально разделяет микс через `demucs.api` и кэширует
+M0–M4 готовы: `stemscribe stems` реально разделяет микс через `demucs.api` и кэширует
 результат по sha256 файла, `stemscribe analyze` считает темп, сетку долей, размер и
 тональность по полному миксу (`beat_this final0` с `dbn=False` + `chroma_cens` и профили
 Крумхансля) и пишет `meta.json` с длительностью и sha256 входа, а `stemscribe drums`
@@ -32,10 +32,16 @@ M0–M3 готовы: `stemscribe stems` реально разделяет ми�
 (`librosa.onset.onset_detect` с `backtrack`), классификация kick/snare/hihat по энергии в
 полосах и спектральному центроиду, velocity из пика атаки по перцентилям песни, GM-карта
 36/38/42. Модели дробления барабанов не используются — обоснование в
-`docs/model-notes.md` §6, алгоритм и замеры в `docs/drums.md`. Остальные шаги (M4–M6)
-пока поднимают `NotImplementedStep`: `stemscribe run` доводит работу до стемов, анализа и
-барабанов, печатает их и называет этап, на котором появится следующий шаг, завершаясь
-кодом `3`.
+`docs/model-notes.md` §6, алгоритм и замеры в `docs/drums.md`. `stemscribe melodic`
+транскрибирует мелодические стемы через basic-pitch (ONNX) и пишет `midi/<stem>.mid`:
+бас — одной линией (не более одной ноты одновременно, регистр E1–C4, ноты выше C4
+помечаются флагом, а не удаляются), other/piano/guitar — полифонически, velocity из
+амплитуды модели по перцентилям песни, ноты короче 50 мс отбрасываются. **Вокал не
+транскрибируется** — владелец поёт сам. Рядом с каждым `.mid` лежит `<stem>.notes.json`
+с флагами, confidence и сырой амплитудой нот; алгоритм и замеры — `docs/melodic.md`.
+Остальные шаги (M5–M6) пока поднимают `NotImplementedStep`: `stemscribe run` доводит
+работу до стемов, анализа, барабанов и мелодии, печатает их и называет этап, на котором
+появится следующий шаг, завершаясь кодом `3`.
 
 ## Установка
 
@@ -57,6 +63,13 @@ pip install -e ".[all]"              # torch, demucs, basic-pitch, librosa, PySi
 Python 3.12 (или 3.13). Python 3.14 не использовать: колёса torch под него могут отсутствовать.
 `ffmpeg` нужен для декодирования mp3; в поставку для Windows кладётся бинарником.
 
+`basic-pitch` на Python 3.12 ставится только в обход метаданных: он требует
+`tensorflow<2.15.1`, а колёс под cp312 нет. Рабочая команда — модель поедет на ONNX:
+
+```bash
+pip install basic-pitch --no-deps && pip install onnxruntime resampy mir_eval scikit-learn
+```
+
 ## Использование
 
 ```bash
@@ -64,6 +77,7 @@ stemscribe run song.mp3 --out out --device cpu --jobs 4   # весь пайпл�
 stemscribe analyze song.wav                              # BPM, сетка, тональность
 stemscribe stems song.mp3 --force                        # только разделение
 stemscribe drums song.mp3                                # барабаны → midi/drums.mid
+stemscribe melodic song.mp3                              # бас и other → midi/<stem>.mid
 stemscribe midi song.mp3                                 # стемы + MIDI + meta.json
 ```
 
@@ -87,6 +101,7 @@ out/<song>/
 │                     + instrumental.wav (всё, кроме vocals — минусовка)
 │                     + manifest.json (sha256 входа, модель, samplerate, размеры)
 ├── midi/             song.mid (multitrack) и <stem>.mid
+│                     + <stem>.notes.json (флаги, confidence, амплитуда каждой ноты)
 └── meta.json         BPM, beat grid, downbeats, размер, тональность, confidence нот
 ```
 
@@ -103,12 +118,13 @@ out/<song>/
 stemscribe/
 ├── __init__.py         версия пакета
 ├── __main__.py         вход для `python -m stemscribe`
-├── cli.py              argparse: analyze / stems / drums / midi / run
+├── cli.py              argparse: analyze / stems / drums / melodic / midi / run
 ├── config.py           dataclass Settings: модели, пороги velocity, параметры барабанов
 ├── pipeline.py         оркестратор: порядок шагов, прогресс, отчёт
 ├── separation.py       M1: demucs → стемы (+ хук на дробление барабанов)
 ├── rhythm.py           M2: BPM, beat grid, downbeats, тональность
 ├── drums.py            M3: drums-стем → удары kick/snare/hihat → drums.mid
+├── melodic.py          M4: melodic-стемы → basic-pitch → правила → <stem>.mid
 ├── transcription.py    M3/M4: диспетчер по стемам, стемы → NoteEvent
 ├── velocity.py         M5: velocity по перцентилям, конфликты, гармоники
 ├── export.py           M6: MIDI + meta.json
@@ -118,6 +134,7 @@ tests/
 ├── test_cli.py         справка, разбор аргументов, коды возврата
 ├── test_config.py      настройки, пути, meta.json, версия
 ├── test_drums.py       M3: классификация, velocity, синтетические удары, MIDI
+├── test_melodic.py     M4: короткие ноты, регистр, монофония, velocity, MIDI, sidecar
 ├── test_rhythm.py      M2: темп, размер, тональность, meta.json (мок beat_this)
 └── test_separation.py  M1: стемы, кэш, прогресс, ошибки (мок demucs)
 ```

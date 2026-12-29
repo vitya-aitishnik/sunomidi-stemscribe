@@ -13,11 +13,57 @@ TODO(M5): implement the three stages below, in this order —
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .config import ConflictSettings, Settings, VelocitySettings
 from .errors import NotImplementedStep
 from .transcription import NoteEvent
+
+
+def velocity_from_percentiles(
+    energies: Sequence[float],
+    settings: VelocitySettings | None = None,
+) -> list[int]:
+    """Map each energy in ``energies`` onto the configured MIDI velocity range.
+
+    The song's own p5 becomes ``min_velocity`` and p95 becomes ``max_velocity``,
+    everything outside is clamped.  Percentiles instead of absolute amplitude is
+    what keeps a compressed mix and an open mix comparable, and it is the same
+    rule for drum attack peaks (M3) and melodic amplitudes (M4), so both stages
+    call this one function.
+
+    A song whose energies are all equal (one hit, or a ruler-flat take) has no
+    range to calibrate against and gets :attr:`VelocitySettings.fallback_velocity`
+    for every note — an honest "no dynamics measured" instead of a fake spread.
+    """
+    config = settings or VelocitySettings()
+    values = [0.0 if energy is None else max(0.0, float(energy)) for energy in energies]
+    if not values:
+        return []
+    low = _percentile(values, config.low_percentile)
+    high = _percentile(values, config.high_percentile)
+    if high - low <= 0.0:
+        return [config.fallback_velocity] * len(values)
+    lo, hi = config.min_velocity, config.max_velocity
+    velocities: list[int] = []
+    for value in values:
+        position = (value - low) / (high - low)
+        clamped = min(1.0, max(0.0, position))
+        velocities.append(int(round(lo + clamped * (hi - lo))))
+    return velocities
+
+
+def _percentile(values: Sequence[float], percent: float) -> float:
+    """Linear-interpolated percentile, numpy-free so this module stays cheap."""
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (len(ordered) - 1) * (percent / 100.0)
+    lower = int(rank)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = rank - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
 
 
 @dataclass(slots=True, frozen=True)

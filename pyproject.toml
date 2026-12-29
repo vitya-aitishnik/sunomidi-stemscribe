@@ -25,7 +25,16 @@ dependencies = []
 
 [project.optional-dependencies]
 separation = ["demucs>=4.0.1", "torch>=2.4", "torchaudio>=2.4"]
-transcription = ["basic-pitch>=0.4", "pretty_midi>=0.2.10", "mido>=1.3"]
+# basic-pitch declares tensorflow<2.15.1 in its metadata and there are no cp312
+# wheels for it, so on Python 3.12 it must go in with --no-deps next to the
+# ONNX runtime (docs/model-notes.md §3). The extras below document the intent;
+# the install command is in README.
+transcription = [
+    "basic-pitch>=0.4",
+    "onnxruntime>=1.17",
+    "pretty_midi>=0.2.10",
+    "mido>=1.3",
+]
 analysis = ["librosa>=0.10", "numpy>=1.26", "scipy>=1.12"]
 gui = ["PySide6>=6.7"]
 dev = ["pytest>=8.2", "ruff>=0.5"]
