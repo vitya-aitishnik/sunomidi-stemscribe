@@ -70,6 +70,11 @@ GM_PROGRAMS: Final[dict[str, int]] = {
     "vocals": 54,    # synth voice
     "lead": 81,      # lead 1 (square)
     "piano": 0,      # acoustic grand
+    # ``guitar`` is the 6-source model's own guitar stem.  It is a played line,
+    # so it gets a guitar voice (GM 27, electric guitar clean), not the piano
+    # program a missing key would give it: the owner's stem is a solo with a
+    # long reverb tail, which a clean electric carries far better than a grand.
+    "guitar": 27,    # electric guitar (clean)
 }
 
 #: Programs of the tracks of a divided stem, keyed by the suffix.  The legacy
@@ -93,6 +98,10 @@ def program_for(name: str) -> int:
         return GM_PROGRAMS[name]
     for suffix, program in SPLIT_PROGRAMS.items():
         if name.endswith(suffix):
+            # A divided guitar keeps a guitar voice: the suffix names the *role*
+            # (a line, an accompaniment), not a different instrument.
+            if base_stem(name) == "guitar" and suffix != ".pad":
+                return GM_PROGRAMS["guitar"]
             return program
     return 0
 
@@ -260,6 +269,7 @@ def export(
     analysis: AnalysisResult | None = None,
     markers: bool = False,
     per_stem: bool = True,
+    skipped: Mapping[str, Any] | None = None,
 ) -> ExportResult:
     """Collect every available stem into one multitrack MIDI file.
 
@@ -282,6 +292,12 @@ def export(
         Write one MIDI marker on the first beat of every bar (M6: optional).
     per_stem:
         Rewrite ``<stem>.mid`` per stem while exporting from ``notes``.
+    skipped:
+        Stems that were deliberately not transcribed — vocals always, an empty
+        stem when the gate caught it — as ``{stem: {reason, rms_db?, peak?}}``
+        (:meth:`stemscribe.transcription.TranscriptionResult.skipped_payload`).
+        Written into ``meta.json`` so a track missing from the file has its
+        reason next to the tracks that are in it.
 
     Returns
     -------
@@ -351,6 +367,12 @@ def export(
     midi_files.append(target)
 
     payload = dict(payload)
+    # A stem with no track must not vanish without a trace: the sidecar says
+    # which stems were left out and why (empty source, or vocals by design).
+    if skipped:
+        payload["skipped_stems"] = {
+            stem: dict(entry) for stem, entry in skipped.items()
+        }
     payload["export"] = {
         "milestone": "M6",
         "midi": _relative(target, project),

@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from .config import SUPPORTED_EXTENSIONS, Settings
 from .drums import DRUM_MIDI_NAME, drum_counts, write_drum_midi
@@ -240,7 +240,7 @@ class Pipeline:
         for stem, milestone in result.pending.items():
             self._notify(f"стем {stem}: транскрипция появится на этапе {milestone}")
         for stem, reason in result.skipped.items():
-            self._notify(f"стем {stem}: пропущен — {reason}")
+            self._notify(f"стем {stem}: {reason}")
         for stem, reason in result.failed.items():
             self._notify(f"стем {stem}: не транскрибирован — {reason}")
         return result
@@ -473,6 +473,7 @@ class Pipeline:
         analysis: AnalysisResult | None = None,
         quantize: str | None = None,
         quantize_percussion: str | None = None,
+        skipped: Mapping[str, Any] | None = None,
     ) -> HumanizeStats:
         """Make the note text playable: merge, min length, min gap, align (M5.5).
 
@@ -480,7 +481,9 @@ class Pipeline:
         first place where the note text is heard as a whole.  The tempo decides
         every threshold, so it comes from the analysis when available and from
         ``meta.json`` otherwise.  ``humanize.json`` is written next to the per-stem
-        files with the counts and the measured offsets.
+        files with the counts and the measured offsets, and with ``skipped`` —
+        the stems that produced no notes at all — so the sidecar explains what
+        the file does not contain.
         """
         path = Path(song).expanduser()
         bpm = analysis.bpm if analysis is not None and analysis.bpm > 0 else self.cached_bpm(path)
@@ -492,6 +495,7 @@ class Pipeline:
             settings=self.settings,
             quantize=quantize,
             quantize_percussion=quantize_percussion,
+            skipped=skipped,
             progress=self._progress,
         )
         target = write_stats(stats, self.settings.midi_dir(path) / "humanize.json")
@@ -505,6 +509,7 @@ class Pipeline:
         *,
         analysis: AnalysisResult | None = None,
         markers: bool = False,
+        skipped: Mapping[str, Any] | None = None,
     ) -> ExportResult:
         """Collect every stem into one multitrack MIDI and extend ``meta.json`` (M6).
 
@@ -512,7 +517,9 @@ class Pipeline:
         the project are read back, which is what a standalone export after an
         earlier run needs.  ``analysis`` only matters when ``meta.json`` is
         missing: the sidecar is then built from it through the same
-        ``analysis_payload`` the analysis stage uses.
+        ``analysis_payload`` the analysis stage uses.  ``skipped`` lands in
+        ``meta.json`` with the reason, so a stem without a track is explained
+        where the tracks are listed.
         """
         path = Path(song).expanduser()
         self._notify("экспорт multitrack MIDI и meta.json")
@@ -521,6 +528,7 @@ class Pipeline:
             notes=notes,
             analysis=analysis,
             markers=markers,
+            skipped=skipped,
         )
         self._notify(
             f"MIDI: {result.midi_path} ({result.total_notes} нот на "
@@ -580,10 +588,16 @@ class Pipeline:
             )
             if refined is not None:
                 report.transcription.notes = refined
+                # The same block goes to both sidecars: humanize.json says why a
+                # stem has no notes, meta.json why it has no track.
+                skipped = report.transcription.skipped_payload()
                 report.humanize = stage(
                     "humanize",
                     lambda: self.humanize_notes(
-                        path, report.transcription.notes, analysis=report.analysis
+                        path,
+                        report.transcription.notes,
+                        analysis=report.analysis,
+                        skipped=skipped,
                     ),
                 )
 
@@ -595,6 +609,7 @@ class Pipeline:
                     report.transcription.notes,
                     analysis=report.analysis,
                     markers=markers,
+                    skipped=report.transcription.skipped_payload(),
                 ),
             )
 

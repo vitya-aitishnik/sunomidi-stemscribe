@@ -375,6 +375,8 @@ def _print_report(report: RunReport) -> None:
     if report.transcription is not None:
         print(f"Ноты: {len(report.kept_notes)} принято, "
               f"{len(report.notes) - len(report.kept_notes)} отброшено")
+        for stem, reason in report.transcription.skipped.items():
+            print(f"  {stem:<8} пропущен: {reason}")
     if report.humanize is not None:
         print(report.humanize.summary_line())
     if report.exported is not None:

@@ -117,7 +117,7 @@ from __future__ import annotations
 import json
 import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from statistics import median
@@ -3005,6 +3005,10 @@ class HumanizeStats:
     #: what ``--split-duration`` did: mode, threshold and the two note counts; see
     #: :class:`SplitReport`.
     split: dict[str, Any] = field(default_factory=dict)
+    #: stems that never reached this stage — vocals by design, an empty stem the
+    #: gate caught — as ``{stem: {reason, rms_db?, peak?}}``.  Written here so the
+    #: stage's own sidecar explains why a track the owner expected is missing.
+    skipped: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -3023,6 +3027,7 @@ class HumanizeStats:
             "drop_short": self.drop_short,
             "percussion_quantize": self.percussion_quantize,
             "split": self.split,
+            "skipped_stems": self.skipped,
             "warnings": self.warnings,
         }
 
@@ -3193,6 +3198,7 @@ def humanize(
     quantize: str | None = None,
     quantize_percussion: str | None = None,
     drop_short: str | None = None,
+    skipped: Mapping[str, Any] | None = None,
     progress: Any = None,
 ) -> HumanizeStats:
     """Clean the note text up so the MIDI sounds played instead of transcribed.
@@ -3238,6 +3244,16 @@ def humanize(
     )
     stats = HumanizeStats(bpm=thresholds.bpm, thresholds=thresholds.as_dict())
     stats.play_speed = _play_speed_block(thresholds, config)
+    # The stems that never reached this stage.  The empty ones also raise a
+    # warning: an expected piano track that is missing is news, a vocal track
+    # that was never planned is not.  The warnings are appended after ALIGN's,
+    # which replace the list further down.
+    stats.skipped = {stem: dict(entry) for stem, entry in (skipped or {}).items()}
+    skipped_warnings = [
+        f"стем {stem} пропущен: {entry.get('reason', '')}"
+        for stem, entry in stats.skipped.items()
+        if "rms_db" in entry
+    ]
 
     melodic = sorted({note.stem for note in notes if note.stem not in PERCUSSION_STEMS})
     floor = velocity_floor(notes, config.quiet_percentile, config)
@@ -3469,7 +3485,7 @@ def humanize(
     stats.drop_short = drop_report.as_dict()
     stats.percussion_quantize = percussion_report.as_dict()
     stats.reference_stem = align.reference
-    stats.warnings = list(align.warnings)
+    stats.warnings = list(align.warnings) + skipped_warnings
     if key_report.warning:
         stats.warnings.append(key_report.warning)
     stats.stems = _stem_rows(

@@ -14,10 +14,13 @@ The pipeline turns that into ``RunReport.blocked``.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final
 
-from .config import Settings
+from .config import Settings, StemGateSettings
 from .errors import TranscriptionError
 from .separation import SeparationResult, Stem
 
@@ -39,6 +42,32 @@ VOCALS_SKIPPED_REASON: str = "вокал не транскрибируется: 
 
 #: Provenance string written into ``meta.json`` for every melodic stem.
 MELODIC_MODEL: str = "basic-pitch-onnx"
+
+#: Level reported for a file that is digital silence: ``log10(0)`` is not a
+#: number, and ``-Infinity`` is not valid JSON, so the sidecar gets this floor.
+SILENCE_DB: Final[float] = -120.0
+
+
+@dataclass(slots=True, frozen=True)
+class StemLevel:
+    """How loud a whole stem file is: RMS in dBFS and absolute peak in ``0..1``.
+
+    The two numbers answer different questions.  RMS says whether the stem
+    carries music at all; peak says whether anything was ever played.  A stem of
+    one loud click has the second without the first, and a stem of steady bleed
+    has the first without the second — hence both are checked.
+    """
+
+    rms_db: float
+    peak: float
+
+    def as_text(self) -> str:
+        """``RMS -56.1 дБ, peak 0.065`` — the numbers as the warning shows them."""
+        return f"RMS {self.rms_db:.1f} дБ, peak {self.peak:.3f}"
+
+    def as_dict(self) -> dict[str, float]:
+        """Plain dictionary for the sidecars."""
+        return {"rms_db": round(self.rms_db, 2), "peak": round(self.peak, 4)}
 
 
 @dataclass(slots=True)
@@ -92,11 +121,31 @@ class TranscriptionResult:
     #: stem name -> milestone, for the stems this stage could not handle yet.
     pending: dict[str, str] = field(default_factory=dict)
     #: stem name -> reason, for the stems that are deliberately not transcribed
-    #: (vocals: the owner sings them himself, PLAN.md intro).
+    #: (vocals: the owner sings them himself, PLAN.md intro) and for the stems
+    #: the gate found empty.
     skipped: dict[str, str] = field(default_factory=dict)
+    #: stem name -> measured level, for the stems the gate skipped; a skipped
+    #: vocal has no level because it is not read at all.
+    levels: dict[str, StemLevel] = field(default_factory=dict)
     #: stem name -> error message, for stems that failed on their own.  One
     #: broken stem must not cost the tracks that already worked.
     failed: dict[str, str] = field(default_factory=dict)
+
+    def skipped_payload(self) -> dict[str, dict[str, Any]]:
+        """Skipped stems with their reason and, when measured, their level.
+
+        The sidecars (``humanize.json``, ``meta.json``) take this block as is:
+        an empty stem then says *why* it has no track — ``стем пуст (RMS -56.1
+        дБ, peak 0.065), пропущен`` — instead of vanishing without a trace.
+        """
+        payload: dict[str, dict[str, Any]] = {}
+        for stem, reason in self.skipped.items():
+            entry: dict[str, Any] = {"reason": reason}
+            level = self.levels.get(stem)
+            if level is not None:
+                entry.update(level.as_dict())
+            payload[stem] = entry
+        return payload
 
     def by_stem(self) -> dict[str, list[NoteEvent]]:
         """Group notes by stem name, preserving order."""
@@ -131,23 +180,38 @@ def transcribe_stems(
     ``include_drums=False`` leaves the drum stem alone, which is what the M4
     ``stemscribe melodic`` command needs: the drum track is already M3's job.
 
+    Before any model runs, every stem is measured (:func:`measure_stem`) and a
+    stem below either floor of :class:`~stemscribe.config.StemGateSettings` is
+    skipped with ``стем пуст (RMS …, peak …), пропущен`` instead of paying for a
+    full pass that would end in an empty track.  That is what the 6-source model
+    needs: it always returns ``piano`` and ``guitar``, and a mix without a piano
+    gets a ``piano`` source of digital silence.  A stem that cannot be read is
+    *not* judged empty — the transcriber reports it with its own hint.
+
     ``predictor`` is passed down to basic-pitch; the tests inject a fake so that
     no model is loaded.
     """
     result = TranscriptionResult(song_stem_names=tuple(separation.names()))
     for stem in separation.stems:
-        if stem.name in DRUM_STEM_NAMES:
-            if not include_drums:
-                continue
-            result.notes.extend(transcribe_drums(stem, settings, progress=progress))
-            result.models[stem.name] = "onsets+spectral-classifier"
-            continue
         if stem.name in VOCAL_STEM_NAMES:
             result.skipped[stem.name] = VOCALS_SKIPPED_REASON
+            continue
+        if stem.name in DRUM_STEM_NAMES and not include_drums:
+            continue
+        level = measure_stem(stem.path)
+        if level is not None and is_empty_stem(level, settings.gate):
+            result.skipped[stem.name] = empty_stem_reason(level)
+            result.levels[stem.name] = level
+            continue
+        if stem.name in DRUM_STEM_NAMES:
+            result.notes.extend(transcribe_drums(stem, settings, progress=progress))
+            result.models[stem.name] = "onsets+spectral-classifier"
             continue
         if stem.name in MONOPHONIC_STEM_NAMES:
             run_one = transcribe_monophonic
         else:
+            # ``other``, ``piano`` and ``guitar``: chords are legitimate on these
+            # stems, so no one-note rule — basic-pitch with its own polyphony.
             run_one = transcribe_polyphonic
         try:
             notes = run_one(stem, settings, progress=progress, predictor=predictor)
@@ -159,6 +223,48 @@ def transcribe_stems(
         result.notes.extend(notes)
         result.models[stem.name] = MELODIC_MODEL
     return result
+
+
+def measure_stem(path: Path | str | None) -> StemLevel | None:
+    """RMS and peak of a whole stem file, or ``None`` when it cannot be read.
+
+    ``None`` means "not measured", never "empty": a missing or broken wav must
+    reach the transcriber, which turns it into a failure with the hint the user
+    needs.  ``numpy`` and ``soundfile`` are imported here, not at module scope,
+    so ``stemscribe --help`` keeps starting on a bare interpreter.
+    """
+    if path is None:
+        return None
+    try:
+        import numpy  # noqa: PLC0415 - heavy import, kept out of module scope
+        import soundfile  # noqa: PLC0415 - heavy import, kept out of module scope
+
+        samples, _rate = soundfile.read(str(path), dtype="float32", always_2d=True)
+    except Exception:  # noqa: BLE001 - missing file, broken wav, no soundfile
+        return None
+    block = numpy.asarray(samples, dtype=numpy.float64)
+    if block.size == 0:
+        return StemLevel(rms_db=SILENCE_DB, peak=0.0)
+    peak = float(numpy.max(numpy.abs(block)))
+    rms = float(numpy.sqrt(numpy.mean(block * block)))
+    rms_db = 20.0 * math.log10(rms) if rms > 0.0 else SILENCE_DB
+    return StemLevel(rms_db=max(SILENCE_DB, rms_db), peak=peak)
+
+
+def is_empty_stem(level: StemLevel, settings: StemGateSettings) -> bool:
+    """Whether ``level`` sits below either floor of the gate (M4 auto-skip).
+
+    Either floor is enough, because they catch different things: ``peak``
+    catches a file of digital silence with a few samples of bleed, ``rms``
+    catches a steady noise floor that never gets loud.  Both comparisons are
+    strict, so a stem exactly on the floor is still transcribed.
+    """
+    return level.rms_db < settings.min_rms_db or level.peak < settings.min_peak
+
+
+def empty_stem_reason(level: StemLevel) -> str:
+    """Russian reason written into ``skipped`` and the sidecars for an empty stem."""
+    return f"стем пуст ({level.as_text()}), пропущен"
 
 
 def transcribe_drums(

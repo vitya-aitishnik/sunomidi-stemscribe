@@ -383,6 +383,34 @@ class MelodicSettings:
         return (self.bass_low_pitch, self.bass_high_pitch) if stem == "bass" else None
 
 
+@dataclass(slots=True, frozen=True)
+class StemGateSettings:
+    """Auto-skip of stems that hold no content at all (any stem, M4).
+
+    demucs returns every source it was asked for even when the mix has no such
+    instrument.  On ``testdata/track2.mp3`` the 6-source model returned a
+    ``piano`` source at -56 dB RMS with a 0.065 peak — a breath of bleed, no
+    notes — and transcribing it costs a whole basic-pitch pass for a track that
+    ends up empty.  A stem is empty when **either** number is below its floor:
+    one loud click has a peak above the floor but an RMS below it, and a steady
+    hiss never reaches the peak floor at all.  Both checks are absolute, so the
+    answer does not depend on how loud the rest of the song is.  The thresholds
+    live here, in the settings tree, so a run can be repeated with different
+    ones without touching the code.
+    """
+
+    #: RMS of the whole file in dBFS; below this the stem carries no music.
+    min_rms_db: float = -45.0
+    #: absolute peak of the whole file, ``0..1``; below this nothing was played.
+    min_peak: float = 0.02
+
+    def __post_init__(self) -> None:
+        if not self.min_rms_db <= 0.0:
+            raise ValueError(f"min_rms_db must be <= 0 dBFS, got {self.min_rms_db}")
+        if not 0.0 < self.min_peak <= 1.0:
+            raise ValueError(f"min_peak must be in (0, 1], got {self.min_peak}")
+
+
 def play_speed_multiplier(value: str | float) -> float:
     """Multiplier ``k`` of one ``--play-speed`` value: a profile name or a number.
 
@@ -1070,6 +1098,8 @@ class Settings:
     conflicts: ConflictSettings = field(default_factory=ConflictSettings)
     drums: DrumSettings = field(default_factory=DrumSettings)
     melodic: MelodicSettings = field(default_factory=MelodicSettings)
+    #: auto-skip of stems with no content (RMS/peak floors), any stem.
+    gate: StemGateSettings = field(default_factory=StemGateSettings)
     humanize: HumanizeSettings = field(default_factory=HumanizeSettings)
 
     #: root folder for results; each song gets ``<out>/<song-slug>/``.

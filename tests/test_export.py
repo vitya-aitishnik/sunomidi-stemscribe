@@ -41,7 +41,7 @@ from stemscribe.melodic import write_melodic_midi
 from stemscribe.pipeline import Pipeline
 from stemscribe.rhythm import AnalysisResult, RhythmResult, analysis_payload
 from stemscribe.separation import SeparationResult, Stem
-from stemscribe.transcription import NoteEvent, TranscriptionResult
+from stemscribe.transcription import NoteEvent, StemLevel, TranscriptionResult
 
 BPM = 88.24
 BEAT = 60.0 / BPM
@@ -817,3 +817,88 @@ def test_pipeline_run_with_split_duration_exports_the_two_halves(
     assert payload["split"]["enabled"] is True and payload["split"]["applied"] is True
     assert payload["split"]["acc"] + payload["split"]["lead"] == 12
     assert payload["split"]["acc"] >= 1 and payload["split"]["lead"] >= 1
+
+
+# --- the 6-source stem set and the empty stems --------------------------------
+
+
+def test_the_guitar_stem_has_its_own_program() -> None:
+    """``guitar`` is an instrument, not the fallback to the piano (program 0)."""
+    assert program_for("guitar") == 27       # GM electric guitar (clean)
+    assert program_for("piano") == 0         # acoustic grand
+    # A divided guitar keeps a guitar voice; its long pad keeps the pad.
+    assert program_for("guitar.lead") == 27
+    assert program_for("guitar.acc") == 27
+    assert program_for("guitar.pad") == 88
+
+
+def test_a_6s_export_writes_guitar_and_piano_with_their_own_programs(
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    notes = [
+        note(64, 0.5, 1.2, stem="guitar", velocity=98),
+        note(48, 0.5, 0.9, stem="piano", velocity=70),
+        note(60, 0.5, 1.0, stem="other", velocity=72),
+    ]
+
+    result = export(project, notes=notes)
+
+    tracks = read_tracks(result.midi_path)
+    assert tracks["guitar"][1] == 27 and tracks["piano"][1] == 0
+    assert tracks["other"][1] == GM_PROGRAMS["other"]
+
+
+def test_meta_explains_a_skipped_stem(tmp_path: Path) -> None:
+    """A stem without a track must not vanish silently from the sidecar."""
+    project = make_project(tmp_path)
+    skipped = {
+        "piano": {
+            "reason": "стем пуст (RMS -56.1 дБ, peak 0.065), пропущен",
+            "rms_db": -56.12,
+            "peak": 0.0654,
+        }
+    }
+
+    result = export(project, notes=[note(64, 0.5, 1.2, stem="guitar")], skipped=skipped)
+
+    payload = json.loads(result.meta_path.read_text(encoding="utf-8"))
+    assert payload["skipped_stems"] == skipped
+    assert "piano" not in result.note_counts
+    assert not (project / "midi" / "piano.mid").exists()
+
+
+def test_pipeline_writes_the_skipped_stems_to_both_sidecars(
+    tmp_path: Path, song: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end: no ``piano.mid``, and both sidecars say why."""
+    pipeline = _fake_pipeline(monkeypatch, tmp_path)
+    notes = [note(64, 0.5, 1.2, stem="guitar", velocity=98)]
+    monkeypatch.setattr(
+        pipeline_module,
+        "transcribe_stems",
+        lambda *a, **k: TranscriptionResult(
+            notes=notes,
+            models={"guitar": "basic-pitch-onnx"},
+            skipped={"piano": "стем пуст (RMS -56.1 дБ, peak 0.065), пропущен"},
+            levels={"piano": StemLevel(rms_db=-56.123, peak=0.0654)},
+        ),
+    )
+
+    report = pipeline.run(song)
+
+    assert report.ready is True and report.exported is not None
+    assert set(report.exported.note_counts) == {"guitar"}
+    midi_dir = tmp_path / "out" / "sample" / "midi"
+    assert not (midi_dir / "piano.mid").exists()
+    humanize = json.loads((midi_dir / "humanize.json").read_text(encoding="utf-8"))
+    meta = json.loads((midi_dir.parent / "meta.json").read_text(encoding="utf-8"))
+    expected = {
+        "reason": "стем пуст (RMS -56.1 дБ, peak 0.065), пропущен",
+        "rms_db": -56.12,
+        "peak": 0.0654,
+    }
+    assert humanize["skipped_stems"] == {"piano": expected}
+    assert meta["skipped_stems"] == {"piano": expected}
+    # The empty stem is a warning in the humanize sidecar, not a silent gap.
+    assert any("piano" in item and "стем пуст" in item for item in humanize["warnings"])
