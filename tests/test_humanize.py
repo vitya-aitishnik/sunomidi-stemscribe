@@ -61,6 +61,7 @@ from stemscribe.humanize import (
     quantize_notes,
     snapshot_percussion,
     split_by_duration,
+    split_by_median,
     split_by_weights,
     stem_plans,
     thresholds_for,
@@ -3000,4 +3001,239 @@ def test_a_bare_settings_call_has_no_preset_to_name() -> None:
     assert stats.preset == {}
     payload = stats.as_dict()
     assert payload["preset"] == {}
+
+
+# --- --split-basis median / --preset two ------------------------------------------
+
+
+def duration_mix(durations: list[float], *, stem: str = "other") -> list[NoteEvent]:
+    """One note per duration, laid out so that no two attacks interfere."""
+    notes: list[NoteEvent] = []
+    position = 0.0
+    for index, duration in enumerate(durations):
+        notes.append(
+            policy_note(60 + index % 3, position, position + duration, stem=stem)
+        )
+        position += max(duration, 0.30) + 0.10
+    return notes
+
+
+def test_split_by_median_divides_a_stem_into_exactly_two_halves() -> None:
+    """Six long notes, six stubs: two tracks, no k-means, the median as the line."""
+    notes = duration_mix([0.80] * 6 + [0.12] * 6)
+
+    report = split_by_median(notes, bpm=BPM, settings=HumanizeSettings(play_speed=2.0))
+
+    assert report.mode == "median"
+    assert report.basis == "normalised"      # measured after the clean-up, not on raw
+    assert report.applied is True
+    assert set(report.tracks) == {"other.long", "other.short"}
+    assert report.tracks == {"other.long": 6, "other.short": 6}
+    # The line is the median of the twelve durations: (0.12 + 0.80) / 2 = 460 ms.
+    assert report.threshold_ms == pytest.approx(460.0)
+    row = report.stems["other"]
+    assert row["long"] == 6 and row["short"] == 6
+    assert row["median_long_ms"] == pytest.approx(800.0)
+    assert {item.stem for item in notes} == {"other.long", "other.short"}
+    assert [item.pitch for item in notes if item.stem == "other.long"] == [60, 61, 62] * 2
+
+
+def test_split_by_median_takes_the_threshold_the_caller_measured() -> None:
+    """The line is the caller's median (measured before the sweep), not re-derived."""
+    notes = duration_mix([0.10] * 4 + [0.30] * 4 + [0.90] * 4)
+
+    on_the_spot = split_by_median(notes, bpm=BPM, settings=HumanizeSettings())
+    assert on_the_spot.threshold_ms == pytest.approx(300.0)   # the median as it stands
+    assert on_the_spot.tracks == {"other.long": 8, "other.short": 4}
+
+    early = duration_mix([0.10] * 4 + [0.30] * 4 + [0.90] * 4)
+    measured = split_by_median(
+        early,
+        bpm=BPM,
+        settings=HumanizeSettings(),
+        thresholds={"other": 0.15},
+    )
+    assert measured.threshold_ms == pytest.approx(150.0)
+    assert measured.tracks == {"other.long": 8, "other.short": 4}
+
+
+def test_split_by_median_stretches_the_short_half_to_the_boosted_minimum() -> None:
+    """At 160 BPM the short half is +20 % over the stem's minimum (225 ms), not 250."""
+    notes = duration_mix([0.30] * 3 + [0.10] * 3)
+    fast = 160.0
+
+    report = split_by_median(
+        notes, bpm=fast, settings=HumanizeSettings(play_speed=2.0)
+    )
+
+    row = report.stems["other"]
+    base = HumanizeSettings(play_speed=2.0)
+    assert row["min_duration_ms"]["long"] == pytest.approx(187.5)
+    assert row["min_duration_ms"]["short"] == pytest.approx(225.0)
+    assert row["min_duration_ms"]["short"] > row["min_duration_ms"]["long"]
+    assert row["stretched_short"] == 3
+    assert row["median_short_ms"] == pytest.approx(225.0)   # the stubs became notes
+    short = [item for item in notes if item.stem == "other.short"]
+    assert min(item.duration for item in short) == pytest.approx(0.225)
+    # The long half is untouched by the stretch.
+    assert all(
+        item.duration == pytest.approx(0.30) for item in notes if item.stem == "other.long"
+    )
+    assert base.split_short_min_s(fast) <= 0.250
+
+
+def test_split_by_median_leaves_a_one_length_stem_whole() -> None:
+    """No second half to give: an empty track would lie about the material."""
+    notes = duration_mix([0.40] * 5)
+
+    report = split_by_median(notes, bpm=BPM, settings=HumanizeSettings())
+
+    assert report.applied is False
+    assert report.tracks == {}
+    assert report.stems["other"]["applied"] is False
+    assert report.warnings and "одной" in report.warnings[0]
+    assert {item.stem for item in notes} == {"other"}
+
+
+def test_split_by_median_honours_the_stems_it_is_given() -> None:
+    notes = duration_mix([0.80] * 3 + [0.12] * 3, stem="other")
+    notes += duration_mix([0.80] * 3 + [0.12] * 3, stem="piano")
+
+    report = split_by_median(
+        notes, bpm=BPM, settings=HumanizeSettings(), stems=["other"]
+    )
+
+    assert report.tracks == {"other.long": 3, "other.short": 3}
+    assert {item.stem for item in notes if item.stem.startswith("piano")} == {"piano"}
+    assert report.threshold_ms == pytest.approx(460.0)
+
+
+def two_mix() -> list[NoteEvent]:
+    """A five-track mix: ``other`` with long and short notes, plus the other three stems.
+
+    Every pitch is in C major, so the strict key filter of ``other`` keeps them and the
+    track count says which mode ran.
+    """
+    notes: list[NoteEvent] = []
+    for index in range(6):
+        start = index * 1.5
+        for pitch in (48, 52, 55):
+            notes.append(policy_note(pitch, start, start + 1.0, stem="other", velocity=70))
+    for index in range(6):
+        start = 9.5 + index * 0.4
+        notes.append(
+            policy_note(60 + (index % 3) * 2, start, start + 0.15, stem="other", velocity=110)
+        )
+    notes.append(policy_note(64, 0.0, 0.60, stem="guitar"))
+    notes.append(policy_note(48, 0.0, 0.60, stem="bass"))
+    for index in range(4):
+        notes.append(
+            policy_note(
+                36 if index % 2 == 0 else 38,
+                index * 0.5,
+                index * 0.5 + 0.04,
+                stem="drums",
+                velocity=118,
+            )
+        )
+    return notes
+
+
+def test_the_two_preset_gives_exactly_five_tracks_without_kmeans(tmp_path: Path) -> None:
+    """``other`` in two halves at its median, guitar stricter, bass and drums untouched."""
+    notes = two_mix()
+    settings = Settings.from_cli(out=tmp_path, preset="two")
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+    payload = json.loads(write_stats(stats, tmp_path / "humanize.json").read_text("utf-8"))
+
+    assert {item.stem for item in accepted(notes)} == {
+        "bass",
+        "other.long",
+        "other.short",
+        "guitar",
+        "drums",
+    }
+    split = payload["split"]
+    assert split["mode"] == "median"
+    assert split["applied"] is True
+    assert split["weights"] == {}                 # no k-means, no weighted model
+    assert split["tracks"] == {"other.long": 18, "other.short": 6}
+    other = split["stems"]["other"]
+    assert other["threshold_ms"] == pytest.approx(1000.0)   # the median of the stem
+    assert other["long"] == 18 and other["short"] == 6
+    assert other["median_long_ms"] == pytest.approx(1000.0)
+    assert other["median_short_ms"] == pytest.approx(250.0)  # the stub became a note
+    assert other["settings"] == {
+        "play_speed": 2.0,
+        "play_speed_k": 2.0,
+        "drop_short": "strict",
+        "key_filter": "strict",
+    }
+    assert other["min_duration_ms"] == {"long": 250.0, "short": 250.0}
+    assert "пресет two" in stats.summary_line()
+    assert "медианной длине" in stats.summary_line()
+
+
+def test_the_two_preset_does_not_divide_a_half_twice() -> None:
+    """A run over tracks that are already halves: nothing to divide, and it says so."""
+    notes = [
+        policy_note(60, 0.0, 0.90, stem="other.long"),
+        policy_note(64, 1.0, 1.15, stem="other.short"),
+        policy_note(48, 0.0, 0.60, stem="bass"),
+    ]
+    settings = Settings.from_cli(preset="two")
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+
+    assert stats.split["mode"] == "median"
+    assert stats.split["applied"] is False
+    assert stats.split["tracks"] == {}
+    assert any("нечего" in warning for warning in stats.warnings)
+    # No ``other.long.long``: a split track is a track, not a stem to divide again.
+    assert {item.stem for item in notes} == {"other.long", "other.short", "bass"}
+
+
+def test_the_two_preset_rows_of_the_sidecar_are_the_stricter_ones(tmp_path: Path) -> None:
+    """The table the run used is written down stem by stem, guitar included."""
+    notes = two_mix()
+    settings = Settings.from_cli(out=tmp_path, preset="two")
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+    payload = json.loads(write_stats(stats, tmp_path / "humanize.json").read_text("utf-8"))
+    rows = payload["stem_policies"]["stems"]
+
+    assert payload["preset"]["name"] == "two"
+    assert payload["preset"]["split_basis"] == "median"
+    assert rows["other"]["policy"] == "strict-two"
+    assert rows["other"]["split_basis"] == "median"
+    assert (rows["other"]["play_speed"], rows["other"]["drop_short"]) == (2.0, "strict")
+    assert (rows["other"]["key_filter"], rows["other"]["overridden"]) == ("strict", False)
+
+    guitar = rows["guitar"]
+    assert guitar["policy"] == "strict-guitar"
+    assert guitar["play_speed"] == 1.25
+    assert guitar["drop_short"] == "strict"      # was ``safe`` in the soft default
+    assert guitar["key_filter"] == "safe"        # the blue note still stays
+    assert guitar["play_speed_k"] == pytest.approx(1.25)
+
+    # bass and drums are the rows of the default table, unchanged.
+    plain = Settings()
+    for stem in ("bass", "drums"):
+        two_row = dict(stats.stem_policies["stems"][stem])
+        for field in ("policy", "play_speed", "drop_short", "key_filter", "split_basis"):
+            expected = plain.stem_policies.resolve(stem, plain.humanize).settings
+            if field == "policy":
+                assert two_row["policy"] == (
+                    plain.stem_policies.for_stem(stem).label
+                    if plain.stem_policies.for_stem(stem) is not None else None
+                )
+            elif field == "play_speed":
+                assert two_row["play_speed"] == expected.play_speed
+            elif field == "drop_short":
+                assert two_row["drop_short"] == expected.drop_short
+            elif field == "key_filter":
+                assert two_row["key_filter"] == expected.key_filter
+            else:
+                assert two_row["split_basis"] == expected.split_basis
 

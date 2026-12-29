@@ -327,8 +327,44 @@ def test_preset_flag_is_in_the_help(capsys: pytest.CaptureFixture[str]) -> None:
 
     out = capsys.readouterr().out
     assert "--preset" in out
-    assert "full" in out and "simple" in out
+    assert "full" in out and "simple" in out and "two" in out
     assert "four-track" in out or "четыре дорожки" in out
+    assert "five-track" in out or "пять дорожек" in out
+
+
+def test_two_preset_is_parsed_and_reaches_the_settings(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--preset two`` is a third choice, and ``full`` stays the default."""
+    parser = build_parser()
+
+    two = parser.parse_args(["run", "song.mp3", "--preset", "two"])
+    assert two.preset == "two"
+
+    settings = Settings.from_cli(preset=two.preset)
+    assert settings.preset == "two"
+    assert settings.stem_policies.for_stem("other").split_basis == "median"
+
+    # A fourth name is not a preset; ``argparse`` refuses it as a usage error.
+    with pytest.raises(SystemExit) as exit_info:
+        main(["run", "song.mp3", "--preset", "three"])
+    assert exit_info.value.code == EXIT_USAGE
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_two_preset_with_a_dividing_base_is_a_usage_error_with_a_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The contradiction is refused before a single model is loaded."""
+    song = fake_wav(tmp_path)
+
+    code = main(["run", str(song), "--preset", "two", "--split-basis", "weights"])
+
+    assert code == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "two" in err
+    assert "Подсказка" in err
+    assert "--preset full" in err
 
 
 def test_simple_preset_with_the_weighted_base_is_a_usage_error_with_a_hint(

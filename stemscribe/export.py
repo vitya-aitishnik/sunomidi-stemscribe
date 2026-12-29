@@ -82,13 +82,17 @@ GM_PROGRAMS: Final[dict[str, int]] = {
 #: steel guitar 25).  The weighted base names its clusters from their centroids:
 #: ``.pad`` is the long underlay (GM 89 "Pad 2 (warm)", 0-based 88), ``.chords`` the
 #: comped chord figure (acoustic grand 0) and ``.lead`` the single-voice line (steel
-#: guitar 25).  A suffix rather than a stem name, so any dense stem (``other``,
-#: ``piano``, ``guitar``) split the same way gets the same voices.
+#: guitar 25).  The median base (``--preset two``) has only a length to go by, so its
+#: two halves get the voices of the roles they resemble: ``.long`` the pad, ``.short``
+#: the comped figure.  A suffix rather than a stem name, so any dense stem
+#: (``other``, ``piano``, ``guitar``) split the same way gets the same voices.
 SPLIT_PROGRAMS: Final[dict[str, int]] = {
     ".acc": 0,
     ".lead": 25,
     ".pad": 88,
     ".chords": 0,
+    ".long": 88,
+    ".short": 0,
 }
 
 

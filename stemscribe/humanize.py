@@ -168,6 +168,14 @@ SPLIT_KIND_PAD: Final[str] = ".pad"
 #: Suffix of the **chords** track: polyphonic but not long — a comped chord figure.
 SPLIT_KIND_CHORDS: Final[str] = ".chords"
 
+#: Suffix of the **long** half of ``--split-basis median``: every note at least the
+#: stem's own median duration.  Two tracks and no model — the owner's "одна
+#: строжайшая и длинные ноты" — so the names say only what the rule measured.
+SPLIT_SUFFIX_LONG: Final[str] = ".long"
+
+#: Suffix of the **short** half of the same split: every note under the median.
+SPLIT_SUFFIX_SHORT: Final[str] = ".short"
+
 #: Intervals of a major scale plus the blue notes (b3, b5, b7).  The owner plays
 #: blues and passing tones on purpose; a filter that calls them mistakes would
 #: delete music, so they are part of the scale for ``safe``.
@@ -1878,16 +1886,17 @@ class SplitReport:
     """What a split stage did — the ``split`` block of ``humanize.json``.
 
     Two bases write into this report: the legacy length threshold
-    (``--split-duration``, ``mode`` = ``auto``/``off``/a number) and the weighted
-    score (``--split-basis weights``, ``mode`` = ``weights``).  The legacy fields
-    (``threshold_ms``, ``acc``, ``lead``, ``chords``) stay zero in a weighted run,
-    and the weighted fields stay empty in a legacy run, so the sidecar keeps one
-    shape and an old consumer is not surprised.
+    (``--split-duration``, ``mode`` = ``auto``/``off``/a number), the weighted
+    score (``--split-basis weights``, ``mode`` = ``weights``) and the owner's two-way
+    median rule (``--split-basis median``, ``mode`` = ``median``, the halves are
+    ``.long``/``.short``).  Every base keeps the other bases' fields at their zero so
+    the sidecar keeps one shape and an old consumer is not surprised.
     """
 
-    #: ``off``, ``auto``, the explicit threshold as text (``250``) or ``weights``.
+    #: ``off``, ``auto``, the explicit threshold as text (``250``), ``weights`` or
+    #: ``median``.
     mode: str = "off"
-    #: threshold the stems were divided at, milliseconds (legacy base only).
+    #: threshold the stems were divided at, milliseconds (legacy base and ``median``).
     threshold_ms: float | None = None
     #: whether any stem was actually divided.
     applied: bool = False
@@ -2014,6 +2023,133 @@ def split_by_duration(
         report.chords += len(chords)
         report.would_tear += torn
     report.applied = bool(report.acc or report.lead)
+    return report
+
+
+# --- split at the median length ------------------------------------------------
+
+
+#: What the median split's threshold is measured on, written into ``humanize.json``:
+#: the notes **after** the normalisation (MERGE, LEGATO, MIN_DUR, ALIGN, QUANTIZE) but
+#: **before** the short-note sweep had a chance to delete anything — the median of
+#: what the stem plays, not of what survived the deletion.
+SPLIT_BASIS_NORMALISED: Final[str] = "normalised"
+
+
+def split_by_median(
+    notes: Sequence[NoteEvent],
+    *,
+    bpm: float,
+    settings: HumanizeSettings,
+    thresholds: Mapping[str, float] | None = None,
+    stems: Sequence[str] | None = None,
+) -> SplitReport:
+    """Divide every selected stem into **exactly two** tracks at its median length.
+
+    The owner's second rule for ``other``: "ровно 2 дорожки: одна строжайшая и длинные
+    ноты, вторая короткие ноты и тоже строгая".  No features, no k-means and no k:
+    the threshold is the stem's own median note duration, every note at least that
+    long becomes ``<stem>.long``, every shorter one ``<stem>.short``, and nothing
+    else about a note changes — no attack moves.
+
+    ``thresholds`` carries the medians the stage measured **before** the short-note
+    sweep (:func:`humanize` measures them right after the normalisation), so the line
+    between the halves is the median of what the stem *plays* and not of what survived
+    the deletion — the sweep would otherwise raise the median of a stem and push its
+    shortest real notes into the other half.  A direct call without it measures the
+    medians on ``notes`` as they stand, which is the same number whenever no sweep ran
+    before the split.
+
+    The short half is then stretched to :meth:`HumanizeSettings.split_short_min_s` —
+    the stem's own minimum note +20 %, capped at 250 ms — so a stub that just missed
+    the median becomes a note instead of a click.  The stretch stops at the next
+    attack of that half (:func:`enforce_min_duration`), so a fast run keeps the length
+    the player gave it, and nothing is ever deleted: the owner asked for the stubs to
+    become notes, not to disappear.
+
+    A stem whose notes all have one length has no second half.  It stays whole and the
+    report says why, instead of inventing an empty track.
+    """
+    report = SplitReport(mode="median", basis=SPLIT_BASIS_NORMALISED)
+    base_min_s = settings.min_duration_s(bpm)
+    short_min_s = settings.split_short_min_s(bpm)
+    grouped: dict[str, list[NoteEvent]] = {}
+    for note in notes:
+        if note.rejected:
+            continue
+        if stems is not None and note.stem not in stems:
+            continue
+        grouped.setdefault(note.stem, []).append(note)
+
+    measured: list[float] = []
+    for stem, group in sorted(grouped.items()):
+        ordered = sorted(group, key=lambda item: item.start)
+        durations = [item.duration for item in ordered]
+        threshold = (
+            float(thresholds[stem])
+            if thresholds is not None and stem in thresholds
+            else float(median(durations))
+        )
+        long_notes = [
+            item for item in ordered if item.duration >= threshold - DURATION_EPS_S
+        ]
+        short_notes = [
+            item for item in ordered if item.duration < threshold - DURATION_EPS_S
+        ]
+        long_name = f"{stem}{SPLIT_SUFFIX_LONG}"
+        short_name = f"{stem}{SPLIT_SUFFIX_SHORT}"
+        row: dict[str, Any] = {
+            "notes": len(ordered),
+            "threshold_ms": _ms(threshold),
+            "long": len(long_notes),
+            "short": len(short_notes),
+            "long_track": long_name,
+            "short_track": short_name,
+            # What each half is stretched to before the split is over: the two
+            # numbers the owner asked to see next to the threshold.
+            "min_duration_ms": {"long": _ms(base_min_s), "short": _ms(short_min_s)},
+            "settings": {
+                "play_speed": settings.play_speed,
+                "play_speed_k": round(settings.play_speed_k(), 3),
+                "drop_short": settings.drop_short,
+                "key_filter": settings.key_filter,
+            },
+        }
+        if not long_notes or not short_notes:
+            report.stems[stem] = {**row, "applied": False}
+            report.warnings.append(
+                f"делить {stem} по медиане нечем: все {len(ordered)} нот одной "
+                f"длины ({row['threshold_ms']} мс) — стем остался одной дорожкой"
+            )
+            continue
+        for item in long_notes:
+            item.stem = long_name
+        for item in short_notes:
+            item.stem = short_name
+        stretched, _ = enforce_min_duration(
+            notes,
+            min_duration_s=short_min_s,
+            stems=[short_name],
+            chord_window_s=settings.split_chord_window_s,
+        )
+        report.stems[stem] = {
+            **row,
+            "applied": True,
+            # The medians of the two tracks as they leave the stage, in milliseconds:
+            # the number that says whether the halves really are long and short.
+            "median_long_ms": _ms(median(item.duration for item in long_notes)),
+            "median_short_ms": _ms(median(item.duration for item in short_notes)),
+            "stretched_short": int(stretched.get(short_name, 0)),
+        }
+        report.tracks[long_name] = len(long_notes)
+        report.tracks[short_name] = len(short_notes)
+        measured.append(threshold)
+        report.applied = True
+
+    if measured:
+        # One headline number for a run that divided several stems at different
+        # medians: the widest line, as the short-note sweep reports its own.
+        report.threshold_ms = _ms(max(measured))
     return report
 
 
@@ -2896,27 +3032,37 @@ def _split_stems(
     config: HumanizeSettings,
     melodic: Sequence[str],
     features: RawFeatureIndex | None = None,
+    median_s: Mapping[str, float] | None = None,
 ) -> SplitReport:
     """Run the requested split base on the stems that need it, or say why not.
 
     The stage divides **dense melodic stems**: ``bass`` is one line by definition
     (M4 already forces one note at a time) and the kit has no second part to give, so
-    both are left whole.  A melodic stem that attacks no faster than
-    ``config.split_min_attack_rate`` times a second is a solo line as it stands — a
-    sparse stem is not divided by either base, because the owner's own test is
+    both are left whole.  Under the two model bases a melodic stem that attacks no
+    faster than ``config.split_min_attack_rate`` times a second is a solo line as it
+    stands — a sparse stem is not divided by them, because the owner's own test is
     density and dividing a sparse part would tear a phrase, not an accompaniment.
 
-    Two bases: ``--split-basis weights`` (the score model of
-    :func:`split_by_weights`, which reads ``features`` — the index of the raw notes)
-    and, for compatibility, ``--split-duration`` with its length threshold
-    (:func:`split_by_duration`).  A stem the weighted model cannot separate stays
-    whole (k = 1) and keeps its name.
+    Three bases: ``--split-basis weights`` (the score model of
+    :func:`split_by_weights`, which reads ``features`` — the index of the raw notes),
+    ``--split-basis median`` (exactly two tracks at the stem's own median length,
+    :func:`split_by_median`, reading the medians the caller measured before the
+    short-note sweep in ``median_s``) and, for compatibility, ``--split-duration``
+    with its length threshold (:func:`split_by_duration`).  A stem the weighted model
+    cannot separate stays whole (k = 1) and keeps its name.
+
+    The median base is deliberately **not** gated by attack density: it is not a model
+    that can tear a phrase, it is the owner's own two-way rule ("длинные ноты" against
+    "короткие"), and he asked for exactly two tracks of ``other`` whatever its
+    density.  A half with nothing in it keeps the stem whole (see
+    :func:`split_by_median`).
     """
     if config.split_basis == "off" and config.split_duration_s(thresholds.bpm) is None:
         return SplitReport(mode="off")
 
     rates: dict[str, float] = {}
-    candidates: list[str] = []
+    gated: list[str] = []
+    every: list[str] = []
     for stem in melodic:
         if stem in PERCUSSION_STEMS or stem == "bass":
             continue
@@ -2927,8 +3073,25 @@ def _split_stems(
             continue
         rate = attack_density(group)
         rates[stem] = rate
+        every.append(stem)
         if rate > config.split_min_attack_rate:
-            candidates.append(stem)
+            gated.append(stem)
+    candidates = every if config.split_basis == "median" else gated
+
+    if config.split_basis == "median":
+        report = split_by_median(
+            notes,
+            bpm=thresholds.bpm,
+            settings=config,
+            thresholds=median_s,
+            stems=candidates,
+        )
+        if not candidates:
+            report.warnings.append(
+                "делить по медианной длине нечего: нет мелодического стема с нотами "
+                "(перкуссия и bass не делятся)"
+            )
+        return report
 
     if config.split_basis == "weights":
         report = split_by_weights(
@@ -2980,6 +3143,8 @@ def _is_split_track(name: str) -> bool:
         SPLIT_SUFFIX_LEAD,
         SPLIT_KIND_PAD,
         SPLIT_KIND_CHORDS,
+        SPLIT_SUFFIX_LONG,
+        SPLIT_SUFFIX_SHORT,
     )
 
 
@@ -3305,10 +3470,16 @@ class HumanizeStats:
     def _preset_line(self) -> str:
         """The preset part of the summary: said only when it changed something."""
         block = self.preset
-        if not block or block.get("name") in (None, "full", ""):
+        name = block.get("name")
+        if not block or name in (None, "full", ""):
             return ""
+        if name == "two":
+            return (
+                "; пресет two: other двумя дорожками по медианной длине "
+                "(long/short), обе — самый строгий фильтр; guitar строже"
+            )
         return (
-            f"; пресет {block.get('name')}: деление выключено у всех стемов "
+            f"; пресет {name}: деление выключено у всех стемов "
             f"(политики на стем включены)"
         )
 
@@ -3379,7 +3550,16 @@ class HumanizeStats:
         if not block.get("applied"):
             if block.get("mode") == "weights":
                 return "; деление по весам (k=1) не применялось"
+            if block.get("mode") == "median":
+                return "; деление по медианной длине не применялось"
             return f"; деление по длине ({block.get('mode')}) не применялось"
+        if block.get("mode") == "median":
+            tracks = block.get("tracks") or {}
+            parts = ", ".join(f"{name} {count}" for name, count in sorted(tracks.items()))
+            return (
+                f"; деление по медианной длине (порог "
+                f"{block.get('threshold_ms')} мс): {parts}"
+            )
         if block.get("mode") == "weights":
             tracks = block.get("tracks") or {}
             harmony = block.get("harmony_ms")
@@ -3481,9 +3661,11 @@ def humanize(
 
     ``--preset`` is the run's shorthand for a *combination* of those knobs and lands
     in the ``preset`` block of the sidecar: ``simple`` pins the split base to ``off``
-    for every stem (four tracks, the policies still on), ``full`` leaves the base to
-    the table.  The stage itself never reads the preset: the settings it was handed
-    already carry its effect, and the block only records the name.
+    for every stem (four tracks, the policies still on), ``two`` rebuilds two rows of
+    the table — ``other`` divided into ``other.long``/``other.short`` by its median
+    length, ``guitar`` one step stricter — for five tracks, and ``full`` leaves the
+    base to the table.  The stage itself never reads the preset: the settings it was
+    handed already carry its effect, and the block only records the name.
     """
     config = _humanize_settings(settings)
     drop_mode = config.drop_short if drop_short is None else drop_short
@@ -3799,6 +3981,20 @@ def humanize(
         stems=melodic,
     )
 
+    # 9b. The median line of a ``--split-basis median`` stem is measured **here**: the
+    #     notes have been merged, carried, stretched and put on the grid — that is the
+    #     length the ear hears — but the short-note sweep below has not deleted anything
+    #     yet.  Measured after the sweep, the median of a stem would rise with the
+    #     number of stubs swept out of it and the two halves would no longer be halves.
+    median_s: dict[str, float] = {}
+    for plan in plans:
+        if plan.config.split_basis != "median":
+            continue
+        for stem in plan.stems:
+            group = [note for note in notes if not note.rejected and note.stem == stem]
+            if group:
+                median_s[stem] = float(median(note.duration for note in group))
+
     # 10. DROP-SHORT — the last word: a melodic note that is still shorter than the
     #     threshold after the merges, the legato and the stretch was not saved by any
     #     of them, and it is heard as a click.  Percussion is never touched (a hit is
@@ -3908,10 +4104,19 @@ def humanize(
     #     note is heard, not how many voices sounded.  Renaming the stem is all that
     #     happens (the notes keep their time and velocity), so ``off`` restores one
     #     track.  Each plan splits with its own base: the strict policy divides
-    #     ``other`` by the weighted model, every other stem keeps the global answer.
+    #     ``other`` by the weighted model — or by its median length under ``--preset
+    #     two`` — and every other stem keeps the global answer.  The median base reads
+    #     ``median_s``, measured before the sweep a few steps above.
     split_report = _merge_split_reports(
         [
-            _split_stems(notes, plan.thresholds, plan.config, plan.stems, features=features)
+            _split_stems(
+                notes,
+                plan.thresholds,
+                plan.config,
+                plan.stems,
+                features=features,
+                median_s=median_s,
+            )
             for plan in plans
             if plan.stems
         ]
@@ -3929,6 +4134,15 @@ def humanize(
                 progress,
                 f"нормализация: деление по весам (гармония ±"
                 f"{split_report.harmony_ms or 0.0:.0f} мс) — {tracks}",
+            )
+        elif split_report.mode == "median":
+            tracks = ", ".join(
+                f"{name} {count}" for name, count in sorted(split_report.tracks.items())
+            )
+            _emit(
+                progress,
+                f"нормализация: деление по медианной длине (порог "
+                f"{split_report.threshold_ms} мс) — {tracks}",
             )
         else:
             _emit(

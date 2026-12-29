@@ -20,8 +20,11 @@ from stemscribe.config import (
     SplitWeights,
     StemPolicy,
     StemPolicySettings,
+    TWO_GUITAR_POLICY,
+    TWO_OTHER_POLICY,
     VelocitySettings,
     preset_block,
+    preset_stem_policies,
     slugify,
 )
 from stemscribe.errors import UsageError
@@ -524,4 +527,164 @@ def test_the_preset_block_is_written_for_both_modes() -> None:
         "splits_stems": False,
     }
     assert preset_block("full")["split_basis"] is None
+
+
+# --- --preset two: other in two halves by its median length ---------------------
+
+
+def test_preset_two_is_the_owner_s_five_track_combination() -> None:
+    """``two`` = the strict table row of ``other`` with the median base, guitar stricter."""
+    two = Settings.from_cli(preset="two")
+
+    assert two.preset == "two"
+    # The global base stays ``off`` — the division lives on the ``other`` row — and it is
+    # deliberately *not* locked, or the row could not apply at all.
+    assert two.humanize.split_basis == "off"
+    assert two.stem_policies.overrides == frozenset()
+    assert two.stem_policies.enabled is True
+    two.validate()
+
+    other = two.stem_policies.resolve("other", two.humanize)
+    assert other.policy == "strict-two"
+    assert (other.settings.play_speed, other.settings.drop_short, other.settings.key_filter) == (
+        2.0, "strict", "strict"
+    )
+    assert other.settings.split_basis == "median"     # two tracks, no k-means
+
+    # A guitar one step stricter than the soft row of the table, the key filter kept.
+    guitar = two.stem_policies.resolve("guitar", two.humanize)
+    assert guitar.policy == "strict-guitar"
+    assert guitar.settings.play_speed == 1.25
+    assert guitar.settings.drop_short == "strict"
+    assert guitar.settings.key_filter == "safe"
+    assert guitar.settings.split_basis == "off"      # the guitar is not divided
+
+    # The halves keep the row of the stem they came from, so both are strict.
+    for half in ("other.long", "other.short"):
+        assert two.stem_policies.resolve(half, two.humanize).settings == other.settings
+
+
+def test_preset_two_keeps_bass_and_drums_as_the_table_says() -> None:
+    """Only ``other`` and ``guitar`` move; the bass, the kit and the piano do not."""
+    table = preset_stem_policies("two")
+
+    assert table["bass"] == DEFAULT_STEM_POLICIES["bass"]
+    assert table["drums"] == DEFAULT_STEM_POLICIES["drums"]
+    assert table["piano"] == DEFAULT_STEM_POLICIES["piano"]
+    assert table["other"] is TWO_OTHER_POLICY
+    assert table["other.pad"] is TWO_OTHER_POLICY and table["pad"] is TWO_OTHER_POLICY
+    assert table["guitar"] is TWO_GUITAR_POLICY
+    # ``full`` and ``simple`` run the owner's table unchanged, and every call is a copy.
+    for preset in ("full", "simple"):
+        assert preset_stem_policies(preset) == DEFAULT_STEM_POLICIES
+    table["other"] = DEFAULT_STEM_POLICIES["other"]
+    assert preset_stem_policies("two")["other"] is TWO_OTHER_POLICY
+
+
+def test_preset_two_ignores_every_cleanup_flag_until_one_is_typed() -> None:
+    """Nothing but the table and the base moves — unless the owner typed a flag."""
+    two = Settings.from_cli(preset="two")
+
+    assert two.humanize.play_speed == "normal"
+    assert two.humanize.drop_short == "safe"
+    assert two.humanize.key_filter == "off"
+    assert two.humanize == HumanizeSettings()
+
+    louder = Settings.from_cli(preset="two", drop_short="off")
+    assert louder.humanize.drop_short == "off"
+    row = louder.stem_policies.resolve("other", louder.humanize)
+    assert row.overridden_fields == ("drop_short",)
+    assert row.settings.drop_short == "off"      # the flag beats the row
+
+
+def test_preset_two_refuses_a_dividing_base_with_a_hint() -> None:
+    """Six tracks are not five: any explicit base is a contradiction, with a hint."""
+    for basis in ("weights", "median"):
+        with pytest.raises(UsageError) as info:
+            Settings.from_cli(preset="two", split_basis=basis)
+        assert "--split-basis" in info.value.hint
+        assert "long/short" in info.value.hint
+
+    with pytest.raises(UsageError) as info:
+        Settings.from_cli(preset="two", split_duration="auto")
+    assert "--split-duration" in info.value.hint
+
+    # Saying the same thing twice is not a contradiction.
+    Settings.from_cli(preset="two", split_basis="off").validate()
+
+
+def test_preset_two_programmatic_settings_must_carry_the_median_row() -> None:
+    """A bare ``Settings(preset='two')`` cannot promise five tracks: it is refused."""
+    with pytest.raises(ValueError, match="median"):
+        Settings(preset="two").validate()
+
+    fixed = Settings(preset="two")
+    fixed.stem_policies = StemPolicySettings(policies=preset_stem_policies("two"))
+    fixed.validate()
+
+    # A global base next to the preset breaks the promise the other way.
+    broken = Settings(preset="two")
+    broken.stem_policies = StemPolicySettings(policies=preset_stem_policies("two"))
+    broken.humanize = HumanizeSettings(split_basis="weights")
+    with pytest.raises(ValueError, match="'off'"):
+        broken.validate()
+
+    # ...and so does switching the table off: the division *is* the table row.
+    silent = Settings(preset="two")
+    silent.stem_policies = StemPolicySettings(
+        policies=preset_stem_policies("two"), enabled=False
+    )
+    with pytest.raises(ValueError, match="stem-policies off"):
+        silent.validate()
+
+    with pytest.raises(UsageError) as info:
+        Settings.from_cli(preset="two", stem_policies="off")
+    assert "--stem-policies off" in info.value.hint
+    assert "--preset simple" in info.value.hint
+
+
+def test_the_preset_block_names_the_median_base_of_two() -> None:
+    block = preset_block("two")
+
+    assert block == {
+        "name": "two",
+        "description": PRESET_DESCRIPTIONS["two"],
+        "split_basis": "median",
+        "splits_stems": True,
+    }
+    assert "five-track" in block["description"]
+
+
+def test_the_short_half_minimum_is_twenty_percent_higher_capped_at_250_ms() -> None:
+    """+20 % on the stem's minimum note, never past 250 ms — the owner's clamp."""
+    strict = HumanizeSettings(play_speed=2.0)
+
+    # 96.77 BPM: 2 × 155.0 ms is already the cap, so the two halves share one minimum.
+    assert strict.min_duration_s(96.77) == pytest.approx(0.250)
+    assert strict.split_short_min_s(96.77) == pytest.approx(0.250)
+    # 160 BPM: 187.5 ms +20 % = 225 ms — higher than the base, still under the cap.
+    assert strict.min_duration_s(160.0) == pytest.approx(0.1875)
+    assert strict.split_short_min_s(160.0) == pytest.approx(0.225)
+    assert strict.split_short_min_s(160.0) > strict.min_duration_s(160.0)
+
+    # A short half is never shorter than the base the whole stem already got.
+    for bpm in (55.0, 96.77, 120.0, 160.0, 300.0):
+        assert strict.split_short_min_s(bpm) >= strict.min_duration_s(bpm) - 1e-9
+        assert strict.split_short_min_s(bpm) <= 0.250 + 1e-9
+
+    with pytest.raises(ValueError, match="split_short_min_share"):
+        HumanizeSettings(split_short_min_share=0.9)
+    with pytest.raises(ValueError, match="split_short_min_max_s"):
+        HumanizeSettings(split_short_min_max_s=0.0)
+
+
+def test_the_median_base_is_a_named_split_basis() -> None:
+    """``split_basis`` accepts ``median`` and still refuses a typo and the legacy base."""
+    assert HumanizeSettings(split_basis="median").split_basis == "median"
+    with pytest.raises(ValueError, match="split_basis"):
+        HumanizeSettings(split_basis="medain")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        HumanizeSettings(split_basis="median", split_duration="auto")
+    row = StemPolicy("strict-two", split_basis="median")
+    assert row.values()["split_basis"] == "median"
 

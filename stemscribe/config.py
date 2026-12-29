@@ -93,10 +93,12 @@ SPLIT_DURATION_MAX_S: Final[float] = 0.600
 
 #: Named values of ``--split-basis``.  ``off`` never divides a stem; ``weights``
 #: scores every note of a dense melodic stem (see :class:`SplitWeights`) and cuts
-#: the score into 1–3 groups by a deterministic 1D k-means.  The older
-#: ``--split-duration`` keeps working unchanged for compatibility; the two bases
-#: are mutually exclusive because they answer the same question differently.
-SPLIT_BASIS_MODES: Final[tuple[str, ...]] = ("off", "weights")
+#: the score into 1–3 groups by a deterministic 1D k-means; ``median`` divides a
+#: stem into **exactly two** tracks at its own median note length —
+#: ``<stem>.long`` and ``<stem>.short`` — with no model and no k at all.  The older
+#: ``--split-duration`` keeps working unchanged for compatibility; the bases are
+#: mutually exclusive because they answer the same question differently.
+SPLIT_BASIS_MODES: Final[tuple[str, ...]] = ("off", "weights", "median")
 
 #: Values of ``--stem-policies``.  ``on`` (the default) lets
 #: :data:`DEFAULT_STEM_POLICIES` decide four knobs of the cleanup per stem — the
@@ -118,7 +120,14 @@ STEM_POLICY_MODES: Final[tuple[str, ...]] = ("on", "off")
 #: its strict profile, ``guitar`` its soft one, ``bass`` its mid-strict one and the
 #: kit keeps no policy at all.  Nothing else changes: ``play_speed``, ``drop_short``,
 #: ``key_filter`` and the quantization stay exactly as the flags and the table say.
-PRESET_MODES: Final[tuple[str, ...]] = ("full", "simple")
+#:
+#: ``two`` is the five-track mode of the owner's second listening: ``other`` is
+#: divided into **exactly two** tracks by its own median note length
+#: (``other.long``/``other.short``, no k-means, both with the strictest filter of the
+#: table), ``guitar`` is played one step stricter than the soft default (1.25/``strict``
+#: /``safe``), ``bass`` and ``drums`` keep the policies they had.  Five tracks:
+#: ``bass``, ``other.long``, ``other.short``, ``guitar``, ``drums``.
+PRESET_MODES: Final[tuple[str, ...]] = ("full", "simple", "two")
 
 #: The preset a run gets when the owner did not name one.
 DEFAULT_PRESET: Final[str] = "full"
@@ -129,6 +138,8 @@ PRESET_DESCRIPTIONS: Final[dict[str, str]] = {
     "full": "other делится по весам на chords/lead/pad; политики на стем включены",
     "simple": "other одной дорожкой: деление выключено у всех стемов; "
               "политики на стем включены (four-track)",
+    "two": "other ровно двумя дорожками по медианной длине (long/short), обе — "
+           "самый строгий фильтр; guitar строже; bass и drums как прежде (five-track)",
 }
 
 #: The four knobs a stem policy may set.  Every other field of
@@ -812,8 +823,9 @@ class HumanizeSettings:
     #: accompaniment to separate — a solo line of 837 notes is already one part.
     split_min_attack_rate: float = 2.0
 
-    #: SPLIT BASIS: ``off`` (default), ``weights`` (the score model) or unset while
-    #: :attr:`split_duration` is not ``off`` (the legacy length threshold).  The two
+    #: SPLIT BASIS: ``off`` (default), ``weights`` (the score model), ``median`` (two
+    #: tracks at the stem's own median note length) or unset while
+    #: :attr:`split_duration` is not ``off`` (the legacy length threshold).  The bases
     #: are mutually exclusive: one run has one answer to "how to divide".
     split_basis: str = "off"
     #: SPLIT BASIS: weights of the five features of the score; sum 1.0.
@@ -837,6 +849,15 @@ class HumanizeSettings:
     split_group_share_min: float = 0.08
     #: SPLIT BASIS: most tracks a stem is divided into (1–3).
     split_max_groups: int = 3
+    #: SPLIT BASIS ``median``: the **short** half is stretched to this share of the
+    #: stem's own minimum note.  The owner's second listening: "+20 %, чтобы обрубки
+    #: стали нотами, а не исчезли" — a note that just missed the median is lengthened
+    #: into a note, never deleted, and the half stops being a string of clicks.
+    split_short_min_share: float = 1.20
+    #: SPLIT BASIS ``median``: ...and never past this, the same 250 ms ceiling that
+    #: caps ``min_duration`` for every profile: a note longer than a quarter second is
+    #: not a short note any more, and the two halves would start to overlap.
+    split_short_min_max_s: float = 0.250
 
     def __post_init__(self) -> None:
         for name in ("merge_min_s", "merge_max_s", "min_duration_min_s",
@@ -974,6 +995,16 @@ class HumanizeSettings:
             raise ValueError(
                 "split_overlap_min_s must be in (0, 0.5], got "
                 f"{self.split_overlap_min_s}"
+            )
+        if not 1.0 <= self.split_short_min_share <= 2.0:
+            raise ValueError(
+                "split_short_min_share must be in [1, 2], got "
+                f"{self.split_short_min_share}"
+            )
+        if not 0.0 < self.split_short_min_max_s <= 1.0:
+            raise ValueError(
+                "split_short_min_max_s must be in (0, 1], got "
+                f"{self.split_short_min_max_s}"
             )
         if not 0.0 < self.split_harmony_share <= 2.0:
             raise ValueError(
@@ -1119,6 +1150,21 @@ class HumanizeSettings:
             return f"{fixed:g}"
         return str(self.split_duration).strip().lower()
 
+    def split_short_min_s(self, bpm: float) -> float:
+        """Smallest note of the **short** half of ``--split-basis median``.
+
+        The stem's own minimum note plus :attr:`split_short_min_share` — the owner's
+        "+20 %, чтобы обрубки стали нотами, а не исчезли" — capped at
+        :attr:`split_short_min_max_s` (250 ms).  At 96.77 BPM the strict profile is
+        already at the cap (2 × 155 ms), so the two halves share one minimum; at a
+        fast tempo (160 BPM: 187.5 ms) the short half is stretched to 225 ms while
+        the long one is not.
+        """
+        return min(
+            self.min_duration_s(bpm) * self.split_short_min_share,
+            self.split_short_min_max_s,
+        )
+
     def split_harmony_s(self, bpm: float) -> float:
         """Half-width of the harmonic-attack window of ``--split-basis weights``.
 
@@ -1248,6 +1294,32 @@ BASS_STEM_POLICY: Final[StemPolicy] = StemPolicy(
     key_filter="strict",
 )
 
+#: ``other`` under ``--preset two``: the strict profile of the table — the widest
+#: clamps, every out-of-key note gone, every stub swept — but divided by its **own
+#: median note length** into exactly two tracks, ``other.long`` and ``other.short``.
+#: No k-means and no k: the owner's second listening asked for two halves and got
+#: them ("одна строжайшая и длинные ноты, вторая короткие ноты и тоже строгая").
+TWO_OTHER_POLICY: Final[StemPolicy] = StemPolicy(
+    "strict-two",
+    play_speed=2.0,
+    drop_short="strict",
+    key_filter="strict",
+    split_basis="median",
+)
+
+#: ``guitar`` under ``--preset two``: the soft hand of the table, one step stricter.
+#: The owner's "для гитары чуть строже": the hands are a little slower (k = 1.25
+#: instead of 1.0, so the minimum note and the merge window widen), a note still
+#: short after the clean-up goes (``strict`` instead of ``safe``), but the key filter
+#: stays ``safe`` — a blue note the player meant is the music, not debris, and the
+#: guitar keeps every ornament it was played with.
+TWO_GUITAR_POLICY: Final[StemPolicy] = StemPolicy(
+    "strict-guitar",
+    play_speed=1.25,
+    drop_short="strict",
+    key_filter="safe",
+)
+
 #: ``drums``: no policy at all.  A hit is short by nature, has no length to stretch
 #: and no key to be wrong in, so the stage's global settings (and the percussion
 #: quantisation) are already everything the kit needs; an empty policy says that
@@ -1288,22 +1360,46 @@ def preset_mode(value: str) -> str:
     return text
 
 
+def preset_stem_policies(preset: str) -> dict[str, StemPolicy]:
+    """The instrument -> policy table a preset runs with.
+
+    ``full`` and ``simple`` run the owner's table of :data:`DEFAULT_STEM_POLICIES`
+    unchanged — those two presets only move the global split base.  ``two`` is the
+    exception: its whole point is a *different* row for ``other`` (the strictest
+    profile, divided by the median instead of by the weighted model) and a stricter
+    row for ``guitar``, so the table is rebuilt around those two instruments.
+    ``bass``, ``drums``, ``piano`` and the ``pad`` aliases keep their rows from the
+    default table.
+
+    A fresh ``dict`` is returned every time: a policy table is mutable and shared
+    modules must not edit the module-level one behind each other's back.
+    """
+    table = dict(DEFAULT_STEM_POLICIES)
+    if preset_mode(preset) != "two":
+        return table
+    for stem in ("other", "other.pad", "pad"):
+        table[stem] = TWO_OTHER_POLICY
+    table["guitar"] = TWO_GUITAR_POLICY
+    return table
+
+
 def preset_block(preset: str) -> dict[str, Any]:
     """The ``preset`` block of ``humanize.json`` and ``meta.json``.
 
     The owner asked for the chosen preset to be *written down*, not only heard in
     the track count: a folder keeps the answer to "why are there four tracks here
     and seven there" long after the command line is gone.  ``split_basis`` is what
-    the preset pins for every stem (``off`` for ``simple``) and ``None`` when the
-    preset leaves the base to the per-stem table, as ``full`` does.
+    the preset pins for every stem (``off`` for ``simple``), the base it makes
+    ``other`` use (``median`` for ``two``) and ``None`` when the preset leaves the
+    base to the per-stem table, as ``full`` does.
     """
     name = preset_mode(preset)
-    simple = name == "simple"
+    bases = {"simple": "off", "two": "median"}
     return {
         "name": name,
         "description": PRESET_DESCRIPTIONS.get(name, ""),
-        "split_basis": "off" if simple else None,
-        "splits_stems": not simple,
+        "split_basis": bases.get(name),
+        "splits_stems": name != "simple",
     }
 
 
@@ -1438,9 +1534,11 @@ class Settings:
     #: per-stem policies of the notation cleanup (``--stem-policies``, on by default).
     stem_policies: StemPolicySettings = field(default_factory=StemPolicySettings)
     #: ``--preset``: ``full`` (the default) divides a dense melodic stem by the
-    #: weighted model, ``simple`` runs the four-track mode — no stem is divided and
-    #: the per-stem policies stay on (see :data:`PRESET_MODES`).  The preset only
-    #: touches the split base; every other knob is the flag's or the table's.
+    #: weighted model, ``simple`` runs the four-track mode and ``two`` the five-track
+    #: one — ``other`` split into ``other.long``/``other.short`` at its median length
+    #: by the table, the policies on (see :data:`PRESET_MODES`).  The preset only
+    #: touches the split base and, for ``two``, two rows of the policy table
+    #: (:func:`preset_stem_policies`); every other knob is the flag's or the table's.
     preset: str = DEFAULT_PRESET
 
     #: root folder for results; each song gets ``<out>/<song-slug>/``.
@@ -1487,6 +1585,30 @@ class Settings:
                 "preset 'simple' never divides a stem: split_basis must be 'off', "
                 f"got {self.humanize.split_basis!r}"
             )
+        if self.preset == "two":
+            # ``two`` promises five tracks, and its division lives on the ``other`` row
+            # of the table, not in the global tree: a global base would divide every
+            # dense stem (a guitar too) and the promise would be broken twice over.
+            if self.humanize.split_basis != "off":
+                raise ValueError(
+                    "preset 'two' divides only 'other', on its table row: the global "
+                    f"split_basis must be 'off', got {self.humanize.split_basis!r}"
+                )
+            other = self.stem_policies.for_stem("other")
+            if other is None or other.split_basis != "median":
+                raise ValueError(
+                    "preset 'two' divides 'other' by its own median length: the policy "
+                    "table must carry the 'median' row of 'other' — use "
+                    "Settings.from_cli(preset='two') or preset_stem_policies('two'), "
+                    f"got {None if other is None else other.split_basis!r}"
+                )
+            if not self.stem_policies.enabled:
+                # The division *is* the table row: with the table off there is nothing
+                # left of the preset but four tracks and a name that promises five.
+                raise ValueError(
+                    "preset 'two' needs the per-stem policies: --stem-policies off would "
+                    "leave 'other' undivided"
+                )
         if self.humanize.quantize not in QUANTIZE_MODES:
             expected = ", ".join(QUANTIZE_MODES)
             raise ValueError(
@@ -1575,6 +1697,13 @@ class Settings:
         ``play_speed``, ``drop_short``, ``key_filter`` and the rest untouched.  Asking
         for the weighted base in the same command is a contradiction, not a
         preference, so it is refused with a hint instead of quietly winning either way.
+
+        ``--preset two`` rebuilds the policy table instead (:func:`preset_stem_policies`):
+        ``other`` keeps the strictest profile but is divided by its own median note
+        length into ``other.long``/``other.short``, ``guitar`` gets the stricter row,
+        and the global base stays ``off`` — the division is the table's, so it is *not*
+        locked here (a lock would rob ``other`` of its ``median`` row).  Any dividing
+        base typed next to it is refused for the same reason as under ``simple``.
         """
         settings = cls()
         if out is not None:
@@ -1633,7 +1762,47 @@ class Settings:
             # lock the explicit ``--split-basis off`` takes, so that ``other`` keeps
             # its strict profile but stays one track.
             locked.append("split_basis")
+        elif mode == "two":
+            if settings.humanize.split_basis != "off":
+                raise UsageError(
+                    "пресет two делит other по его собственной медианной длине, "
+                    f"а --split-basis {settings.humanize.split_basis} просит другое",
+                    hint=(
+                        "уберите --split-basis: two уже делит other на long/short по "
+                        "медиане; глобальный --split-basis поделил бы и гитару и дал "
+                        "бы шесть дорожек.  Если нужно деление по весам — --preset full"
+                    ),
+                )
+            if str(settings.humanize.split_duration).strip().lower() != "off":
+                raise UsageError(
+                    "пресет two делит other по медианной длине, а --split-duration "
+                    f"{settings.humanize.split_duration} просит деление по порогу",
+                    hint=(
+                        "уберите --split-duration: деление по длине осталось для "
+                        "совместимости и работает только с --preset full"
+                    ),
+                )
+            # The global base stays ``off`` and is deliberately *not* locked: the
+            # division of ``other`` is the ``median`` row of the table, and a lock on
+            # ``split_basis`` would keep that row from applying (see StemPolicySettings
+            # .resolve).  The table itself is what this preset rebuilds below.
+            if stem_policies is not None and not stem_policies_enabled(stem_policies):
+                # ``two`` is not a set of global knobs: its whole answer lives on the
+                # ``other`` row of the table, so switching the table off would silently
+                # hand back four tracks instead of five.
+                raise UsageError(
+                    "пресет two держится на политике стема other (медианное деление), "
+                    "а --stem-policies off её выключает",
+                    hint=(
+                        "уберите --stem-policies off: без таблицы other не делится и "
+                        "получится четыре дорожки; или возьмите --preset simple, если "
+                        "нужны именно четыре"
+                    ),
+                )
         settings.preset = mode
+        settings.stem_policies = replace(
+            settings.stem_policies, policies=preset_stem_policies(mode)
+        )
         if stem_policies is not None:
             settings.stem_policies = replace(
                 settings.stem_policies, enabled=stem_policies_enabled(stem_policies)
