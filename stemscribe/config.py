@@ -49,6 +49,14 @@ QUANTIZE_PERCUSSION_MODES: Final[tuple[str, ...]] = ("kick_snare", "all", "off")
 #: drops only short quiet notes outside the scale, ``strict`` drops all of them.
 KEY_FILTER_MODES: Final[tuple[str, ...]] = ("off", "safe", "strict")
 
+#: Modes of the short-note sweep (``--drop-short``): the last stage of the notation
+#: cleanup, and the only one that deletes a note for being short *after* every other
+#: rule had its chance to save it.  ``safe`` (default) drops a melodic note shorter
+#: than half a unit — a click, not a note; ``strict`` drops anything shorter than the
+#: whole unit; ``off`` keeps the text as the earlier stages left it.  Percussion is
+#: never touched: a drum hit is short by nature, its length is not a note.
+DROP_SHORT_MODES: Final[tuple[str, ...]] = ("off", "safe", "strict")
+
 #: Profiles of ``--play-speed`` — who the hands belong to, as a multiplier ``k`` of
 #: every tempo-dependent window of the notation cleanup.  ``slow`` is the player who
 #: needs more room (k = 1.25: a longer minimum note, a longer legato tail, a wider
@@ -694,6 +702,21 @@ class HumanizeSettings:
     #: must not delete notes, the sidecar says so instead.
     key_confidence_min: float = 0.60
 
+    #: DROP SHORT: ``safe`` (default), ``strict`` or ``off``.  The **last** stage of
+    #: the cleanup, after MERGE, LEGATO, MIN_DUR and LEGATO-TOUCH have had their turn:
+    #: a melodic note still shorter than the threshold there is not a note that could
+    #: be saved by gluing or stretching, it is model debris.  ``safe`` deletes below
+    #: half a unit (78 ms at 96.77 BPM), ``strict`` below the unit (155 ms), ``off``
+    #: keeps everything.  Percussion is never touched (a hit is short by nature), and
+    #: neither is a note in a tremolo run or a member of a chord — see
+    #: :func:`stemscribe.humanize.drop_short_notes`.
+    drop_short: str = "safe"
+    #: DROP SHORT: threshold of ``safe`` as a share of the unit.  Half a sixteenth is
+    #: the boundary between a click and a note at every tempo.
+    drop_short_share_safe: float = 0.5
+    #: DROP SHORT: threshold of ``strict`` as a share of the unit — the whole sixteenth.
+    drop_short_share_strict: float = 1.0
+
     #: SPLIT: divide a dense melodic stem into two tracks by note length —
     #: ``off`` (default, nothing changes), ``auto`` (see
     #: :attr:`split_duration_share`) or an explicit threshold in milliseconds.  A
@@ -833,6 +856,16 @@ class HumanizeSettings:
             raise ValueError(
                 f"key_confidence_min must be in [0, 1], got {self.key_confidence_min}"
             )
+        if self.drop_short not in DROP_SHORT_MODES:
+            expected = ", ".join(DROP_SHORT_MODES)
+            raise ValueError(
+                f"drop_short must be one of {expected}, got {self.drop_short!r}"
+            )
+        if not 0.0 < self.drop_short_share_safe < self.drop_short_share_strict <= 2.0:
+            raise ValueError(
+                "drop_short shares must satisfy 0 < safe < strict <= 2, got "
+                f"{self.drop_short_share_safe} and {self.drop_short_share_strict}"
+            )
         # A typo in the split threshold must fail here, not split at 0 ms.
         split_duration_ms(self.split_duration)
         if self.split_duration_share <= 0.0:
@@ -943,6 +976,26 @@ class HumanizeSettings:
         one attack for every pair of hands, it is the ear's limit and not a profile.
         """
         return _clamp(self.min_gap_share * self.unit_s(bpm), self.min_gap_min_s, self.min_gap_max_s)
+
+    def drop_short_threshold_s(self, bpm: float, mode: str | None = None) -> float | None:
+        """Duration under which the short-note sweep deletes a melodic note.
+
+        ``None`` for ``off``.  A share of the song's unit — half a sixteenth for
+        ``safe`` (78 ms at 96.77 BPM), the whole sixteenth for ``strict`` (155 ms) —
+        and *not* of :attr:`play_speed`'s stretched unit: the sweep runs last, on the
+        same yardstick as ``short_share_of_sixteenth``, so a slow profile that already
+        stretched every note it could reach is not allowed to lower the bar for the
+        notes it could not reach.
+        """
+        chosen = self.drop_short if mode is None else mode
+        if chosen == "off":
+            return None
+        if chosen == "safe":
+            return self.drop_short_share_safe * self.unit_s(bpm)
+        if chosen == "strict":
+            return self.drop_short_share_strict * self.unit_s(bpm)
+        expected = ", ".join(DROP_SHORT_MODES)
+        raise ValueError(f"drop_short must be one of {expected}, got {chosen!r}")
 
     def legato_tail_s(self, bpm: float) -> float:
         """How far a clipped tail is carried when nothing follows it in the stem."""
@@ -1069,6 +1122,12 @@ class Settings:
                 f"unknown key filter mode {self.humanize.key_filter!r}; "
                 f"expected one of {expected}"
             )
+        if self.humanize.drop_short not in DROP_SHORT_MODES:
+            expected = ", ".join(DROP_SHORT_MODES)
+            raise ValueError(
+                f"unknown drop-short mode {self.humanize.drop_short!r}; "
+                f"expected one of {expected}"
+            )
         self.humanize.play_speed_k()  # a typo in the profile name is a usage error
         self.humanize.split_duration_s(DEFAULT_BPM)  # so is a typo in the split mode
 
@@ -1110,6 +1169,7 @@ class Settings:
                  segment: int | None = None, quantize: str | None = None,
                  key_filter: str | None = None,
                  quantize_percussion: str | None = None,
+                 drop_short: str | None = None,
                  play_speed: str | float | None = None,
                  split_duration: str | float | None = None,
                  split_basis: str | None = None) -> Settings:
@@ -1131,6 +1191,8 @@ class Settings:
             )
         if key_filter is not None:
             settings.humanize = replace(settings.humanize, key_filter=key_filter)
+        if drop_short is not None:
+            settings.humanize = replace(settings.humanize, drop_short=drop_short)
         if play_speed is not None:
             settings.humanize = replace(settings.humanize, play_speed=play_speed)
         if split_duration is not None:

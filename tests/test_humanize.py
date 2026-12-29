@@ -17,6 +17,7 @@ import pytest
 
 from stemscribe.cli import EXIT_USAGE, build_parser, main
 from stemscribe.config import (
+    DROP_SHORT_MODES,
     KEY_FILTER_MODES,
     QUANTIZE_MODES,
     QUANTIZE_PERCUSSION_MODES,
@@ -27,6 +28,7 @@ from stemscribe.humanize import (
     GM_HIHAT_CYMBAL_NOTES,
     GM_KICK_SNARE_NOTES,
     PAIR_WINDOW_S,
+    REASON_DROP_SHORT,
     REASON_MERGED,
     REASON_OUT_OF_KEY,
     REASON_SHORT_QUIET,
@@ -38,6 +40,7 @@ from stemscribe.humanize import (
     count_close_pairs,
     count_short_notes,
     drop_quiet_debris,
+    drop_short_notes,
     enforce_min_duration,
     extend_legato,
     filter_by_key,
@@ -2417,3 +2420,239 @@ def test_cluster_kinds_names_the_upper_low_note_a_chord_tone_not_a_lead() -> Non
     line = centroid(duration=0.1, top_voice=1.0, register=0.9, polyphony=0.0)
 
     assert cluster_kinds([body, upper, line]) == ["pad", "chords", "lead"]
+
+
+# --- drop short (--drop-short) -------------------------------------------------
+
+#: At :data:`BPM` (88.24) the unit is 170 ms, so ``safe`` deletes below 85 ms and
+#: ``strict`` below 170 ms.
+SAFE_S = 0.085
+STRICT_S = 0.170
+#: The sweep's vertical window: an eighth of the unit — 21 ms at 88.24 BPM.
+DROP_CHORD_WINDOW_S = 0.02125
+
+
+def sweep(notes: list[NoteEvent], mode: str = "safe", threshold: float | None = None):
+    """``drop_short_notes`` with the production window at the test tempo."""
+    if threshold is None:
+        threshold = {"safe": SAFE_S, "strict": STRICT_S, "off": None}[mode]
+    return drop_short_notes(
+        notes,
+        mode=mode,
+        threshold_s=threshold,
+        chord_window_s=DROP_CHORD_WINDOW_S,
+    )
+
+
+def test_safe_drops_a_sixty_ms_note_and_never_touches_a_hat() -> None:
+    """A 60 ms melodic note is a click; a 40 ms hi-hat is a stroke, not a note.
+
+    The owner's first rule of the sweep: the length of a hit is not the length of a
+    note, so percussion is skipped whole — the 326 hat hits of the test recording are
+    all "too short" by a sixteenth floor and none of them is debris.
+    """
+    short = note(60, 1.00, 1.06, stem="other")
+    hat = note(42, 1.00, 1.04, stem="drums")
+
+    report = sweep([short, hat])
+
+    assert short.rejected is True
+    assert short.reject_reason == REASON_DROP_SHORT
+    assert hat.rejected is False
+    assert report.per_stem == {"other": 1}
+    assert report.removed_total == 1
+    assert report.removed[0]["duration_ms"] == pytest.approx(60.0, abs=0.1)
+
+
+def test_safe_keeps_a_tremolo_run_however_short_its_notes_are() -> None:
+    """Three equal steps of one pitch are a technique, not debris — the whole run stays.
+
+    The motor ceiling already protects this shape from being folded into one press;
+    the sweep must protect the other end of the same technique, or a deliberate shake
+    would be erased note by note.  A run of the *same* short notes with unequal steps
+    is not a tremolo and goes.
+    """
+    even = [
+        note(60, 1.00 + index * 0.080, 1.00 + index * 0.080 + 0.040, stem="other")
+        for index in range(4)
+    ]
+    uneven = [
+        note(62, 2.00, 2.04, stem="other"),
+        note(62, 2.050, 2.090, stem="other"),
+        note(62, 2.200, 2.240, stem="other"),
+    ]
+
+    report = sweep([*even, *uneven])
+
+    assert accepted(even) == even
+    assert report.kept_tremolo == {"other": 4}
+    assert accepted(uneven) == []
+    assert report.per_stem == {"other": 3}
+
+
+def test_safe_keeps_a_chord_whose_inner_voice_is_short() -> None:
+    """A chord is a body: its 45 ms inner string stays with the 200 ms root.
+
+    Judged note by note, the third of a strum is the shortest thing in the bar and
+    would be deleted, leaving a two-note "chord" in the DAW.  The owner's rule is that
+    the chord matters as a whole — so every voice within the vertical window of the
+    first attack is protected, and only a short note that stands alone goes.
+    """
+    root = note(60, 1.000, 1.200, stem="other")
+    inner = note(64, 1.005, 1.050, stem="other")
+    alone = note(67, 1.500, 1.560, stem="other")
+
+    report = sweep([root, inner, alone])
+
+    assert inner.rejected is False
+    assert root.rejected is False
+    assert alone.rejected is True
+    assert report.kept_chord == {"other": 1}
+    assert report.per_stem == {"other": 1}
+
+
+def test_a_same_pitch_pair_is_not_a_chord_and_does_not_shelter_a_blip() -> None:
+    """Two notes of one pitch are a duplicate, not a chord — the sweep is not fooled."""
+    first = note(60, 1.000, 1.060, stem="other")
+    second = note(60, 1.005, 1.065, stem="other")
+
+    report = sweep([first, second])
+
+    assert accepted([first, second]) == []
+    assert report.kept_chord == {}
+    assert report.per_stem == {"other": 2}
+
+
+def test_strict_drops_a_120_ms_note_that_safe_keeps() -> None:
+    """120 ms is longer than half a sixteenth (85 ms) and shorter than the unit."""
+    gentle = [note(60, 1.00, 1.12, stem="other")]
+    harsh = [note(60, 1.00, 1.12, stem="other")]
+
+    safe_report = sweep(gentle, mode="safe")
+    strict_report = sweep(harsh, mode="strict")
+
+    assert safe_report.removed_total == 0
+    assert accepted(gentle) == gentle
+    assert strict_report.removed_total == 1
+    assert harsh[0].reject_reason == REASON_DROP_SHORT
+    assert strict_report.threshold_ms == pytest.approx(170.0, abs=0.5)
+
+
+def test_off_drops_nothing_and_a_typo_is_a_usage_error() -> None:
+    """``off`` keeps the text exactly as the earlier stages left it."""
+    notes = [note(60, 1.00, 1.01, stem="other"), note(42, 1.00, 1.005, stem="drums")]
+
+    report = sweep(notes, mode="off")
+
+    assert accepted(notes) == notes
+    assert report.applied is False
+    assert report.removed_total == 0
+    with pytest.raises(ValueError, match="drop_short"):
+        sweep(notes, mode="hard", threshold=0.1)
+
+
+def test_the_sweep_threshold_is_a_share_of_the_song_unit_at_any_tempo() -> None:
+    """"Short" is half a sixteenth for ``safe`` and a whole one for ``strict``, at BPM.
+
+    At the tempo of the record the owner heard (96.77) that is 77.5 ms and 155 ms — the
+    numbers of his complaint; at 60 BPM the same rule is 125 ms and 250 ms.  ``off``
+    has no threshold at all, and the profiles of the hands do not move it: a slow
+    player's minimum note is longer, but a click is a click.
+    """
+    assert HumanizeSettings().drop_short == "safe"
+    assert thresholds_for(96.77).drop_short_s == pytest.approx(0.0775, abs=0.0005)
+    assert thresholds_for(96.77, drop_short="strict").drop_short_s == pytest.approx(
+        0.155, abs=0.001
+    )
+    assert thresholds_for(96.77, drop_short="off").drop_short_s is None
+    assert thresholds_for(60.0).drop_short_s == pytest.approx(0.125, abs=0.001)
+    assert thresholds_for(
+        96.77, HumanizeSettings(play_speed=1.5)
+    ).drop_short_s == pytest.approx(0.0775, abs=0.0005)
+    assert thresholds_for(96.77).as_dict()["drop_short_ms"] == pytest.approx(77.5, abs=0.1)
+
+
+def test_the_sweep_runs_last_and_its_sidecar_keeps_the_evidence(tmp_path: Path) -> None:
+    """A fast run survives MERGE, LEGATO and MIN_DUR with 60 ms notes, then goes.
+
+    The run attacks every 60 ms, so neither the legato carry nor the stretch has room
+    to hold a note any longer than the distance to the next attack — that is exactly
+    the case the sweep exists for, and it can only be judged after the two rules that
+    would have saved a slower note.  ``humanize.json`` then lists every dropped note.
+    """
+    run = [
+        note(60 + index, 1.00 + index * 0.06, 1.00 + index * 0.06 + 0.04, stem="other", velocity=96)
+        for index in range(4)
+    ]
+    closing = note(55, 1.24, 1.80, stem="other", velocity=96)
+    held = note(48, 0.00, 1.00, stem="other", velocity=96)
+    notes = [held, *run, closing]
+
+    stats = humanize(notes, bpm=BPM)
+
+    assert accepted(run) == []
+    assert closing.rejected is False and held.rejected is False
+    assert stats.drop_short["mode"] == "safe"
+    assert stats.drop_short["applied"] is True
+    assert stats.drop_short["threshold_ms"] == pytest.approx(85.0, abs=0.3)
+    assert stats.drop_short["per_stem"] == {"other": 4}
+    assert stats.stems["other"]["dropped_short"] == 4
+    assert stats.totals["dropped_short"] == 4
+
+    payload = json.loads(write_stats(stats, tmp_path / "humanize.json").read_text("utf-8"))
+    block = payload["drop_short"]
+    assert block["removed_total"] == 4
+    assert len(block["removed"]) == 4
+    assert block["chord_window_ms"] == pytest.approx(21.3, abs=0.5)
+    assert payload["thresholds"]["drop_short_ms"] == pytest.approx(85.0, abs=0.3)
+    assert all(note_.reject_reason == REASON_DROP_SHORT for note_ in run)
+
+
+def test_a_note_saved_by_the_merge_legato_or_stretch_is_never_dropped() -> None:
+    """The sweep deletes only what the earlier rules could not save (owner's rule 5).
+
+    A 40 ms blip and its continuation 30 ms later are one press after MERGE; LEGATO
+    then carries the press to the next attack.  Even in ``strict`` — where anything
+    under the unit goes — the saved note stays, because by the time the sweep looks it
+    is a whole sixteenth long.
+    """
+    blip = note(60, 1.00, 1.04, stem="other", velocity=96)
+    tail = note(60, 1.07, 1.12, stem="other", velocity=98)
+    later = note(67, 1.30, 1.80, stem="other", velocity=96)
+
+    stats = humanize([blip, tail, later], bpm=BPM, drop_short="strict")
+
+    assert stats.drop_short["removed_total"] == 0
+    assert accepted([blip, tail, later]) == [blip, later]
+    # Stretched to exactly the run's own threshold by LEGATO/MIN_DUR, not to my constant.
+    assert blip.duration >= thresholds_for(BPM, drop_short="strict").drop_short_s - 1e-6
+
+
+def test_the_sweep_skips_percussion_whole_whatever_the_caller_asks() -> None:
+    """``stems`` cannot talk the sweep into shortening the kit."""
+    hits = [note(pitch, 1.00 + index * 0.25, 1.00 + index * 0.25 + 0.03, stem="drums")
+            for index, pitch in enumerate((36, 38, 42, 42))]
+
+    report = drop_short_notes(
+        hits, mode="strict", threshold_s=STRICT_S, stems=["drums", "other"]
+    )
+
+    assert accepted(hits) == hits
+    assert report.applied is True
+    assert report.removed_total == 0
+
+
+def test_drop_short_cli_flag_reaches_the_settings() -> None:
+    """``--drop-short`` takes the three modes and defaults to ``safe`` in the config."""
+    parser = build_parser()
+
+    strict = parser.parse_args(["run", "song.mp3", "--drop-short", "strict"])
+    off = parser.parse_args(["midi", "song.mp3", "--drop-short", "off"])
+    safe = parser.parse_args(["run", "song.mp3", "--drop-short", "safe"])
+    assert (strict.drop_short, safe.drop_short, off.drop_short) == ("strict", "safe", "off")
+    assert parser.parse_args(["run", "song.mp3"]).drop_short is None
+    assert set(DROP_SHORT_MODES) == {"off", "safe", "strict"}
+    # argparse rejects a typo with `choices`; the settings layer rejects it too, so a
+    # library caller that skips argparse gets the same answer.
+    with pytest.raises(ValueError, match="drop_short"):
+        Settings.from_cli(drop_short="hard")

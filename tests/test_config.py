@@ -223,3 +223,34 @@ def test_cli_builds_the_split_basis_setting() -> None:
     assert settings.humanize.split_basis == "weights"
     settings.validate()
     assert Settings.from_cli().humanize.split_basis == "off"
+
+
+# --- --drop-short --------------------------------------------------------------
+
+
+def test_drop_short_is_safe_by_default_and_its_threshold_is_a_share_of_the_unit() -> None:
+    """The owner asked for ``safe`` by default: half a sixteenth, not a constant."""
+    humanize = HumanizeSettings()
+
+    assert humanize.drop_short == "safe"
+    assert humanize.drop_short_threshold_s(96.77) == pytest.approx(0.0775, abs=0.0005)
+    assert humanize.drop_short_threshold_s(96.77, "strict") == pytest.approx(0.155, abs=0.001)
+    assert humanize.drop_short_threshold_s(96.77, "off") is None
+    # A profile of the hands moves the minimum note, never the click line.
+    slow = HumanizeSettings(play_speed=1.5)
+    assert slow.drop_short_threshold_s(96.77) == pytest.approx(0.0775, abs=0.0005)
+
+
+def test_drop_short_rejects_a_typo_and_an_inverted_pair_of_shares() -> None:
+    with pytest.raises(ValueError, match="drop_short"):
+        HumanizeSettings(drop_short="drop")
+    with pytest.raises(ValueError, match="drop_short shares"):
+        HumanizeSettings(drop_short_share_safe=1.0, drop_short_share_strict=0.5)
+
+
+def test_cli_builds_the_drop_short_setting() -> None:
+    assert Settings.from_cli(drop_short="strict").humanize.drop_short == "strict"
+    assert Settings.from_cli(drop_short="off").humanize.drop_short == "off"
+    settings = Settings.from_cli()
+    settings.validate()
+    assert settings.humanize.drop_short == "safe"

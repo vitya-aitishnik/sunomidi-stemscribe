@@ -42,7 +42,13 @@ rules are, in order (this order is the contract — see below):
    recording and left a straight pattern where the player had a feel.  ``off``
    leaves the kit entirely alone.
 9. **LEGATO-TOUCH** (melodic) — whatever the grid move left half-open is closed;
-10. **SPLIT** (opt-in, ``--split-basis weights`` or the legacy ``--split-duration``)
+10. **DROP-SHORT** (melodic, ``--drop-short``, ``safe`` by default) — the last word, on
+    the text every other rule has already repaired: a melodic note still shorter than
+    half a unit (``safe``) or a whole unit (``strict``) was not saved by the gluing,
+    the legato or the stretch, and it is a click rather than a note, so it is deleted.
+    The kit is never touched (a hit is short by nature), and neither is a note of a
+    tremolo run or a voice of a chord — those are techniques and bodies, not debris;
+11. **SPLIT** (opt-in, ``--split-basis weights`` or the legacy ``--split-duration``)
    — the *last* step: a dense melodic stem is divided into 1–3 tracks.  The default
    weighted base scores every note by seven features (duration, top voice of its
    stack, overlap polyphony with a four-voice cap, harmonic attack proximity,
@@ -93,14 +99,17 @@ neighbour becomes a 240 ms note and must not be thrown away before it gets the
 chance.  ALIGN measures the attacks that are actually exported, and QUANTIZE is the
 last thing allowed to move an attack — which is why the touch-up pass comes after
 it: a grid move of a few milliseconds must not re-open a joint the legato pass had
-closed.
+closed.  The short-note sweep is last of all, in front of the split: it is the only
+rule that answers "and what is still short after everything was tried", so it cannot
+run earlier without throwing away a note that a later rule would have saved.
 
 Nothing is deleted silently: a note that loses its identity to a merge becomes
 ``rejected`` with reason ``merged:<pitch>``, a blip below the song's 20th velocity
-percentile becomes ``rejected`` with ``short_quiet``, and a note the key filter
-dropped becomes ``rejected`` with ``out_of_key``.  All of them stay in the list, and
-every filtered note is listed by pitch and time in ``humanize.json``, so the sidecar
-keeps the evidence and the owner can put a single note back by hand.
+percentile becomes ``rejected`` with ``short_quiet``, a note the key filter dropped
+becomes ``rejected`` with ``out_of_key``, and a note the short-note sweep dropped
+becomes ``rejected`` with ``drop_short``.  All of them stay in the list, and every
+filtered note is listed by pitch and time in ``humanize.json``, so the sidecar keeps
+the evidence and the owner can put a single note back by hand.
 """
 
 from __future__ import annotations
@@ -116,6 +125,7 @@ from typing import Any, Final
 
 from .config import (
     DEFAULT_BPM,
+    DROP_SHORT_MODES,
     QUANTIZE_PERCUSSION_MODES,
     HumanizeSettings,
     Settings,
@@ -132,6 +142,10 @@ REASON_SHORT_QUIET: Final[str] = "short_quiet"
 
 #: Reject reason of a note outside the key, dropped by the key filter.
 REASON_OUT_OF_KEY: Final[str] = "out_of_key"
+
+#: Reject reason of a melodic note still shorter than the sweep's threshold after every
+#: other rule had its chance to save it (``--drop-short``).
+REASON_DROP_SHORT: Final[str] = "drop_short"
 
 #: Suffix of the accompaniment track a dense melodic stem is split into
 #: (``--split-duration``): notes at least a threshold long — chords, a pad, a held
@@ -231,6 +245,9 @@ class Thresholds:
     legato_trigger_s: float
     quantize_step_s: float | None
     quantize_shift_s: float
+    #: ``--drop-short`` threshold: a melodic note shorter than this is debris by the
+    #: time the sweep runs (``None`` in ``off``).
+    drop_short_s: float | None = None
     #: name of the ``--play-speed`` profile the run used (``custom`` for a number).
     play_speed: str = "normal"
     #: multiplier that profile applied to the tempo-dependent windows.
@@ -260,6 +277,9 @@ class Thresholds:
                 None if self.quantize_step_s is None else round(self.quantize_step_s * 1000.0, 1)
             ),
             "quantize_max_shift_ms": round(self.quantize_shift_s * 1000.0, 1),
+            "drop_short_ms": (
+                None if self.drop_short_s is None else round(self.drop_short_s * 1000.0, 1)
+            ),
         }
 
 
@@ -268,6 +288,7 @@ def thresholds_for(
     settings: Settings | HumanizeSettings | None = None,
     *,
     quantize: str | None = None,
+    drop_short: str | None = None,
 ) -> Thresholds:
     """Resolve the milliseconds every rule of this stage uses at ``bpm``.
 
@@ -307,6 +328,7 @@ def thresholds_for(
         legato_trigger_s=config.legato_trigger_s(tempo),
         quantize_step_s=step,
         quantize_shift_s=config.quantize_max_share * step if step is not None else 0.0,
+        drop_short_s=config.drop_short_threshold_s(tempo, drop_short),
         play_speed=config.play_speed_name(),
         play_speed_k=config.play_speed_k(),
     )
@@ -1252,6 +1274,160 @@ def close_short_gaps(
                 first.end = second.start
                 closed[stem] = closed.get(stem, 0) + 1
     return closed
+
+
+# --- drop short -----------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class DropShortReport:
+    """What the short-note sweep did — the ``drop_short`` block of ``humanize.json``.
+
+    Three numbers matter to the owner: the mode and the threshold in milliseconds (what
+    "short" meant in this run), and how many notes went per stem.  Every deleted note
+    is listed by pitch and time so one can be put back by hand, and the two protection
+    counters say how many short notes the sweep *kept* because they are a technique
+    (a tremolo) or a body (a chord) — evidence that the rule did not just cut by
+    duration.
+    """
+
+    mode: str = "off"
+    #: whether the sweep ran with a threshold at all.
+    applied: bool = False
+    #: duration a melodic note had to reach to stay, milliseconds.
+    threshold_ms: float | None = None
+    #: width of the vertical window that makes two attacks one chord, milliseconds.
+    chord_window_ms: float | None = None
+    #: every dropped note, so the owner can put one back by hand.
+    removed: list[dict[str, Any]] = field(default_factory=list)
+    #: stem -> notes dropped.
+    per_stem: dict[str, int] = field(default_factory=dict)
+    #: stem -> short notes kept because they belong to a tremolo run.
+    kept_tremolo: dict[str, int] = field(default_factory=dict)
+    #: stem -> short notes kept because they are a voice of a chord.
+    kept_chord: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def removed_total(self) -> int:
+        """How many notes the sweep dropped."""
+        return len(self.removed)
+
+    def as_dict(self) -> dict[str, Any]:
+        """Payload of the ``drop_short`` block: mode, threshold, what went, why not."""
+        return {
+            "mode": self.mode,
+            "applied": self.applied,
+            "threshold_ms": self.threshold_ms,
+            "chord_window_ms": self.chord_window_ms,
+            "removed_total": len(self.removed),
+            "per_stem": dict(self.per_stem),
+            "kept_tremolo": dict(self.kept_tremolo),
+            "kept_chord": dict(self.kept_chord),
+            "removed": self.removed,
+        }
+
+
+def drop_short_notes(
+    notes: Sequence[NoteEvent],
+    *,
+    mode: str,
+    threshold_s: float | None,
+    chord_window_s: float = 0.020,
+    tremolo_series: int = 3,
+    tremolo_tolerance_s: float = 0.010,
+    stems: Sequence[str] | None = None,
+) -> DropShortReport:
+    """Delete melodic notes shorter than ``threshold_s`` — the last word of the stage.
+
+    The sweep runs **after** every rule that can save a note: MERGE has glued the
+    fragments, MIN_GAP and the motor ceiling have folded the double triggers, LEGATO
+    has carried the clipped tails and MIN_DUR has stretched what it had room to
+    stretch.  A note that is *still* short here was not saved by any of them, and the
+    owner hears it as a click rather than as a note.  That is why the stage is last:
+    deleting earlier would throw away a 40 ms fragment that was about to become a
+    240 ms note.
+
+    Three protections, and they are the whole point of the rule:
+
+    * **Percussion is never touched.**  A hi-hat is 40 ms long by nature; the length of
+      a hit is not the length of a note, and a sweep that read the kit by duration
+      would erase the groove (326 hits on the test recording, most of them "too
+      short").  Stems in :data:`~stemscribe.velocity.PERCUSSION_STEMS` are skipped
+      whole, whatever the threshold.
+    * **A tremolo is a technique.**  Three or more repeats of one pitch with equal
+      steps (within ``tremolo_tolerance_s``) are a deliberate shake; the sweep marks
+      the whole run and keeps every one of its notes however short they are — the
+      same run the motor ceiling protects, for the same reason.
+    * **A chord is a body.**  Notes attacking within ``chord_window_s`` of one another
+      form a chord, and the chord as a whole matters more than the length of one of
+      its voices: an inner string of a strum is short because it is damped, not
+      because the model invented it.  A chord of two or more *different* pitches is
+      therefore kept whole; a pair of the same pitch is not a chord (it is a duplicate
+      the earlier stages should have folded) and is not sheltered here.
+
+    ``threshold_s=None`` (mode ``off``) drops nothing.  Returns
+    :class:`DropShortReport` with the count per stem and every dropped note.
+    """
+    report = DropShortReport(mode=mode)
+    if mode not in DROP_SHORT_MODES:
+        expected = ", ".join(DROP_SHORT_MODES)
+        raise ValueError(f"drop_short must be one of {expected}, got {mode!r}")
+    if threshold_s is None or mode == "off":
+        return report
+    report.applied = True
+    report.threshold_ms = _ms(threshold_s)
+    report.chord_window_ms = _ms(chord_window_s)
+
+    grouped: dict[str, list[NoteEvent]] = {}
+    for note in notes:
+        if note.rejected or note.stem in PERCUSSION_STEMS:
+            continue
+        if stems is not None and note.stem not in stems:
+            continue
+        grouped.setdefault(note.stem, []).append(note)
+
+    for stem, group in sorted(grouped.items()):
+        ordered = sorted(group, key=lambda item: item.start)
+        chord_body: set[int] = set()
+        for chord in chords_of(ordered, chord_window_s):
+            members = chord._alive  # noqa: SLF001 - the module's own chord type
+            if len({note.pitch for note in members}) >= 2:
+                chord_body.update(id(note) for note in members)
+        tremolo: set[int] = set()
+        by_pitch: dict[int, list[NoteEvent]] = {}
+        for note in ordered:
+            by_pitch.setdefault(note.pitch, []).append(note)
+        for sequence in by_pitch.values():
+            marked = tremolo_mask(
+                sequence, series=tremolo_series, tolerance_s=tremolo_tolerance_s
+            )
+            tremolo.update(id(note) for note, flag in zip(sequence, marked) if flag)
+
+        doomed: list[NoteEvent] = []
+        for note in ordered:
+            if note.duration >= threshold_s - DURATION_EPS_S:
+                continue
+            if id(note) in tremolo:
+                report.kept_tremolo[stem] = report.kept_tremolo.get(stem, 0) + 1
+                continue
+            if id(note) in chord_body:
+                report.kept_chord[stem] = report.kept_chord.get(stem, 0) + 1
+                continue
+            doomed.append(note)
+        for note in doomed:
+            report.removed.append(
+                {
+                    "stem": stem,
+                    "pitch": note.pitch,
+                    "start": round(note.start, 3),
+                    "velocity": note.velocity,
+                    "duration_ms": round(note.duration * 1000.0, 1),
+                }
+            )
+            _drop(note, REASON_DROP_SHORT)
+        if doomed:
+            report.per_stem[stem] = len(doomed)
+    return report
 
 
 def velocity_floor(
@@ -2819,6 +2995,8 @@ class HumanizeStats:
     totals: dict[str, Any] = field(default_factory=dict)
     #: what the key filter did; see :class:`KeyFilterReport`.
     key_filter: dict[str, Any] = field(default_factory=dict)
+    #: what the short-note sweep did; see :class:`DropShortReport`.
+    drop_short: dict[str, Any] = field(default_factory=dict)
     #: what the percussion mode did; see :class:`PercussionQuantizeReport`.
     percussion_quantize: dict[str, Any] = field(default_factory=dict)
     #: the profile of the hands and the milliseconds it produced; see
@@ -2842,6 +3020,7 @@ class HumanizeStats:
             "totals": self.totals,
             "acceptance": self.acceptance(),
             "key_filter": self.key_filter,
+            "drop_short": self.drop_short,
             "percussion_quantize": self.percussion_quantize,
             "split": self.split,
             "warnings": self.warnings,
@@ -2901,6 +3080,7 @@ class HumanizeStats:
             f"(короче 1/16 — {totals.get('short_share_of_sixteenth', 0.0) * 100.0:.1f}%); "
             f"нот {totals.get('notes_before', 0)} → {totals.get('notes_after', 0)}"
             + self._key_line()
+            + self._drop_short_line()
             + self._percussion_line()
             + self._split_line()
         )
@@ -2978,6 +3158,31 @@ class HumanizeStats:
             f"({block.get('mode')}, {block.get('tonic')} {block.get('key_mode')})"
         )
 
+    def _drop_short_line(self) -> str:
+        """The short-note sweep part of the summary: nothing in ``off``."""
+        block = self.drop_short
+        if not block or block.get("mode") in (None, "off"):
+            return ""
+        if not block.get("applied"):
+            return f"; короткие ноты ({block.get('mode')}) не удалялись"
+        threshold = block.get("threshold_ms")
+        threshold_text = "—" if threshold is None else f"{float(threshold):.0f} мс"
+        line = (
+            f"; короткие ({block.get('mode')}, до {threshold_text}) удалено "
+            f"{block.get('removed_total', 0)}"
+        )
+        per_stem = block.get("per_stem") or {}
+        if per_stem:
+            line += " (" + ", ".join(
+                f"{stem} {count}" for stem, count in sorted(per_stem.items())
+            ) + ")"
+        kept = int(sum((block.get("kept_tremolo") or {}).values())) + int(
+            sum((block.get("kept_chord") or {}).values())
+        )
+        if kept:
+            line += f", сохранено приёмов {kept}"
+        return line
+
 
 def humanize(
     notes: Sequence[NoteEvent],
@@ -2987,15 +3192,18 @@ def humanize(
     settings: Settings | HumanizeSettings | None = None,
     quantize: str | None = None,
     quantize_percussion: str | None = None,
+    drop_short: str | None = None,
     progress: Any = None,
 ) -> HumanizeStats:
     """Clean the note text up so the MIDI sounds played instead of transcribed.
 
     Runs MERGE → MIN_GAP+MOTOR → KEY FILTER → DEBRIS → LEGATO → MIN_DUR → ALIGN →
-    QUANTIZE → LEGATO-TOUCH over ``notes`` in place.  The order is the contract the module
-    docstring explains: a fragment is merged before it can be judged too short, the
-    motor ceiling is applied to every stem before any tail is carried, and the
-    touch-up pass comes last because only the grid move can re-open a joint.
+    QUANTIZE → LEGATO-TOUCH → DROP-SHORT → SPLIT over ``notes`` in place.  The order is
+    the contract the module docstring explains: a fragment is merged before it can be
+    judged too short, the motor ceiling is applied to every stem before any tail is
+    carried, the touch-up pass comes last because only the grid move can re-open a
+    joint, and the short-note sweep comes after all of them because it deletes what
+    none of them could save.
 
     ``analysis`` supplies the beat grid; without it the two grid-dependent steps are
     skipped with a warning (a run without analysis still gets the note text
@@ -3004,9 +3212,16 @@ def humanize(
     ``quantize_percussion`` overrides
     :attr:`HumanizeSettings.quantize_percussion` the same way — ``kick_snare`` by
     default, so the beat is snapped and the groove of the hats is kept.
+    ``drop_short`` overrides :attr:`HumanizeSettings.drop_short` — ``safe`` by
+    default, which deletes a melodic note still shorter than half a unit once every
+    other rule had its chance to save it.
     """
     config = _humanize_settings(settings)
-    thresholds = thresholds_for(bpm, config, quantize=quantize)
+    drop_mode = config.drop_short if drop_short is None else drop_short
+    if drop_mode not in DROP_SHORT_MODES:
+        expected = ", ".join(DROP_SHORT_MODES)
+        raise ValueError(f"drop_short must be one of {expected}, got {drop_mode!r}")
+    thresholds = thresholds_for(bpm, config, quantize=quantize, drop_short=drop_mode)
     mode = config.quantize if quantize is None else quantize
     percussion_mode = (
         config.quantize_percussion if quantize_percussion is None else quantize_percussion
@@ -3215,8 +3430,43 @@ def humanize(
         stems=melodic,
     )
 
+    # 10. DROP-SHORT — the last word: a melodic note that is still shorter than the
+    #     threshold after the merges, the legato and the stretch was not saved by any
+    #     of them, and it is heard as a click.  Percussion is never touched (a hit is
+    #     short by nature), a tremolo run and a chord are bodies and stay whole.
+    drop_report = DropShortReport(mode=drop_mode)
+    if thresholds.drop_short_s is not None:
+        chord_window = max(config.chord_window_s, thresholds.unit_s / 8.0)
+        _emit(
+            progress,
+            f"нормализация: короткие ноты ({drop_mode}) — удаление короче "
+            f"{thresholds.drop_short_s * 1000.0:.0f} мс, кроме перкуссии, тремоло и "
+            f"аккордов (окно {chord_window * 1000.0:.0f} мс)",
+        )
+        drop_report = drop_short_notes(
+            notes,
+            mode=drop_mode,
+            threshold_s=thresholds.drop_short_s,
+            # The vertical window of this rule is an eighth of a unit — wider than the
+            # ±15 ms of the merge because a damped inner string of a strum can start
+            # later than a strummed one, never narrower than the established chord.
+            chord_window_s=chord_window,
+            tremolo_series=thresholds.tremolo_series,
+            tremolo_tolerance_s=thresholds.tremolo_step_tolerance_s,
+            stems=melodic,
+        )
+        per_stem = ", ".join(
+            f"{stem} {count}" for stem, count in sorted(drop_report.per_stem.items())
+        )
+        _emit(
+            progress,
+            f"нормализация: удалено коротких {drop_report.removed_total}"
+            + (f" ({per_stem})" if per_stem else ""),
+        )
+
     after = _stem_snapshot(notes, grid, thresholds.unit_s, short_threshold)
     stats.key_filter = key_report.as_dict()
+    stats.drop_short = drop_report.as_dict()
     stats.percussion_quantize = percussion_report.as_dict()
     stats.reference_stem = align.reference
     stats.warnings = list(align.warnings)
@@ -3231,6 +3481,7 @@ def humanize(
         closed=closed,
         extended=extended,
         deleted=deleted,
+        dropped=drop_report.per_stem,
         quantized=quantized,
         align=align,
     )
@@ -3251,7 +3502,7 @@ def humanize(
     stats.totals["short_without_room"] = starved
     stats.totals["short_without_room_share"] = _share(starved, total_unit)
 
-    # 10. SPLIT — the last step, but its features were measured on the raw text (see
+    # 11. SPLIT — the last step, but its features were measured on the raw text (see
     #     ``features`` above): a legato tail or a play-speed stretch says how long a
     #     note is heard, not how many voices sounded.  Renaming the stem is all that
     #     happens (the notes keep their time and velocity), so ``off`` restores one
@@ -3372,6 +3623,7 @@ def _stem_rows(
     closed: dict[str, int],
     extended: dict[str, int],
     deleted: dict[str, int],
+    dropped: dict[str, int],
     quantized: dict[str, int],
     align: AlignReport,
 ) -> dict[str, dict[str, Any]]:
@@ -3409,6 +3661,7 @@ def _stem_rows(
             "gaps_closed": int(closed.get(stem, 0)),
             "extended": int(extended.get(stem, 0)),
             "deleted": int(deleted.get(stem, 0)),
+            "dropped_short": int(dropped.get(stem, 0)),
             "quantized": int(quantized.get(stem, 0)),
             "pairs_before": int(old["pairs"]),
             "pairs_after": int(new["pairs"]),
@@ -3468,6 +3721,7 @@ def _totals(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "gaps_closed": total("gaps_closed"),
         "extended": total("extended"),
         "deleted": total("deleted"),
+        "dropped_short": total("dropped_short"),
         "quantized": total("quantized"),
         "pairs_before": total("pairs_before"),
         "pairs_after": total("pairs_after"),

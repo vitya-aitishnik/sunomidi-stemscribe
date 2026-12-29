@@ -26,6 +26,7 @@ from .config import (
     APP_NAME,
     APP_VERSION,
     DEVICES,
+    DROP_SHORT_MODES,
     KEY_FILTER_MODES,
     QUANTIZE_MODES,
     QUANTIZE_PERCUSSION_MODES,
@@ -235,6 +236,18 @@ def build_parser() -> argparse.ArgumentParser:
                      "и min_gap — константы тела и не масштабируются",
             )
             sub.add_argument(
+                "--drop-short",
+                choices=DROP_SHORT_MODES,
+                default=None,
+                help="последний этап: удалить мелодические ноты, которые остались "
+                     "короче порога после склейки, legato и удлинения. safe "
+                     "(по умолчанию) — короче 0.5×1/16 (78 мс при 96.77 BPM), "
+                     "strict — короче 1/16 (155 мс), off — не удалять ничего. "
+                     "Перкуссия не трогается никогда; тремоло (3+ повтора шагом "
+                     "±10 мс) и аккорды (общая атака в пределах 1/8×1/16) "
+                     "сохраняются целиком",
+            )
+            sub.add_argument(
                 "--split-duration",
                 metavar="{off,auto|МС}",
                 default=None,
@@ -291,6 +304,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         quantize=getattr(args, "quantize", None),
         quantize_percussion=getattr(args, "quantize_percussion", None),
         key_filter=getattr(args, "key_filter", None),
+        drop_short=getattr(args, "drop_short", None),
         play_speed=getattr(args, "play_speed", None),
         split_duration=getattr(args, "split_duration", None),
         split_basis=getattr(args, "split_basis", None),
