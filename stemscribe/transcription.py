@@ -63,6 +63,17 @@ class NoteEvent:
     #: marks that keep a note in the track without hiding it, e.g.
     #: ``above_register`` for a bass note above C4.
     flags: tuple[str, ...] = ()
+    #: measured band energy at the attack, in dB (M5); ``None`` until measured
+    #: or when the stem has no audio to measure (percussion, missing file).
+    energy_db: float | None = None
+    #: energy lead of this note over the duplicate it beat, in dB (M5).
+    duplicate_margin_db: float | None = None
+    #: strongest sub-harmonic found at the same onset, as a linear energy
+    #: ratio to this note (M5); ``0.0`` when there is none.
+    harmonic_ratio: float = 0.0
+    #: transcriber certainty before M5 mixed in its own evidence; kept so that
+    #: confidence can be recomputed without multiplying the same factors twice.
+    model_confidence: float | None = None
 
     @property
     def duration(self) -> float:

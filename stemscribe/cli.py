@@ -37,7 +37,7 @@ from .errors import (
     TranscriptionError,
 )
 from .melodic import pitch_name
-from .pipeline import DrumRunReport, MelodicRunReport, Pipeline, RunReport
+from .pipeline import DrumRunReport, MelodicRunReport, Pipeline, RefineRunReport, RunReport
 from .rhythm import AnalysisResult
 from .separation import SeparationResult
 
@@ -96,6 +96,14 @@ _COMMANDS: dict[str, tuple[str, str]] = {
         "MIDI на стем плюс meta.json",
         "Полный путь до MIDI: разделение, транскрипция, velocity и экспорт "
         "дорожек и meta.json.",
+    ),
+    "refine": (
+        "velocity, дубли и гармоники → <стем>.mid + confidence (M5)",
+        "Пятый этап: энергия в полосе каждой ноты, резолвер дублей между стемами "
+        "(перекрытие >70%, побеждает стем с энергией выше на ≥3 дБ), фильтр "
+        "гармонических призраков по субгармонике с энергией ≥60%, velocity по "
+        "перцентилям песни и confidence в sidecar. Пишет <стем>.mid и "
+        "<стем>.notes.json с reasons и refine.json со счётом до/после.",
     ),
     "run": (
         "полный пайплайн: анализ, стемы, MIDI, meta.json",
@@ -308,6 +316,41 @@ def _print_melodic(report: MelodicRunReport) -> None:
     print(f"Время: {report.elapsed_s:.1f} с")
 
 
+def _print_refine(report: RefineRunReport) -> None:
+    """Print the M5 summary: before/after counts, reasons, velocity, files."""
+    totals = report.stats.get("total", {}) if report.stats else {}
+    refine_s = report.timings.get("refine", 0.0)
+    print(f"M5: {report.accepted_before} нот до, {report.accepted} после "
+          f"за {refine_s:.1f} с")
+    print(f"  отброшено: без энергии в стеме {totals.get('weak_in_stem', 0)}, "
+          f"дублей {totals.get('duplicate', 0)}, "
+          f"гармонических призраков {totals.get('harmonic', 0)}; "
+          f"спорных {totals.get('ambiguous', 0)}, "
+          f"неуверенных {totals.get('low_confidence', 0)}")
+    stems = report.stats.get("stems", {}) if report.stats else {}
+    for stem, info in stems.items():
+        notes = info["notes"]
+        velocity = info["velocity"]
+        energy = info["energy_db"]
+        print(f"  {stem:<8} {notes['accepted']} нот из {notes['total']} "
+              f"(без энергии {notes['rejected_weak_in_stem']}, "
+              f"дубли {notes['rejected_duplicate']}, "
+              f"призраки {notes['rejected_harmonic']})")
+        print(f"  {'':<8} velocity {velocity['min']}–{velocity['max']}, "
+              f"медиана {velocity['median']}, разных значений {velocity['distinct']}")
+        if energy["min"] is not None:
+            print(f"  {'':<8} energy в полосе {energy['min']}…{energy['max']} дБ")
+        if stem in report.midi_paths:
+            print(f"  {'':<8} MIDI: {report.midi_paths[stem]}")
+    for stem, reason in report.skipped.items():
+        print(f"  {stem:<8} пропущен: {reason}")
+    for stem, reason in report.failed.items():
+        print(f"  {stem:<8} ошибка: {reason}", file=sys.stderr)
+    if report.stats_path is not None:
+        print(f"Счёт M5: {report.stats_path}")
+    print(f"Время: {report.elapsed_s:.1f} с")
+
+
 def _dispatch(command: str, pipeline: Pipeline, song: Path) -> int:
     """Run one subcommand and print its result."""
     if command == "analyze":
@@ -321,6 +364,9 @@ def _dispatch(command: str, pipeline: Pipeline, song: Path) -> int:
         return EXIT_OK
     if command == "melodic":
         _print_melodic(pipeline.melodic_to_midi(song))
+        return EXIT_OK
+    if command == "refine":
+        _print_refine(pipeline.refine_to_midi(song))
         return EXIT_OK
     if command == "midi":
         report = pipeline.run(song)

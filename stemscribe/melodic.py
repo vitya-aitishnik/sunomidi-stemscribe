@@ -501,6 +501,13 @@ def write_melodic_notes_json(
                 "velocity": note.velocity,
                 "amplitude": round(note.amplitude, 4),
                 "confidence": note.confidence,
+                "energy_db": None if note.energy_db is None else round(note.energy_db, 2),
+                "duplicate_margin_db": (
+                    None
+                    if note.duplicate_margin_db is None
+                    else round(note.duplicate_margin_db, 2)
+                ),
+                "harmonic_ratio": round(note.harmonic_ratio, 4),
                 "flags": list(note.flags),
                 "rejected": note.rejected,
                 "reason": note.reject_reason,

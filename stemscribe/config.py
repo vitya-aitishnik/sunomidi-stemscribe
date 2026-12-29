@@ -85,6 +85,27 @@ class VelocitySettings:
     max_velocity: int = 127
     #: velocity used when a note has no usable energy measurement.
     fallback_velocity: int = 90
+    #: exponent of the percentile-to-velocity curve: positions are raised to
+    #: this power before they are scaled onto the MIDI range.  ``1.0`` is the
+    #: plain linear map M3/M4 already use; below ``1.0`` lifts quiet notes
+    #: (MIDI velocity is closer to perceived loudness than to amplitude), above
+    #: ``1.0`` pushes them down.  Kept at 1.0 so the M3/M4 numbers stay
+    #: reproducible until a listening test justifies a different curve.
+    gamma: float = 1.0
+
+    #: width of the measurement band around the note, in semitones each way.
+    #: Two semitones capture the fundamental with its spectral skirt while
+    #: staying clear of the second harmonic (12 semitones up) and of the
+    #: sub-octave (12 down), which is what makes the value a measure of *this*
+    #: note and not of its neighbours.
+    band_semitones: float = 2.0
+    #: audio window measured after the attack, in seconds.
+    attack_window_s: float = 0.05
+    #: FFT size: 8192 samples at 44.1 kHz = 5.4 Hz bins, enough to resolve the
+    #: two bins a low bass note occupies (E1 = 41 Hz, band 36..46 Hz).
+    n_fft: int = 8192
+    #: silence guard; energy is clamped up to this value so log() never sees 0.
+    energy_floor_db: float = -90.0
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.low_percentile < self.high_percentile <= 100.0:
@@ -102,6 +123,16 @@ class VelocitySettings:
                 f"fallback velocity {self.fallback_velocity} is outside "
                 f"{self.min_velocity}..{self.max_velocity}"
             )
+        if not 0.1 <= self.gamma <= 4.0:
+            raise ValueError(f"gamma must be in 0.1..4.0, got {self.gamma}")
+        if self.band_semitones <= 0.0:
+            raise ValueError(f"band_semitones must be positive, got {self.band_semitones}")
+        if self.attack_window_s <= 0.0:
+            raise ValueError(f"attack_window_s must be positive, got {self.attack_window_s}")
+        if self.n_fft < 256:
+            raise ValueError(f"n_fft must be >= 256, got {self.n_fft}")
+        if self.energy_floor_db > 0.0:
+            raise ValueError(f"energy_floor_db must be <= 0, got {self.energy_floor_db}")
 
 
 @dataclass(slots=True, frozen=True)
@@ -114,6 +145,21 @@ class ConflictSettings:
     energy_margin_db: float = 3.0
     #: a note with a same-onset sub-harmonic above this ratio is a ghost.
     harmonic_ratio: float = 0.60
+    #: a note whose band energy is this many dB below the stem's own p95 is not
+    #: in the audio at all: basic-pitch keeps reporting notes through near-silent
+    #: passages (measured: 40 % of the test bass stem is below -70 dB RMS and a
+    #: quarter of its notes were invented there).  Relative to the stem, not
+    #: absolute, so a quiet song is not emptied.
+    stem_floor_margin_db: float = 40.0
+    #: ...and the sub-harmonic must also lead by this many dB.  A second
+    #: harmonic of a played note sits 10-20 dB below its fundamental, while the
+    #: two notes of a played octave are within a few dB of each other, so the
+    #: margin is what keeps real octaves in the track and drops the ghosts.
+    harmonic_db_margin: float = 6.0
+    #: two attacks closer than this belong to the same onset.
+    same_onset_s: float = 0.05
+    #: confidence of a note whose duplicate could not be decided by energy.
+    ambiguous_confidence: float = 0.40
     #: notes below this confidence are exported but flagged as doubtful.
     min_confidence: float = 0.30
 
@@ -124,6 +170,16 @@ class ConflictSettings:
             raise ValueError(f"energy_margin_db must be >= 0, got {self.energy_margin_db}")
         if not 0.0 < self.harmonic_ratio < 1.0:
             raise ValueError(f"harmonic_ratio must be in (0, 1), got {self.harmonic_ratio}")
+        if self.harmonic_db_margin < 0.0:
+            raise ValueError(f"harmonic_db_margin must be >= 0, got {self.harmonic_db_margin}")
+        if self.stem_floor_margin_db < 0.0:
+            raise ValueError(f"stem_floor_margin_db must be >= 0, got {self.stem_floor_margin_db}")
+        if self.same_onset_s < 0.0:
+            raise ValueError(f"same_onset_s must be >= 0, got {self.same_onset_s}")
+        if not 0.0 < self.ambiguous_confidence <= 1.0:
+            raise ValueError(
+                f"ambiguous_confidence must be in (0, 1], got {self.ambiguous_confidence}"
+            )
         if not 0.0 <= self.min_confidence <= 1.0:
             raise ValueError(f"min_confidence must be in [0, 1], got {self.min_confidence}")
 

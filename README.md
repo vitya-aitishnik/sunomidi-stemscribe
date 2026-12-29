@@ -18,7 +18,7 @@ velocity считается по энергии в момент атаки в п
 | M2 | BPM, сетка, downbeats, тональность | ✅ готово |
 | M3 | барабаны → MIDI | ✅ готово |
 | M4 | мелодические стемы → MIDI | ✅ готово |
-| M5 | velocity, конфликты, гармоники | ⬜ заглушка |
+| M5 | velocity, конфликты, гармоники | ✅ готово |
 | M6 | экспорт `song.mid` + `meta.json` | ⬜ заглушка |
 | M7 | GUI (PySide6) | ⬜ не начато |
 | M8 | сборка PyInstaller | ⬜ не начато |
@@ -39,9 +39,14 @@ M0–M4 готовы: `stemscribe stems` реально разделяет ми�
 амплитуды модели по перцентилям песни, ноты короче 50 мс отбрасываются. **Вокал не
 транскрибируется** — владелец поёт сам. Рядом с каждым `.mid` лежит `<stem>.notes.json`
 с флагами, confidence и сырой амплитудой нот; алгоритм и замеры — `docs/melodic.md`.
-Остальные шаги (M5–M6) пока поднимают `NotImplementedStep`: `stemscribe run` доводит
-работу до стемов, анализа, барабанов и мелодии, печатает их и называет этап, на котором
-появится следующий шаг, завершаясь кодом `3`.
+`stemscribe refine` — этап M5: энергия в полосе каждой ноты измеряется по аудио стема
+(FFT 8192 в окне 50 мс после атаки), ноты без энергии в своём стеме, дубли между стемами
+и гармонические призраки отбрасываются с причиной, velocity калибруется по перцентилям
+песни отдельно для каждого стема, confidence пишется в sidecar. Счёт «до/после» —
+в `midi/refine.json`; алгоритм и замеры — `docs/velocity.md`.
+Остался M6: `stemscribe run` доводит работу до стемов, анализа, барабанов, мелодии и
+velocity-этапа, печатает их и называет этап, на котором появится мультитрек `song.mid`
+и полный `meta.json`, завершаясь кодом `3`.
 
 ## Установка
 
@@ -78,6 +83,7 @@ stemscribe analyze song.wav                              # BPM, сетка, то
 stemscribe stems song.mp3 --force                        # только разделение
 stemscribe drums song.mp3                                # барабаны → midi/drums.mid
 stemscribe melodic song.mp3                              # бас и other → midi/<stem>.mid
+stemscribe refine song.mp3                               # M5: velocity, дубли, гармоники
 stemscribe midi song.mp3                                 # стемы + MIDI + meta.json
 ```
 
@@ -101,7 +107,8 @@ out/<song>/
 │                     + instrumental.wav (всё, кроме vocals — минусовка)
 │                     + manifest.json (sha256 входа, модель, samplerate, размеры)
 ├── midi/             song.mid (multitrack) и <stem>.mid
-│                     + <stem>.notes.json (флаги, confidence, амплитуда каждой ноты)
+│                     + <stem>.notes.json (флаги, confidence, energy и причина каждой ноты)
+│                     + refine.json (счёт M5: сколько нот до и после, по каким причинам)
 └── meta.json         BPM, beat grid, downbeats, размер, тональность, confidence нот
 ```
 
@@ -118,7 +125,7 @@ out/<song>/
 stemscribe/
 ├── __init__.py         версия пакета
 ├── __main__.py         вход для `python -m stemscribe`
-├── cli.py              argparse: analyze / stems / drums / melodic / midi / run
+├── cli.py              argparse: analyze / stems / drums / melodic / refine / midi / run
 ├── config.py           dataclass Settings: модели, пороги velocity, параметры барабанов
 ├── pipeline.py         оркестратор: порядок шагов, прогресс, отчёт
 ├── separation.py       M1: demucs → стемы (+ хук на дробление барабанов)
@@ -126,7 +133,7 @@ stemscribe/
 ├── drums.py            M3: drums-стем → удары kick/snare/hihat → drums.mid
 ├── melodic.py          M4: melodic-стемы → basic-pitch → правила → <stem>.mid
 ├── transcription.py    M3/M4: диспетчер по стемам, стемы → NoteEvent
-├── velocity.py         M5: velocity по перцентилям, конфликты, гармоники
+├── velocity.py         M5: energy в полосе, дубли, гармоники, velocity, confidence
 ├── export.py           M6: MIDI + meta.json
 └── errors.py           StemscribeError / NotImplementedStep
 tests/
@@ -136,7 +143,8 @@ tests/
 ├── test_drums.py       M3: классификация, velocity, синтетические удары, MIDI
 ├── test_melodic.py     M4: короткие ноты, регистр, монофония, velocity, MIDI, sidecar
 ├── test_rhythm.py      M2: темп, размер, тональность, meta.json (мок beat_this)
-└── test_separation.py  M1: стемы, кэш, прогресс, ошибки (мок demucs)
+├── test_separation.py  M1: стемы, кэш, прогресс, ошибки (мок demucs)
+└── test_velocity.py    M5: энергия в полосе, кривая velocity, дубли, призраки, confidence
 ```
 
 Раскладка плоская (`stemscribe/` в корне), а не `src/`, чтобы `python -m stemscribe --help`

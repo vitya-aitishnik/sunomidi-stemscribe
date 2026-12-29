@@ -545,9 +545,8 @@ def test_run_records_deferred_stems_as_blocked(tmp_path: Path, song: Path,
 
     assert report.transcription is not None
     assert report.notes[0].pitch == 36
-    # M5/M6 are still placeholders; the bass stem had no file (M4 reported it).
-    assert report.blocked["refine"] == "M5"
-    assert report.blocked["export"] == "M6"
+    # Only M6 is still a placeholder; the bass stem had no file (M4 reported it).
+    assert report.blocked == {"export": "M6"}
     assert "bass" in report.transcription.failed
     assert report.ready is False
 

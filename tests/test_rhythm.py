@@ -480,10 +480,10 @@ def test_cli_analyze_reports_an_analysis_error(fake_tracker, song: Path, tmp_pat
     assert "pip install -e .[analysis]" in err
 
 
-def test_run_no_longer_blocks_the_analysis_stage(fake_tracker, song: Path,
-                                                  tmp_path: Path,
-                                                  monkeypatch: pytest.MonkeyPatch) -> None:
-    """Analysis and drums are real now; the velocity stage is the next stub."""
+def test_run_no_longer_blocks_the_velocity_stage(fake_tracker, song: Path,
+                                                 tmp_path: Path,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Analysis, drums, melodic and velocity are real now; export is the last stub."""
     fake_tracker(*_grid())
     pipeline = Pipeline(Settings(out_dir=tmp_path / "out"))
     monkeypatch.setattr(
@@ -496,8 +496,9 @@ def test_run_no_longer_blocks_the_analysis_stage(fake_tracker, song: Path,
     assert report.analysis is not None
     assert report.transcription is not None
     assert "analyze" not in report.blocked and "transcribe" not in report.blocked
-    assert report.blocked == {"refine": "M5", "export": "M6"}
+    assert report.blocked == {"export": "M6"}
     assert report.timings["analyze"] >= 0.0
+    assert report.timings["refine"] >= 0.0
 
 
 def test_cli_run_exits_with_not_implemented_for_the_next_stub(
@@ -516,4 +517,5 @@ def test_cli_run_exits_with_not_implemented_for_the_next_stub(
     assert code == EXIT_NOT_IMPLEMENTED
     assert "BPM: 88.24" in captured.out
     assert "meta.json (анализ):" in captured.out
-    assert "refine (M5)" in captured.err
+    assert "export (M6)" in captured.err
+    assert "refine (M5)" not in captured.err

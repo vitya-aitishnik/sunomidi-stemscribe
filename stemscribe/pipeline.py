@@ -36,7 +36,12 @@ from .transcription import (
     transcribe_drums,
     transcribe_stems,
 )
-from .velocity import apply_velocity_calibration, filter_harmonics, resolve_conflicts
+from .velocity import (
+    PERCUSSION_STEMS,
+    refine_notes,
+    refine_stats,
+    stem_paths,
+)
 
 ProgressCallback = Callable[[str], None]
 
@@ -123,6 +128,47 @@ class MelodicRunReport:
     def total_notes(self) -> int:
         """Accepted notes over every melodic stem."""
         return sum(summary.accepted for summary in self.summaries.values())
+
+
+@dataclass(slots=True)
+class RefineRunReport:
+    """What ``stemscribe refine`` produced for one song (M5).
+
+    Keeps both sides of the A/B the plan asks for: ``before`` is what the
+    transcribers alone accepted, ``stats`` what survived M5, split by reason.
+    """
+
+    song: Path
+    out_dir: Path
+    separation: SeparationResult | None = None
+    #: stem name -> all notes of that stem, rejected ones included.
+    notes: dict[str, list[NoteEvent]] = field(default_factory=dict)
+    #: accepted notes per stem before M5, for the "before/after" line.
+    before: dict[str, int] = field(default_factory=dict)
+    #: :func:`stemscribe.velocity.refine_stats` output.
+    stats: dict[str, object] = field(default_factory=dict)
+    midi_paths: dict[str, Path] = field(default_factory=dict)
+    #: stem name -> per-note sidecar with confidence, energy and reasons.
+    notes_json: dict[str, Path] = field(default_factory=dict)
+    #: written ``refine.json`` with the same numbers as :attr:`stats`.
+    stats_path: Path | None = None
+    skipped: dict[str, str] = field(default_factory=dict)
+    failed: dict[str, str] = field(default_factory=dict)
+    models: dict[str, str] = field(default_factory=dict)
+    bpm: float = 120.0
+    elapsed_s: float = 0.0
+    timings: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def accepted(self) -> int:
+        """Accepted notes over every stem after M5."""
+        totals = self.stats.get("total") if self.stats else None
+        return int(totals["accepted"]) if isinstance(totals, dict) else 0
+
+    @property
+    def accepted_before(self) -> int:
+        """Accepted notes over every stem before M5."""
+        return sum(self.before.values())
 
 
 class Pipeline:
@@ -314,14 +360,107 @@ class Pipeline:
             return 120.0
         return bpm if bpm > 0 else 120.0
 
-    def refine(self, notes: list[NoteEvent]) -> list[NoteEvent]:
-        """Resolve duplicates, drop harmonic ghosts, calibrate velocity (M5)."""
-        self._notify("разрешение конфликтов между стемами")
-        notes = resolve_conflicts(notes, self.settings, conflicts=self.settings.conflicts)
-        self._notify("фильтрация гармонических призраков")
-        notes = filter_harmonics(notes, self.settings, conflicts=self.settings.conflicts)
-        self._notify("калибровка velocity по перцентилям песни")
-        return apply_velocity_calibration(notes, self.settings)
+    def refine(
+        self,
+        notes: list[NoteEvent],
+        separation: SeparationResult | None = None,
+        *,
+        stems: dict[str, Path] | None = None,
+    ) -> list[NoteEvent]:
+        """Measure energy, resolve duplicates, drop ghosts, calibrate velocity (M5).
+
+        The stem wavs come from ``separation`` when it is given: without audio
+        there is nothing to measure in the note's band, and the resolver must not
+        invent a winner.  ``stems`` overrides the mapping for callers that keep
+        their own files (the GUI, the tests).
+        """
+        self._notify("M5: energy, дубли, гармоники, velocity, confidence")
+        paths = dict(stems) if stems is not None else (
+            stem_paths(separation) if separation is not None else None
+        )
+        return refine_notes(
+            notes, self.settings, stems=paths, progress=self._progress
+        )
+
+    def refine_to_midi(self, song: Path) -> RefineRunReport:
+        """Full M5 path: stems -> notes -> velocity/conflicts -> per-stem MIDI.
+
+        This is the stage's own deliverable, the way ``stemscribe melodic`` was
+        M4's: every transcribed stem gets ``<stem>.mid`` plus
+        ``<stem>.notes.json`` (confidence, measured energy, reject reason) and
+        ``refine.json`` carries the before/after counts.  The multitrack file and
+        ``meta.json`` stay with M6.
+        """
+        path = self.validate_song(song)
+        started = time.perf_counter()
+        report = RefineRunReport(song=path, out_dir=self.settings.song_dir(path))
+
+        stage_started = time.perf_counter()
+        report.separation = self.separate(path)
+        report.timings["separate"] = time.perf_counter() - stage_started
+
+        stage_started = time.perf_counter()
+        transcription = transcribe_stems(
+            report.separation, self.settings, progress=self._progress
+        )
+        report.timings["transcribe"] = time.perf_counter() - stage_started
+        report.skipped = dict(transcription.skipped)
+        report.failed = dict(transcription.failed)
+        report.models = dict(transcription.models)
+        report.before = transcription.counts()
+
+        stage_started = time.perf_counter()
+        refined = self.refine(list(transcription.notes), report.separation)
+        report.timings["refine"] = time.perf_counter() - stage_started
+        report.stats = refine_stats(refined)
+
+        grouped: dict[str, list[NoteEvent]] = {}
+        for note in refined:
+            grouped.setdefault(note.stem, []).append(note)
+
+        report.bpm = self.cached_bpm(path)
+        for stem, notes in sorted(grouped.items()):
+            report.notes[stem] = notes
+            target = self.settings.midi_dir(path) / f"{stem}.mid"
+            self._notify(f"{stem}: экспорт в MIDI (M5)")
+            if stem in PERCUSSION_STEMS:
+                report.midi_paths[stem] = write_drum_midi(notes, target, bpm=report.bpm)
+            else:
+                report.midi_paths[stem] = write_melodic_midi(
+                    notes, target, bpm=report.bpm, name=stem
+                )
+            report.notes_json[stem] = write_melodic_notes_json(
+                notes,
+                target.with_suffix(".notes.json"),
+                summary=summarize(
+                    notes, stem, register=self.settings.melodic.register_of(stem)
+                ),
+                bpm=report.bpm,
+                model=report.models.get(stem, ""),
+            )
+
+        payload = {
+            "song": path.name,
+            "bpm": round(report.bpm, 3),
+            "notes_before": report.before,
+            "notes_after": report.accepted,
+            **report.stats,
+        }
+        target = self.settings.midi_dir(path) / "refine.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        report.stats_path = target
+
+        report.elapsed_s = time.perf_counter() - started
+        self._notify(
+            f"M5: {report.accepted_before} нот до, {report.accepted} после; "
+            f"без энергии в стеме {report.stats['total']['weak_in_stem']}, "
+            f"дублей {report.stats['total']['duplicate']}, "
+            f"призраков {report.stats['total']['harmonic']}"
+        )
+        return report
 
     def export(self, song: Path, analysis: AnalysisResult, notes: list[NoteEvent]) -> ExportResult:
         """Write MIDI files and ``meta.json`` (M6)."""
@@ -375,7 +514,9 @@ class Pipeline:
                     report.blocked[f"transcribe:{stem}"] = milestone
 
         if report.transcription is not None:
-            refined = stage("refine", lambda: self.refine(report.transcription.notes))
+            refined = stage(
+                "refine", lambda: self.refine(report.transcription.notes, report.separation)
+            )
             if refined is not None:
                 report.transcription.notes = refined
 
