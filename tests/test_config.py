@@ -14,14 +14,17 @@ from stemscribe.config import (
     DEFAULT_STEM_POLICIES,
     DEFAULT_STEMS,
     DRUM_STEMS,
+    PRESET_DESCRIPTIONS,
     HumanizeSettings,
     Settings,
     SplitWeights,
     StemPolicy,
     StemPolicySettings,
     VelocitySettings,
+    preset_block,
     slugify,
 )
+from stemscribe.errors import UsageError
 from stemscribe.export import dumps_meta, meta_payload
 from stemscribe.humanize import SPLIT_FEATURES
 from stemscribe.rhythm import AnalysisResult
@@ -416,3 +419,109 @@ def test_the_settings_tree_validates_every_policy_against_the_flags() -> None:
     settings.stem_policies.overrides = frozenset({"quantize"})  # bypass the constructor
     with pytest.raises(ValueError, match="unknown overridden fields"):
         settings.validate()
+
+
+# --- --preset: full / simple ----------------------------------------------------
+
+
+def test_the_default_preset_is_full_and_leaves_the_base_to_the_table() -> None:
+    """``full`` is the pipeline as it was: the table divides ``other`` by weights."""
+    settings = Settings()
+
+    assert settings.preset == "full"
+    settings.validate()
+    # The global base stays ``off``; it is the table's row of ``other`` that asks for
+    # the weighted split, and nothing pins it.
+    assert settings.humanize.split_basis == "off"
+    assert settings.stem_policies.overrides == frozenset()
+    block = preset_block("full")
+    assert block["name"] == "full"
+    assert block["split_basis"] is None       # nothing pinned: the table decides
+    assert block["splits_stems"] is True
+    assert block["description"]
+
+
+def test_preset_simple_is_the_owner_s_four_track_combination() -> None:
+    """``simple`` = ``--split-basis off`` + the policies on, and nothing else moved."""
+    simple = Settings.from_cli(preset="simple")
+    flag = Settings.from_cli(split_basis="off")
+
+    assert simple.preset == "simple"
+    assert simple.humanize.split_basis == "off"
+    # The preset takes exactly the lock the explicit flag takes (so the table's
+    # ``weights`` of ``other`` cannot come back) and keeps the table itself on.
+    assert simple.stem_policies.enabled is True
+    assert simple.stem_policies.overrides == frozenset({"split_basis"})
+    # Every other knob is untouched: no play_speed, no drop_short, no key_filter.
+    assert simple.humanize.play_speed == "normal"
+    assert simple.humanize.drop_short == "safe"
+    assert simple.humanize.key_filter == "off"
+    assert simple.humanize == flag.humanize
+    simple.validate()
+
+    # The four tracks keep the settings the owner liked in the manual run: other is
+    # still the strict policy (only its base is pinned), guitar soft, bass slow.
+    for stem in ("other", "other.pad", "pad", "guitar", "piano", "bass", "drums"):
+        assert (
+            simple.stem_policies.resolve(stem, simple.humanize).settings
+            == flag.stem_policies.resolve(stem, flag.humanize).settings
+        ), stem
+    other = simple.stem_policies.resolve("other", simple.humanize)
+    assert other.settings.split_basis == "off"
+    assert (other.settings.play_speed, other.settings.drop_short) == (2.0, "strict")
+    assert other.overridden_fields == ("split_basis",)
+    guitar = simple.stem_policies.resolve("guitar", simple.humanize)
+    assert (guitar.settings.play_speed, guitar.settings.key_filter) == ("normal", "safe")
+    drums = simple.stem_policies.resolve("drums", simple.humanize)
+    assert drums.applied is False and drums.settings is simple.humanize
+
+
+def test_only_the_weighted_base_is_a_contradiction_with_simple() -> None:
+    """``--preset simple --split-basis weights`` is refused with a hint, not a shrug."""
+    with pytest.raises(UsageError) as info:
+        Settings.from_cli(preset="simple", split_basis="weights")
+
+    assert "simple" in str(info.value)
+    assert "--split-basis" in info.value.hint
+    assert "--preset full" in info.value.hint
+
+    # The two ways of saying the same thing agree instead of fighting.
+    assert Settings.from_cli(preset="simple", split_basis="off").humanize.split_basis == "off"
+    # And the full preset next to the weighted base is the normal weighted run.
+    weighted = Settings.from_cli(preset="full", split_basis="weights")
+    assert weighted.preset == "full" and weighted.humanize.split_basis == "weights"
+    weighted.validate()
+
+
+def test_the_legacy_duration_base_is_refused_with_simple_too() -> None:
+    """The promise is four tracks: any dividing base contradicts it, old or new."""
+    with pytest.raises(UsageError) as info:
+        Settings.from_cli(preset="simple", split_duration="auto")
+
+    assert "--split-duration" in info.value.hint
+    # With the full preset the legacy base is the owner's business, as before.
+    Settings.from_cli(preset="full", split_duration="200").validate()
+
+
+def test_a_typo_in_the_preset_is_rejected() -> None:
+    with pytest.raises(ValueError, match="preset"):
+        Settings.from_cli(preset="simlpe")
+
+    # A programmatic Settings cannot promise four tracks with a dividing base either.
+    settings = Settings(preset="simple")
+    settings.humanize = HumanizeSettings(split_basis="weights")
+    with pytest.raises(ValueError, match="simple"):
+        settings.validate()
+
+
+def test_the_preset_block_is_written_for_both_modes() -> None:
+    simple = preset_block("simple")
+
+    assert simple == {
+        "name": "simple",
+        "description": PRESET_DESCRIPTIONS["simple"],
+        "split_basis": "off",
+        "splits_stems": False,
+    }
+    assert preset_block("full")["split_basis"] is None
+

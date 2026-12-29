@@ -420,6 +420,45 @@ def test_export_without_meta_json_says_what_to_run(tmp_path: Path) -> None:
     assert "analyze" in info.value.hint
 
 
+def test_meta_json_records_the_preset_of_the_run(tmp_path: Path) -> None:
+    """``--preset`` lands in ``meta.json``: the folder says why it has four tracks."""
+    project = make_project(tmp_path)
+    notes = [note(40, 0.5, 1.2, stem="bass", velocity=104)]
+
+    result = export(project, notes=notes, settings=Settings.from_cli(preset="simple"))
+
+    payload = json.loads(result.meta_path.read_text(encoding="utf-8"))
+    assert payload["preset"]["name"] == "simple"
+    assert payload["preset"]["split_basis"] == "off"
+    assert payload["preset"]["splits_stems"] is False
+    # The analysis half is untouched, as before: the block is an addition.
+    assert payload["tempo"]["bpm"] == pytest.approx(BPM, abs=0.001)
+
+
+def test_meta_json_with_the_full_preset_pins_nothing(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+
+    result = export(
+        project,
+        notes=[note(40, 0.5, 1.2, stem="bass", velocity=104)],
+        settings=Settings(),
+    )
+
+    payload = json.loads(result.meta_path.read_text(encoding="utf-8"))
+    assert payload["preset"]["name"] == "full"
+    assert payload["preset"]["split_basis"] is None
+
+
+def test_a_standalone_export_without_settings_writes_no_preset_block(tmp_path: Path) -> None:
+    """A library call has no run to describe: it adds no block it would have to invent."""
+    project = make_project(tmp_path)
+
+    result = export(project, notes=[note(40, 0.5, 1.2, stem="bass", velocity=104)])
+
+    payload = json.loads(result.meta_path.read_text(encoding="utf-8"))
+    assert "preset" not in payload
+
+
 def test_export_builds_meta_from_analysis_when_sidecar_is_gone(tmp_path: Path) -> None:
     """A deleted sidecar is rebuilt through the analysis payload, not a new schema."""
     project = tmp_path / "song"

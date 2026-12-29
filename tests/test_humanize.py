@@ -24,6 +24,7 @@ from stemscribe.config import (
     HumanizeSettings,
     Settings,
     StemPolicySettings,
+    preset_block,
 )
 from stemscribe.humanize import (
     GM_HIHAT_CYMBAL_NOTES,
@@ -2887,3 +2888,116 @@ def test_stem_policies_cli_flag_defaults_to_on_and_reaches_the_settings() -> Non
     assert Settings.from_cli(stem_policies="off").stem_policies.enabled is False
     with pytest.raises(ValueError, match="stem policies"):
         Settings.from_cli(stem_policies="maybe")
+
+
+# --- --preset: full / simple ----------------------------------------------------
+
+
+def preset_mix() -> list[NoteEvent]:
+    """A four-track mix: a dense ``other`` that the weights would divide, plus the rest.
+
+    ``other`` gets eight long three-voice pads and sixteen short loud single-voice
+    notes — the case :func:`weighted_mix` shows the weighted base splits — and the
+    other three stems one sustained note each, so the track count says which mode ran.
+    """
+    notes = weighted_mix()
+    notes.append(policy_note(64, 0.0, 0.60, stem="guitar"))
+    notes.append(policy_note(48, 0.0, 0.60, stem="bass"))
+    notes.append(policy_note(36, 0.0, 0.04, stem="drums"))
+    return notes
+
+
+def test_the_full_preset_divides_other_and_names_itself() -> None:
+    """The default keeps today's behaviour: the weighted base hands out extra tracks."""
+    notes = preset_mix()
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=Settings())
+
+    assert stats.preset["name"] == "full"
+    assert stats.preset["split_basis"] is None      # the table decides, not the preset
+    assert stats.split["mode"] == "weights"
+    assert stats.split["tracks"]
+    # ``other`` came out as several tracks, at least two of them numbered by name.
+    stems = {item.stem for item in notes}
+    assert len(stems & {"other.pad", "other.chords", "other.lead"}) >= 2
+    assert len(stems) > 4
+    # The summary stays quiet about ``full``: it is not a change.
+    assert "пресет" not in stats.summary_line()
+
+
+def test_the_simple_preset_keeps_four_tracks_and_writes_the_block(tmp_path: Path) -> None:
+    """``simple``: ``other`` one track, the policies still on, four tracks in total."""
+    notes = preset_mix()
+    settings = Settings.from_cli(out=tmp_path, preset="simple")
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+    payload = json.loads(write_stats(stats, tmp_path / "humanize.json").read_text("utf-8"))
+
+    assert payload["preset"] == {
+        "name": "simple",
+        "description": preset_block("simple")["description"],
+        "split_basis": "off",
+        "splits_stems": False,
+    }
+    assert payload["split"]["mode"] == "off"
+    assert payload["split"]["applied"] is False
+    assert {item.stem for item in notes} == {"other", "guitar", "bass", "drums"}
+    # The policies were not switched off with the split: every stem still has its row
+    # and its own knobs, only the base is pinned to ``off``.
+    assert payload["stem_policies"]["enabled"] is True
+    assert payload["stem_policies"]["overridden_fields"] == ["split_basis"]
+    rows = payload["stem_policies"]["stems"]
+    assert rows["other"]["policy"] == "strict"
+    assert rows["other"]["play_speed"] == 2.0
+    assert rows["other"]["drop_short"] == "strict"
+    assert rows["other"]["split_basis"] == "off"
+    assert rows["other"]["overridden_fields"] == ["split_basis"]
+    assert (rows["guitar"]["policy"], rows["guitar"]["key_filter"]) == ("soft", "safe")
+    assert (rows["bass"]["policy"], rows["bass"]["play_speed"]) == ("bass", "slow")
+    assert rows["drums"]["policy"] == "none" and rows["drums"]["applied"] is False
+    assert "пресет simple" in stats.summary_line()
+
+
+def test_the_simple_preset_changes_nothing_but_the_division() -> None:
+    """The two presets agree on every number except the split and the preset block."""
+    notes_full = preset_mix()
+    notes_simple = preset_mix()
+
+    full = humanize(notes_full, bpm=BPM, analysis=analysis(), settings=Settings())
+    simple = humanize(
+        notes_simple,
+        bpm=BPM,
+        analysis=analysis(),
+        settings=Settings.from_cli(preset="simple"),
+    )
+
+    # Nothing a flag would have touched moved: the same play speed, short-note sweep,
+    # key filter and the same per-stem rows.
+    assert simple.thresholds == full.thresholds
+    assert simple.play_speed == full.play_speed
+    assert simple.key_filter == full.key_filter
+    assert simple.drop_short == full.drop_short
+    assert simple.percussion_quantize == full.percussion_quantize
+    for stem in ("bass", "drums", "guitar", "other"):
+        simple_row = dict(simple.stem_policies["stems"][stem])
+        full_row = dict(full.stem_policies["stems"][stem])
+        for field in ("split_basis", "overridden", "overridden_fields"):
+            simple_row.pop(field)
+            full_row.pop(field)
+        assert simple_row == full_row, stem
+    # What did change: the division, and therefore the track count in ``other``.
+    assert full.split["mode"] == "weights" and simple.split["mode"] == "off"
+    assert len({item.stem for item in notes_full}) > len(
+        {item.stem for item in notes_simple}
+    )
+
+
+def test_a_bare_settings_call_has_no_preset_to_name() -> None:
+    stats = humanize(
+        [policy_note(60, 0.0, 0.60, stem="other")], bpm=BPM, settings=HumanizeSettings()
+    )
+
+    assert stats.preset == {}
+    payload = stats.as_dict()
+    assert payload["preset"] == {}
+

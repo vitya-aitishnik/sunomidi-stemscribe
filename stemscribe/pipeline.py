@@ -529,6 +529,7 @@ class Pipeline:
             analysis=analysis,
             markers=markers,
             skipped=skipped,
+            settings=self.settings,
         )
         self._notify(
             f"MIDI: {result.midi_path} ({result.total_notes} нот на "

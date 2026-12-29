@@ -131,6 +131,7 @@ from .config import (
     Settings,
     StemPolicySettings,
     StemResolution,
+    preset_block,
 )
 from .rhythm import KEY_NAMES, AnalysisResult, KeyEstimate
 from .transcription import NoteEvent
@@ -3189,6 +3190,10 @@ class HumanizeStats:
     bpm: float
     thresholds: dict[str, Any] = field(default_factory=dict)
     reference_stem: str | None = None
+    #: the chosen ``--preset`` and what it meant; see
+    #: :func:`stemscribe.config.preset_block`.  Empty for a bare
+    #: :class:`HumanizeSettings` call: a direct call has no preset to name.
+    preset: dict[str, Any] = field(default_factory=dict)
     #: stem -> counters, offsets and role; see :meth:`as_dict`.
     stems: dict[str, dict[str, Any]] = field(default_factory=dict)
     totals: dict[str, Any] = field(default_factory=dict)
@@ -3219,6 +3224,7 @@ class HumanizeStats:
         return {
             "milestone": "M5.5",
             "profile": "amateur+",
+            "preset": self.preset,
             "play_speed": self.play_speed,
             "bpm": round(self.bpm, 3),
             "thresholds": self.thresholds,
@@ -3292,7 +3298,18 @@ class HumanizeStats:
             + self._drop_short_line()
             + self._percussion_line()
             + self._split_line()
+            + self._preset_line()
             + self._stem_policy_line()
+        )
+
+    def _preset_line(self) -> str:
+        """The preset part of the summary: said only when it changed something."""
+        block = self.preset
+        if not block or block.get("name") in (None, "full", ""):
+            return ""
+        return (
+            f"; пресет {block.get('name')}: деление выключено у всех стемов "
+            f"(политики на стем включены)"
         )
 
     def _stem_policy_line(self) -> str:
@@ -3461,6 +3478,12 @@ def humanize(
     effective settings of every stem land in the ``stem_policies`` block of the
     sidecar.  A bare :class:`HumanizeSettings` — a direct call, a test — carries no
     table and runs the whole song with one configuration, exactly as before.
+
+    ``--preset`` is the run's shorthand for a *combination* of those knobs and lands
+    in the ``preset`` block of the sidecar: ``simple`` pins the split base to ``off``
+    for every stem (four tracks, the policies still on), ``full`` leaves the base to
+    the table.  The stage itself never reads the preset: the settings it was handed
+    already carry its effect, and the block only records the name.
     """
     config = _humanize_settings(settings)
     drop_mode = config.drop_short if drop_short is None else drop_short
@@ -3484,6 +3507,10 @@ def humanize(
     )
     stats = HumanizeStats(bpm=thresholds.bpm, thresholds=thresholds.as_dict())
     stats.play_speed = _play_speed_block(thresholds, config)
+    # The chosen preset belongs to the whole run, not to a stem: it is written to the
+    # sidecar before anything else so the folder says why there are four tracks.
+    if isinstance(settings, Settings):
+        stats.preset = preset_block(settings.preset)
     # The stems that never reached this stage.  The empty ones also raise a
     # warning: an expected piano track that is missing is news, a vocal track
     # that was never planned is not.  The warnings are appended after ALIGN's,

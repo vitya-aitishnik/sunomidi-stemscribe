@@ -8,7 +8,15 @@ class StemscribeError(Exception):
 
 
 class UsageError(StemscribeError):
-    """Bad input from the user: missing file, unsupported format, bad flag."""
+    """Bad input from the user: missing file, unsupported format, bad flag.
+
+    Same shape as :class:`SeparationError`: ``hint`` is the actionable second line
+    the CLI prints, e.g. which flag to drop when two of them contradict each other.
+    """
+
+    def __init__(self, message: str, hint: str = "") -> None:
+        self.hint = hint
+        super().__init__(message)
 
 
 class SeparationError(StemscribeError):

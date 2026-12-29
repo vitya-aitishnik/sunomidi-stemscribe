@@ -28,6 +28,7 @@ from .config import (
     DEVICES,
     DROP_SHORT_MODES,
     KEY_FILTER_MODES,
+    PRESET_MODES,
     QUANTIZE_MODES,
     QUANTIZE_PERCUSSION_MODES,
     SEPARATION_MODELS,
@@ -42,6 +43,7 @@ from .errors import (
     SeparationError,
     StemscribeError,
     TranscriptionError,
+    UsageError,
 )
 from .export import ExportResult
 from .melodic import pitch_name
@@ -278,6 +280,20 @@ def build_parser() -> argparse.ArgumentParser:
                      "Несовместим с --split-duration",
             )
             sub.add_argument(
+                "--preset",
+                choices=PRESET_MODES,
+                default=None,
+                help="готовый набор настроек нормализации, чтобы не собирать "
+                     "комбинацию флагов каждый раз: full (по умолчанию) — other "
+                     "делится по весам на chords/lead/pad; simple — четыре дорожки: "
+                     "деление выключено у всех стемов (как --split-basis off), а "
+                     "политики на стем остаются включёнными (other одной дорожкой со "
+                     "строгим профилем, guitar мягко, bass средне, drums без "
+                     "политик). --play-speed, --drop-short и --key-filter пресет не "
+                     "трогает. Несовместим с --split-basis weights и "
+                     "--split-duration",
+            )
+            sub.add_argument(
                 "--stem-policies",
                 choices=STEM_POLICY_MODES,
                 default="on",
@@ -323,6 +339,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         split_duration=getattr(args, "split_duration", None),
         split_basis=getattr(args, "split_basis", None),
         stem_policies=getattr(args, "stem_policies", None),
+        preset=getattr(args, "preset", None),
     )
 
 
@@ -537,6 +554,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         settings = _settings_from_args(args)
         settings.validate()
+    except UsageError as exc:
+        # A combination of flags the run cannot honour (``--preset simple`` next to
+        # ``--split-basis weights``): the message says what contradicts, the hint
+        # says which flag to drop.
+        print(f"{APP_NAME}: {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"Подсказка: {exc.hint}", file=sys.stderr)
+        return EXIT_USAGE
     except ValueError as exc:
         print(f"{APP_NAME}: {exc}", file=sys.stderr)
         return EXIT_USAGE

@@ -22,6 +22,7 @@ from stemscribe.cli import (
     build_parser,
     main,
 )
+from stemscribe.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = ("analyze", "stems", "drums", "midi", "run")
@@ -302,3 +303,58 @@ def test_python_dash_m_run_help_runs() -> None:
     assert result.returncode == EXIT_OK, result.stderr
     for option in ("--out", "--device", "--jobs"):
         assert option in result.stdout
+
+
+def test_preset_flag_is_parsed_and_defaults_to_full() -> None:
+    """``--preset`` names a combination; unset means ``full`` (today's behaviour)."""
+    parser = build_parser()
+
+    assert parser.parse_args(["run", "song.mp3"]).preset is None
+    assert parser.parse_args(["midi", "song.mp3"]).preset is None
+    simple = parser.parse_args(["run", "song.mp3", "--preset", "simple"])
+    full = parser.parse_args(["midi", "song.mp3", "--preset", "full"])
+    assert simple.preset == "simple"
+    assert full.preset == "full"
+
+    assert Settings.from_cli(preset=None).preset == "full"
+    assert Settings.from_cli(preset=simple.preset).preset == "simple"
+    assert Settings.from_cli(preset=full.preset).preset == "full"
+
+
+def test_preset_flag_is_in_the_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["run", "--help"])
+
+    out = capsys.readouterr().out
+    assert "--preset" in out
+    assert "full" in out and "simple" in out
+    assert "four-track" in out or "четыре дорожки" in out
+
+
+def test_simple_preset_with_the_weighted_base_is_a_usage_error_with_a_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The contradiction is refused before a single model is loaded."""
+    song = fake_wav(tmp_path)
+
+    code = main(
+        ["run", str(song), "--preset", "simple", "--split-basis", "weights"]
+    )
+
+    assert code == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "simple" in err
+    assert "Подсказка" in err
+    assert "--preset full" in err
+
+
+def test_a_typo_in_preset_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    song = fake_wav(tmp_path)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["run", str(song), "--preset", "simlpe"])
+
+    assert exit_info.value.code == EXIT_USAGE
+    assert "invalid choice" in capsys.readouterr().err

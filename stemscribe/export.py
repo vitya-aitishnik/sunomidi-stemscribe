@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from .config import APP_NAME, APP_VERSION, MIDI_TICKS_PER_BEAT, slugify
+from .config import APP_NAME, APP_VERSION, MIDI_TICKS_PER_BEAT, preset_block, slugify
 from .errors import ExportError
 from .rhythm import AnalysisResult, RhythmResult, analysis_payload
 from .transcription import NoteEvent
@@ -270,6 +270,7 @@ def export(
     markers: bool = False,
     per_stem: bool = True,
     skipped: Mapping[str, Any] | None = None,
+    settings: Any = None,
 ) -> ExportResult:
     """Collect every available stem into one multitrack MIDI file.
 
@@ -298,6 +299,11 @@ def export(
         (:meth:`stemscribe.transcription.TranscriptionResult.skipped_payload`).
         Written into ``meta.json`` so a track missing from the file has its
         reason next to the tracks that are in it.
+    settings:
+        The :class:`~stemscribe.config.Settings` of the run.  Only the chosen
+        ``--preset`` is written from it, into the ``preset`` block of ``meta.json``:
+        the sidecar then answers "why four tracks here and seven there" without the
+        command line.  ``None`` (a standalone export) adds no block.
 
     Returns
     -------
@@ -367,6 +373,12 @@ def export(
     midi_files.append(target)
 
     payload = dict(payload)
+    # The preset the run was made with: the answer to "why four tracks here and
+    # seven there" stays in the folder after the command line is gone.
+    if settings is not None:
+        payload["preset"] = preset_block(
+            getattr(settings, "preset", None) or "full"
+        )
     # A stem with no track must not vanish without a trace: the sidecar says
     # which stems were left out and why (empty source, or vocals by design).
     if skipped:
@@ -618,6 +630,8 @@ def meta_payload(
     function only adds the note summary the export stage reports.
     """
     payload = _base_payload(analysis, song=Path(song))
+    if settings is not None:
+        payload["preset"] = preset_block(getattr(settings, "preset", None) or "full")
     accepted = [note for note in notes if not note.rejected]
     rejected = [note for note in notes if note.rejected]
     payload["notes"] = {

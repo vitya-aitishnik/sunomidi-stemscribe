@@ -13,6 +13,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
 
+from .errors import UsageError
+
 APP_NAME: Final[str] = "stemscribe"
 APP_VERSION: Final[str] = "0.1.0"
 
@@ -102,6 +104,32 @@ SPLIT_BASIS_MODES: Final[tuple[str, ...]] = ("off", "weights")
 #: ``off`` runs every stem with the one global :class:`HumanizeSettings`, which is
 #: what the stage did before the table existed.
 STEM_POLICY_MODES: Final[tuple[str, ...]] = ("on", "off")
+
+#: Named values of ``--preset`` — a shorthand for a *combination* of the cleanup
+#: flags, so the owner does not have to build it out of three options every time.
+#:
+#: ``full`` is the pipeline as it was before the preset existed: the per-stem table
+#: divides a dense melodic stem by the weighted model, so ``other`` comes out as
+#: ``other.chords``/``other.lead``/``other.pad``.
+#:
+#: ``simple`` is the four-track mode the owner chose by ear: *no* stem is divided
+#: (``--split-basis off`` for every stem, pinned against the table), while the
+#: per-stem policies of the clean-up stay on — ``other`` stays one track and keeps
+#: its strict profile, ``guitar`` its soft one, ``bass`` its mid-strict one and the
+#: kit keeps no policy at all.  Nothing else changes: ``play_speed``, ``drop_short``,
+#: ``key_filter`` and the quantization stay exactly as the flags and the table say.
+PRESET_MODES: Final[tuple[str, ...]] = ("full", "simple")
+
+#: The preset a run gets when the owner did not name one.
+DEFAULT_PRESET: Final[str] = "full"
+
+#: One line per preset, written into the sidecars next to the chosen name, so a
+#: folder left on disk explains itself without the README.
+PRESET_DESCRIPTIONS: Final[dict[str, str]] = {
+    "full": "other делится по весам на chords/lead/pad; политики на стем включены",
+    "simple": "other одной дорожкой: деление выключено у всех стемов; "
+              "политики на стем включены (four-track)",
+}
 
 #: The four knobs a stem policy may set.  Every other field of
 #: :class:`HumanizeSettings` stays global: a policy describes an *instrument*, and
@@ -1251,6 +1279,34 @@ def stem_policies_enabled(value: bool | str) -> bool:
     return text == "on"
 
 
+def preset_mode(value: str) -> str:
+    """The canonical name of ``--preset``; a typo is a :class:`ValueError`."""
+    text = str(value).strip().lower()
+    if text not in PRESET_MODES:
+        expected = ", ".join(PRESET_MODES)
+        raise ValueError(f"preset must be one of {expected}, got {value!r}")
+    return text
+
+
+def preset_block(preset: str) -> dict[str, Any]:
+    """The ``preset`` block of ``humanize.json`` and ``meta.json``.
+
+    The owner asked for the chosen preset to be *written down*, not only heard in
+    the track count: a folder keeps the answer to "why are there four tracks here
+    and seven there" long after the command line is gone.  ``split_basis`` is what
+    the preset pins for every stem (``off`` for ``simple``) and ``None`` when the
+    preset leaves the base to the per-stem table, as ``full`` does.
+    """
+    name = preset_mode(preset)
+    simple = name == "simple"
+    return {
+        "name": name,
+        "description": PRESET_DESCRIPTIONS.get(name, ""),
+        "split_basis": "off" if simple else None,
+        "splits_stems": not simple,
+    }
+
+
 @dataclass(slots=True, frozen=True)
 class StemResolution:
     """What one stem ends up running with — the ``stem_policies`` row of a stem.
@@ -1381,6 +1437,11 @@ class Settings:
     humanize: HumanizeSettings = field(default_factory=HumanizeSettings)
     #: per-stem policies of the notation cleanup (``--stem-policies``, on by default).
     stem_policies: StemPolicySettings = field(default_factory=StemPolicySettings)
+    #: ``--preset``: ``full`` (the default) divides a dense melodic stem by the
+    #: weighted model, ``simple`` runs the four-track mode — no stem is divided and
+    #: the per-stem policies stay on (see :data:`PRESET_MODES`).  The preset only
+    #: touches the split base; every other knob is the flag's or the table's.
+    preset: str = DEFAULT_PRESET
 
     #: root folder for results; each song gets ``<out>/<song-slug>/``.
     out_dir: Path = field(default_factory=lambda: Path("out"))
@@ -1415,6 +1476,17 @@ class Settings:
             raise ValueError(f"sample_rate must be positive, got {self.sample_rate}")
         if self.segment is not None and self.segment <= 0:
             raise ValueError(f"segment must be positive or None, got {self.segment}")
+        if self.preset not in PRESET_MODES:
+            expected = ", ".join(PRESET_MODES)
+            raise ValueError(f"unknown preset {self.preset!r}; expected one of {expected}")
+        if self.preset == "simple" and self.humanize.split_basis != "off":
+            # ``simple`` promises four tracks: a base other than ``off`` would divide
+            # a stem and break that promise.  The flag conflict is caught earlier, in
+            # from_cli (with a hint); this is the guard for a programmatic Settings.
+            raise ValueError(
+                "preset 'simple' never divides a stem: split_basis must be 'off', "
+                f"got {self.humanize.split_basis!r}"
+            )
         if self.humanize.quantize not in QUANTIZE_MODES:
             expected = ", ".join(QUANTIZE_MODES)
             raise ValueError(
@@ -1489,12 +1561,20 @@ class Settings:
                  play_speed: str | float | None = None,
                  split_duration: str | float | None = None,
                  split_basis: str | None = None,
-                 stem_policies: str | None = None) -> Settings:
+                 stem_policies: str | None = None,
+                 preset: str | None = None) -> Settings:
         """Build settings from already-parsed command line options.
 
         A cleanup flag that was typed locks its field against the per-stem policies
         (``--play-speed`` stays the profile of every stem, whatever the table says),
         and the sidecar says which fields a flag took away from a policy.
+
+        ``--preset simple`` is the owner's shorthand for a *combination*: it pins the
+        split base to ``off`` for every stem — the same lock ``--split-basis off``
+        takes, so the table's ``weights`` of ``other`` cannot come back — and leaves
+        ``play_speed``, ``drop_short``, ``key_filter`` and the rest untouched.  Asking
+        for the weighted base in the same command is a contradiction, not a
+        preference, so it is refused with a hint instead of quietly winning either way.
         """
         settings = cls()
         if out is not None:
@@ -1511,6 +1591,7 @@ class Settings:
             settings.humanize = replace(
                 settings.humanize, quantize_percussion=quantize_percussion
             )
+        mode = DEFAULT_PRESET if preset is None else preset_mode(preset)
         locked: list[str] = []
         if key_filter is not None:
             settings.humanize = replace(settings.humanize, key_filter=key_filter)
@@ -1526,6 +1607,33 @@ class Settings:
         if split_basis is not None:
             settings.humanize = replace(settings.humanize, split_basis=split_basis)
             locked.append("split_basis")
+        if mode == "simple":
+            if settings.humanize.split_basis != "off":
+                raise UsageError(
+                    "пресет simple не делит ни один стем, а --split-basis "
+                    f"{settings.humanize.split_basis} просит деления",
+                    hint=(
+                        "уберите --split-basis weights: simple уже выключает деление "
+                        "у всех стемов; или возьмите --preset full, если other нужно "
+                        "делить на chords/lead/pad"
+                    ),
+                )
+            if str(settings.humanize.split_duration).strip().lower() != "off":
+                # The legacy duration base divides too, so it breaks the same promise.
+                raise UsageError(
+                    "пресет simple не делит ни один стем, а --split-duration "
+                    f"{settings.humanize.split_duration} просит деления по длине",
+                    hint=(
+                        "уберите --split-duration: simple уже выключает деление у "
+                        "всех стемов; деление по длине осталось для совместимости и "
+                        "работает только с --preset full"
+                    ),
+                )
+            # The preset pins the base for every stem against the table: the same
+            # lock the explicit ``--split-basis off`` takes, so that ``other`` keeps
+            # its strict profile but stays one track.
+            locked.append("split_basis")
+        settings.preset = mode
         if stem_policies is not None:
             settings.stem_policies = replace(
                 settings.stem_policies, enabled=stem_policies_enabled(stem_policies)
