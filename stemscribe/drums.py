@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from .config import DrumSettings, Settings, VelocitySettings
+from .config import MIDI_TICKS_PER_BEAT, DrumSettings, Settings, VelocitySettings
 from .errors import TranscriptionError
 from .separation import Stem
 from .transcription import NoteEvent
@@ -410,7 +410,10 @@ def write_drum_midi(
     skipped, so the M5 resolver can hand its output straight in.
     """
     pretty_midi = _pretty_midi()
-    midi = pretty_midi.PrettyMIDI(initial_tempo=float(bpm) if bpm > 0 else 120.0)
+    midi = pretty_midi.PrettyMIDI(
+        resolution=MIDI_TICKS_PER_BEAT,
+        initial_tempo=float(bpm) if bpm > 0 else 120.0,
+    )
     instrument = pretty_midi.Instrument(program=0, is_drum=True, name="drums")
     for note in notes:
         if note.rejected:

@@ -18,9 +18,9 @@ from pathlib import Path
 import pytest
 
 from stemscribe import rhythm, separation
-from stemscribe.cli import EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_RUNTIME, main
+from stemscribe.cli import EXIT_OK, EXIT_RUNTIME, main
 from stemscribe.config import Settings
-from stemscribe.errors import AnalysisError, UsageError
+from stemscribe.errors import AnalysisError, ExportError, UsageError
 from stemscribe.pipeline import Pipeline
 
 BEAT_PERIOD = 0.68
@@ -480,10 +480,10 @@ def test_cli_analyze_reports_an_analysis_error(fake_tracker, song: Path, tmp_pat
     assert "pip install -e .[analysis]" in err
 
 
-def test_run_no_longer_blocks_the_velocity_stage(fake_tracker, song: Path,
-                                                 tmp_path: Path,
-                                                 monkeypatch: pytest.MonkeyPatch) -> None:
-    """Analysis, drums, melodic and velocity are real now; export is the last stub."""
+def test_run_without_stems_stops_with_a_clear_export_error(
+    fake_tracker, song: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Analysis and velocity are real now; with no stem there is no MIDI to write."""
     fake_tracker(*_grid())
     pipeline = Pipeline(Settings(out_dir=tmp_path / "out"))
     monkeypatch.setattr(
@@ -491,17 +491,11 @@ def test_run_no_longer_blocks_the_velocity_stage(fake_tracker, song: Path,
         lambda self, path: separation.SeparationResult(song=path, model="htdemucs"),
     )
 
-    report = pipeline.run(song)
-
-    assert report.analysis is not None
-    assert report.transcription is not None
-    assert "analyze" not in report.blocked and "transcribe" not in report.blocked
-    assert report.blocked == {"export": "M6"}
-    assert report.timings["analyze"] >= 0.0
-    assert report.timings["refine"] >= 0.0
+    with pytest.raises(ExportError, match="нечего экспортировать"):
+        pipeline.run(song)
 
 
-def test_cli_run_exits_with_not_implemented_for_the_next_stub(
+def test_cli_run_reports_the_missing_midi_input(
     fake_tracker, song: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -514,8 +508,6 @@ def test_cli_run_exits_with_not_implemented_for_the_next_stub(
     code = main(["run", str(song), "--out", str(tmp_path / "out")])
 
     captured = capsys.readouterr()
-    assert code == EXIT_NOT_IMPLEMENTED
-    assert "BPM: 88.24" in captured.out
-    assert "meta.json (анализ):" in captured.out
-    assert "export (M6)" in captured.err
-    assert "refine (M5)" not in captured.err
+    assert code == EXIT_RUNTIME
+    assert "ошибка экспорта" in captured.err
+    assert "Подсказка" in captured.err

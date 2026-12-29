@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from .config import MelodicSettings, Settings, VelocitySettings
+from .config import MIDI_TICKS_PER_BEAT, MelodicSettings, Settings, VelocitySettings
 from .errors import TranscriptionError
 from .export import GM_PROGRAMS
 from .separation import Stem
@@ -448,7 +448,10 @@ def write_melodic_midi(
     a flagged note is one the owner should look at, not one to hide.
     """
     pretty_midi = _pretty_midi()
-    midi = pretty_midi.PrettyMIDI(initial_tempo=float(bpm) if bpm > 0 else 120.0)
+    midi = pretty_midi.PrettyMIDI(
+        resolution=MIDI_TICKS_PER_BEAT,
+        initial_tempo=float(bpm) if bpm > 0 else 120.0,
+    )
     instrument = pretty_midi.Instrument(
         program=GM_PROGRAMS.get(name, 0) if program is None else int(program),
         is_drum=False,

@@ -1,0 +1,531 @@
+"""Tests for M6 — one multitrack MIDI per song.
+
+No model runs here.  Every test builds its notes by hand and reads the written
+file back twice: with ``pretty_midi`` for the musical content (tracks, notes,
+tempo, metre, velocity) and with ``mido`` for what pretty_midi does not expose
+on read — the MIDI channel and the ``program_change`` of each track.  The
+channel layout is a promise of M6 ("drums on 10, bass on 1 with program 33"), so
+it is checked on the wire, not through a wrapper.
+
+``meta.json`` is built by the same :func:`stemscribe.rhythm.analysis_payload` the
+analysis stage uses, which is the point of the stage: M6 extends that payload
+and never invents a second schema.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from stemscribe import pipeline as pipeline_module
+from stemscribe.cli import EXIT_OK, EXIT_RUNTIME, main
+from stemscribe.config import Settings
+from stemscribe.drums import write_drum_midi
+from stemscribe.errors import ExportError
+from stemscribe.export import (
+    DRUM_CHANNEL,
+    GM_PROGRAMS,
+    export,
+    free_channels,
+    ordered_stems,
+)
+from stemscribe.melodic import write_melodic_midi
+from stemscribe.pipeline import Pipeline
+from stemscribe.rhythm import AnalysisResult, RhythmResult, analysis_payload
+from stemscribe.separation import SeparationResult, Stem
+from stemscribe.transcription import NoteEvent, TranscriptionResult
+
+BPM = 88.24
+BEAT = 60.0 / BPM
+
+
+def _mido():
+    """Import mido on demand: the CLI test forbids heavy imports at module load."""
+    import mido  # noqa: PLC0415
+
+    return mido
+
+
+def _pretty_midi():
+    """Import pretty_midi on demand, for the same reason as :func:`_mido`."""
+    import pretty_midi  # noqa: PLC0415
+
+    return pretty_midi
+
+
+# --- fixtures and helpers ------------------------------------------------------
+
+
+def note(
+    pitch: int,
+    start: float,
+    end: float,
+    *,
+    stem: str = "bass",
+    velocity: int = 90,
+    rejected: bool = False,
+) -> NoteEvent:
+    """One note event with the defaults every test starts from."""
+    return NoteEvent(
+        pitch=pitch,
+        start=start,
+        end=end,
+        velocity=velocity,
+        stem=stem,
+        rejected=rejected,
+        reject_reason="duplicate:bass" if rejected else "",
+    )
+
+
+def make_project(
+    tmp_path: Path,
+    *,
+    bpm: float = BPM,
+    meter: int = 4,
+    beats: int = 16,
+    downbeats: int = 4,
+) -> Path:
+    """A song folder with the ``meta.json`` the analysis stage would have written."""
+    project = tmp_path / "song"
+    project.mkdir(parents=True, exist_ok=True)
+    grid = [round(0.34 + index * BEAT, 6) for index in range(beats)]
+    result = RhythmResult(
+        bpm=bpm,
+        meter=meter,
+        beats=grid,
+        downbeats=grid[::4][:downbeats],
+        key_root="C",
+        key_mode="major",
+        key_confidence=0.86,
+        duration=163.2,
+        meter_confidence=1.0,
+    )
+    payload = analysis_payload(
+        result,
+        song=Path("sample.mp3"),
+        sha256="e4df64374bdd20aff31abcc9b38bc49a1c04d87462289c9321401631efc73851",
+        size=3_473_283,
+        device="cpu",
+        elapsed_s=47.0,
+    )
+    (project / "meta.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return project
+
+
+def read_tracks(path: Path) -> dict[str, tuple[int, int, bool, list[tuple[int, int]]]]:
+    """Track name -> (channel, program, is_drum, [(pitch, velocity)]), from the file."""
+    file = _mido().MidiFile(str(path))
+    tracks: dict[str, tuple[int, int, bool, list[tuple[int, int]]]] = {}
+    for track in file.tracks:
+        names = [message.name for message in track if message.type == "track_name"]
+        if not names:
+            continue
+        channel = next(
+            (message.channel for message in track if message.type == "program_change"), None
+        )
+        program = next(
+            (message.program for message in track if message.type == "program_change"), None
+        )
+        notes = [
+            (message.note, message.velocity)
+            for message in track
+            if message.type == "note_on" and message.velocity > 0
+        ]
+        tracks[names[0]] = (
+            int(channel) if channel is not None else -1,
+            int(program) if program is not None else -1,
+            channel == DRUM_CHANNEL,
+            notes,
+        )
+    return tracks
+
+
+def markers(path: Path) -> list[str]:
+    """Marker texts of the conductor track, in file order."""
+    file = _mido().MidiFile(str(path))
+    return [
+        message.text for message in file.tracks[0] if message.type == "marker"
+    ]
+
+
+# --- the multitrack file -------------------------------------------------------
+
+
+def test_export_builds_one_track_per_stem(tmp_path: Path) -> None:
+    """Drums on 10, bass on 1 with program 33, the rest on free channels."""
+    project = make_project(tmp_path)
+    notes = [
+        note(40, 0.5, 1.2, stem="bass", velocity=101),
+        note(67, 0.5, 1.0, stem="other", velocity=88),
+        note(72, 0.5, 1.0, stem="other", velocity=64),
+        note(36, 0.34, 0.44, stem="drums", velocity=118),
+    ]
+
+    result = export(project, notes=notes)
+
+    assert result.midi_path == project / "midi" / "sample.mid"
+    assert result.midi_path.is_file() and result.size == result.midi_path.stat().st_size
+    assert result.note_counts == {"bass": 1, "other": 2, "drums": 1}
+    assert result.total_notes == 4
+
+    tracks = read_tracks(result.midi_path)
+    assert list(tracks) == ["bass", "other", "drums"]
+    assert tracks["bass"][0] == 0 and tracks["bass"][1] == 33
+    assert tracks["other"][0] == 1 and tracks["other"][1] == GM_PROGRAMS["other"]
+    assert tracks["drums"][0] == DRUM_CHANNEL and tracks["drums"][2] is True
+    # Velocity and pitch are copied, not recomputed.
+    assert tracks["bass"][3] == [(40, 101)]
+    assert tracks["other"][3] == [(67, 88), (72, 64)]
+    assert tracks["drums"][3] == [(36, 118)]
+
+    info = {track.name: track for track in result.tracks}
+    assert (info["bass"].channel, info["bass"].program) == (1, 33)
+    assert info["drums"].channel == 10
+    assert info["other"].velocity_median == 88
+
+
+def test_export_writes_tempo_and_time_signature(tmp_path: Path) -> None:
+    """Tempo and metre come from the analysis, not from a 120 BPM default."""
+    project = make_project(tmp_path, bpm=BPM, meter=3)
+    result = export(project, notes=[note(40, 0.2, 0.8)])
+
+    midi = _pretty_midi().PrettyMIDI(str(result.midi_path))
+    tempi = midi.get_tempo_changes()[1]
+    assert len(tempi) == 1 and tempi[0] == pytest.approx(BPM, abs=0.01)
+    assert [(ts.numerator, ts.denominator) for ts in midi.time_signature_changes] == [(3, 4)]
+    assert result.time_signature == (3, 4)
+    assert midi.resolution == 480  # MIDI_TICKS_PER_BEAT, so bar markers land exactly
+
+
+def test_export_keeps_note_durations(tmp_path: Path) -> None:
+    """A note keeps the start and end the transcriber reported (seconds)."""
+    project = make_project(tmp_path)
+    export(project, notes=[note(52, 1.25, 2.75)])
+
+    midi = _pretty_midi().PrettyMIDI(str(project / "midi" / "sample.mid"))
+    written = midi.instruments[0].notes[0]
+    assert written.start == pytest.approx(1.25, abs=1e-3)
+    assert written.end == pytest.approx(2.75, abs=1e-3)
+
+
+def test_export_gives_bass_the_first_channel(tmp_path: Path) -> None:
+    """Track order follows the plan: bass first, others next, drums last."""
+    project = make_project(tmp_path)
+    notes = [
+        note(60, 0.0, 0.2, stem="other"),
+        note(60, 0.0, 0.2, stem="piano"),
+        note(60, 0.0, 0.2, stem="lead"),
+        note(40, 0.0, 0.2, stem="bass"),
+        note(36, 0.0, 0.1, stem="drums"),
+    ]
+
+    result = export(project, notes=notes)
+
+    channels = {track.name: track.channel for track in result.tracks}
+    assert channels == {"bass": 1, "other": 2, "piano": 3, "lead": 4, "drums": 10}
+    programs = {track.name: track.program for track in result.tracks}
+    assert programs == {"bass": 33, "other": 25, "piano": 0, "lead": 81, "drums": 0}
+    assert ordered_stems(["drums", "other", "bass"]) == ["bass", "other", "drums"]
+    assert free_channels(2) == [0, 1] and DRUM_CHANNEL not in free_channels(20)
+
+
+def test_export_skips_rejected_notes(tmp_path: Path) -> None:
+    """M5 dropped notes stay out of the file; the reasons live in the sidecar."""
+    project = make_project(tmp_path)
+    notes = [
+        note(40, 0.0, 0.5, velocity=100),
+        note(40, 0.0, 0.5, stem="other", velocity=80, rejected=True),
+    ]
+
+    result = export(project, notes=notes)
+
+    assert result.note_counts == {"bass": 1}
+    assert read_tracks(result.midi_path)["bass"][3] == [(40, 100)]
+
+
+# --- markers -------------------------------------------------------------------
+
+
+def test_markers_are_off_by_default(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+
+    result = export(project, notes=[note(40, 0.0, 0.5)])
+
+    assert result.markers == 0
+    assert markers(result.midi_path) == []
+
+
+def test_markers_write_one_per_bar_when_asked(tmp_path: Path) -> None:
+    """One marker on the first beat of every bar, numbered from 1."""
+    project = make_project(tmp_path, downbeats=4)
+
+    result = export(project, notes=[note(40, 0.0, 0.5)], markers=True)
+
+    assert result.markers == 4
+    assert markers(result.midi_path) == ["1", "2", "3", "4"]
+    # The music is untouched by the marker pass.
+    assert read_tracks(result.midi_path)["bass"][3] == [(40, 90)]
+
+
+# --- meta.json -----------------------------------------------------------------
+
+
+def test_export_extends_meta_json_without_replacing_it(tmp_path: Path) -> None:
+    """The analysis payload keeps its shape; only the ``export`` block is added."""
+    project = make_project(tmp_path)
+    before = json.loads((project / "meta.json").read_text(encoding="utf-8"))
+
+    export(project, notes=[note(40, 0.0, 0.5), note(67, 0.0, 0.5, stem="other")])
+
+    after = json.loads((project / "meta.json").read_text(encoding="utf-8"))
+    for key in ("app", "source", "tempo", "key", "analysis"):
+        assert after[key] == before[key], key
+    assert after["export"]["midi"] == "midi/sample.mid"
+    assert after["export"]["notes"] == {"total": 2, "by_stem": {"bass": 1, "other": 1}}
+    assert [track["name"] for track in after["export"]["tracks"]] == ["bass", "other"]
+    assert after["export"]["tracks"][0]["channel"] == 1
+    assert after["export"]["bytes"] > 0
+
+
+def test_export_without_meta_json_says_what_to_run(tmp_path: Path) -> None:
+    project = tmp_path / "song"
+    project.mkdir()
+
+    with pytest.raises(ExportError) as info:
+        export(project, notes=[note(40, 0.0, 0.5)])
+
+    assert "meta.json" in str(info.value)
+    assert "analyze" in info.value.hint
+
+
+def test_export_builds_meta_from_analysis_when_sidecar_is_gone(tmp_path: Path) -> None:
+    """A deleted sidecar is rebuilt through the analysis payload, not a new schema."""
+    project = tmp_path / "song"
+    project.mkdir()
+    analysis = AnalysisResult(
+        bpm=100.0,
+        beats=(0.1, 0.7, 1.3, 1.9),
+        downbeats=(0.1,),
+        time_signature=(3, 4),
+        duration=4.0,
+    )
+
+    result = export(project, notes=[note(40, 0.0, 0.5)], analysis=analysis)
+
+    payload = json.loads((project / "meta.json").read_text(encoding="utf-8"))
+    assert payload["tempo"]["bpm"] == 100.0
+    assert payload["tempo"]["time_signature"] == [3, 4]
+    assert payload["source"]["file"] == "song"
+    assert payload["export"]["midi"] == "midi/song.mid"
+    assert result.time_signature == (3, 4)
+
+
+# --- per-stem files ------------------------------------------------------------
+
+
+def test_export_keeps_a_midi_file_per_stem(tmp_path: Path) -> None:
+    """The multitrack is added next to the per-stem files, which keep working."""
+    project = make_project(tmp_path)
+
+    result = export(
+        project,
+        notes=[
+            note(40, 0.0, 0.5, velocity=100),
+            note(67, 0.0, 0.5, stem="other", velocity=70),
+            note(36, 0.0, 0.1, stem="drums", velocity=110),
+        ],
+    )
+
+    written = {path.name for path in result.midi_files}
+    assert written == {"bass.mid", "other.mid", "drums.mid", "sample.mid"}
+    for name in ("bass.mid", "other.mid", "drums.mid"):
+        assert (project / "midi" / name).is_file(), name
+    drums = _pretty_midi().PrettyMIDI(str(project / "midi" / "drums.mid"))
+    assert drums.instruments[0].is_drum is True
+    bass = _pretty_midi().PrettyMIDI(str(project / "midi" / "bass.mid"))
+    assert bass.instruments[0].program == 33
+
+
+def test_export_reads_back_the_per_stem_files(tmp_path: Path) -> None:
+    """Without notes in memory the export merges the files already on disk."""
+    project = make_project(tmp_path)
+    midi_dir = project / "midi"
+    midi_dir.mkdir(parents=True)
+    write_melodic_midi(
+        [note(40, 0.0, 0.5, velocity=97), note(45, 0.6, 1.0, velocity=71)],
+        midi_dir / "bass.mid",
+        bpm=BPM,
+        name="bass",
+    )
+    write_drum_midi(
+        [note(38, 0.34, 0.44, stem="drums", velocity=120)],
+        midi_dir / "drums.mid",
+        bpm=BPM,
+    )
+    bass_before = (midi_dir / "bass.mid").read_bytes()
+
+    result = export(project)
+
+    assert result.note_counts == {"bass": 2, "drums": 1}
+    assert (midi_dir / "bass.mid").read_bytes() == bass_before  # left untouched
+    tracks = read_tracks(result.midi_path)
+    assert tracks["bass"][3] == [(40, 97), (45, 71)]
+    assert tracks["drums"][3] == [(38, 120)]
+    assert tracks["drums"][2] is True
+
+
+def test_second_export_does_not_fold_in_the_previous_multitrack(tmp_path: Path) -> None:
+    """Re-exporting reads the per-stem files and never its own previous output."""
+    project = make_project(tmp_path)
+    notes = [note(40, 0.0, 0.5), note(67, 0.0, 0.5, stem="other")]
+    first = export(project, notes=notes)
+
+    second = export(project)  # reads the per-stem files, not the multitrack
+
+    assert second.midi_path == first.midi_path
+    assert second.note_counts == {"bass": 1, "other": 1}
+    assert [track.name for track in second.tracks] == ["bass", "other"]
+    assert len(list((project / "midi").glob("*.mid"))) == 3
+
+
+def test_export_overwrites_on_repeat(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+    export(project, notes=[note(40, 0.0, 0.5)])
+
+    result = export(project, notes=[note(40, 0.0, 0.5), note(43, 0.6, 1.0), note(45, 1.1, 1.5)])
+
+    assert result.note_counts == {"bass": 3}
+    assert read_tracks(result.midi_path)["bass"][3] == [(40, 90), (43, 90), (45, 90)]
+    assert [track.name for track in result.tracks] == ["bass"]
+
+
+# --- errors --------------------------------------------------------------------
+
+
+def test_empty_stem_set_is_a_clear_error(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+
+    with pytest.raises(ExportError) as info:
+        export(project, notes=[])
+
+    assert "нечего экспортировать" in str(info.value)
+    assert "refine" in info.value.hint
+    assert not (project / "midi" / "sample.mid").exists()
+
+
+def test_missing_project_folder_is_a_clear_error(tmp_path: Path) -> None:
+    with pytest.raises(ExportError, match="каталог проекта не найден"):
+        export(tmp_path / "nope", notes=[note(40, 0.0, 0.5)])
+
+
+# --- pipeline and CLI ----------------------------------------------------------
+
+
+def _fake_pipeline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pipeline:
+    """A pipeline whose heavy stages are replaced but whose export is real."""
+    settings = Settings(out_dir=tmp_path / "out")
+    notes = [
+        note(40, 0.5, 1.2, stem="bass", velocity=104),
+        note(67, 0.5, 1.0, stem="other", velocity=72),
+        note(36, 0.34, 0.44, stem="drums", velocity=118),
+    ]
+    stems = SeparationResult(
+        song=tmp_path / "sample.mp3",
+        stems=[Stem(name="bass", path=tmp_path / "bass.wav"),
+               Stem(name="drums", path=tmp_path / "drums.wav")],
+        model="htdemucs",
+    )
+    monkeypatch.setattr(pipeline_module, "estimate_rhythm", lambda *a, **k: AnalysisResult(
+        bpm=BPM, beats=tuple(0.34 + index * BEAT for index in range(16)),
+        downbeats=(0.34, 3.06), time_signature=(4, 4), duration=163.2,
+    ))
+    monkeypatch.setattr(pipeline_module, "separate_stems", lambda *a, **k: stems)
+    monkeypatch.setattr(
+        pipeline_module,
+        "transcribe_stems",
+        lambda *a, **k: TranscriptionResult(notes=notes, models={"bass": "basic-pitch"}),
+    )
+    monkeypatch.setattr(pipeline_module, "refine_notes", lambda notes, *a, **k: list(notes))
+    return Pipeline(settings)
+
+
+@pytest.fixture()
+def song(tmp_path: Path) -> Path:
+    """A file the pipeline accepts as input; nothing decodes it here."""
+    path = tmp_path / "sample.mp3"
+    path.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")
+    return path
+
+
+def test_pipeline_run_exports_the_multitrack(
+    tmp_path: Path, song: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = _fake_pipeline(monkeypatch, tmp_path)
+
+    report = pipeline.run(song)
+
+    assert report.ready is True and report.blocked == {}
+    assert report.exported is not None
+    midi_path = report.exported.midi_path
+    assert midi_path is not None and midi_path.is_file()
+    assert midi_path.name == "sample.mid"
+    assert read_tracks(midi_path)["drums"][0] == DRUM_CHANNEL
+    payload = json.loads((tmp_path / "out" / "sample" / "meta.json").read_text(encoding="utf-8"))
+    assert payload["export"]["notes"]["by_stem"] == {"bass": 1, "other": 1, "drums": 1}
+    assert payload["tempo"]["bpm"] == pytest.approx(BPM, abs=0.001)
+
+
+def test_cli_midi_prints_path_and_summary(
+    tmp_path: Path, song: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _fake_pipeline(monkeypatch, tmp_path)
+
+    code = main(["midi", str(song), "--out", str(tmp_path / "out")])
+
+    captured = capsys.readouterr()
+    assert code == EXIT_OK
+    assert "MIDI multitrack:" in captured.out
+    assert "sample.mid" in captured.out
+    assert "канал 10" in captured.out
+    assert "velocity 104/104/104" in captured.out
+    assert "velocity 72/72/72" in captured.out
+    assert "meta.json:" in captured.out
+
+
+def test_cli_run_prints_the_same_summary(
+    tmp_path: Path, song: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _fake_pipeline(monkeypatch, tmp_path)
+
+    code = main(["run", str(song), "--out", str(tmp_path / "out"), "--markers"])
+
+    captured = capsys.readouterr()
+    assert code == EXIT_OK
+    assert "MIDI multitrack:" in captured.out
+    assert "маркеров по тактам: 2" in captured.out
+    assert "Ещё не реализовано" not in captured.err
+
+
+def test_cli_reports_an_empty_stem_set(
+    tmp_path: Path, song: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pipeline = _fake_pipeline(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        pipeline_module,
+        "transcribe_stems",
+        lambda *a, **k: TranscriptionResult(notes=[]),
+    )
+
+    code = main(["midi", str(song), "--out", str(tmp_path / "out")])
+
+    err = capsys.readouterr().err
+    assert code == EXIT_RUNTIME
+    assert "ошибка экспорта" in err
+    assert "Подсказка" in err

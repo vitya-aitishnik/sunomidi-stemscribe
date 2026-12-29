@@ -521,9 +521,9 @@ def test_drums_to_midi_uses_the_analysed_tempo(tmp_path: Path, song: Path,
     assert report.counts == {}
 
 
-def test_run_records_deferred_stems_as_blocked(tmp_path: Path, song: Path,
-                                               monkeypatch: pytest.MonkeyPatch) -> None:
-    """A half-implemented pipeline must not hide what it did produce."""
+def test_run_exports_what_it_transcribed(tmp_path: Path, song: Path,
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stem that failed must not cost the track that worked, nor the export."""
     from stemscribe.rhythm import AnalysisResult
 
     stems = [Stem(name="drums", path=tmp_path / "drums.wav"), Stem(name="bass")]
@@ -545,10 +545,12 @@ def test_run_records_deferred_stems_as_blocked(tmp_path: Path, song: Path,
 
     assert report.transcription is not None
     assert report.notes[0].pitch == 36
-    # Only M6 is still a placeholder; the bass stem had no file (M4 reported it).
-    assert report.blocked == {"export": "M6"}
+    # Nothing is a placeholder any more; the bass stem had no file (M4 reported it).
+    assert report.blocked == {}
     assert "bass" in report.transcription.failed
-    assert report.ready is False
+    assert report.exported is not None and report.exported.midi_path is not None
+    assert report.exported.note_counts == {"drums": 1}
+    assert report.exported.midi_path.is_file()
 
 
 # --- CLI ----------------------------------------------------------------------

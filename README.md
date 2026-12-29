@@ -19,12 +19,12 @@ velocity считается по энергии в момент атаки в п
 | M3 | барабаны → MIDI | ✅ готово |
 | M4 | мелодические стемы → MIDI | ✅ готово |
 | M5 | velocity, конфликты, гармоники | ✅ готово |
-| M6 | экспорт `song.mid` + `meta.json` | ⬜ заглушка |
+| M6 | экспорт `song.mid` + `meta.json` | ✅ готово |
 | M7 | GUI (PySide6) | ⬜ не начато |
 | M8 | сборка PyInstaller | ⬜ не начато |
 | M9 | тест-набор и метрики | ⬜ не начато |
 
-M0–M4 готовы: `stemscribe stems` реально разделяет микс через `demucs.api` и кэширует
+M0–M6 готовы: `stemscribe stems` реально разделяет микс через `demucs.api` и кэширует
 результат по sha256 файла, `stemscribe analyze` считает темп, сетку долей, размер и
 тональность по полному миксу (`beat_this final0` с `dbn=False` + `chroma_cens` и профили
 Крумхансля) и пишет `meta.json` с длительностью и sha256 входа, а `stemscribe drums`
@@ -44,9 +44,17 @@ M0–M4 готовы: `stemscribe stems` реально разделяет ми�
 и гармонические призраки отбрасываются с причиной, velocity калибруется по перцентилям
 песни отдельно для каждого стема, confidence пишется в sidecar. Счёт «до/после» —
 в `midi/refine.json`; алгоритм и замеры — `docs/velocity.md`.
-Остался M6: `stemscribe run` доводит работу до стемов, анализа, барабанов, мелодии и
-velocity-этапа, печатает их и называет этап, на котором появится мультитрек `song.mid`
-и полный `meta.json`, завершаясь кодом `3`.
+`stemscribe midi` и `stemscribe run` доводят работу до одного файла: все стемы
+собираются в multitrack `midi/<song>.mid` — бас на канале 1 с program 33 (Electric Bass
+finger), прочие мелодические стемы на следующих свободных каналах со своими
+GM-программами, барабаны на канале 10 с GM-картой; имя дорожки = имя стема, velocity —
+как её посчитал M5 (без пересчёта), длительности нот из транскрипции, темп и размер из
+анализа. `meta.json` не пересоздаётся: к полезной нагрузке M2 (`analysis_payload`)
+добавляется блок `export` с путём файла, списком дорожек и числом нот по стемам, а
+отдельные `<stem>.mid` остаются на месте. По флагу `--markers` в файл пишется по маркеру
+на первую долю каждого такта. Замер на `testdata/sample.mp3` (2:43, 88.24 BPM, 4/4):
+60 с прогона, 2254 ноты на 3 дорожках — bass 198 нот E1–C4 (velocity 30/99/127),
+other 1701, drums 355; файл 14 КБ.
 
 ## Установка
 
@@ -84,7 +92,8 @@ stemscribe stems song.mp3 --force                        # только разд
 stemscribe drums song.mp3                                # барабаны → midi/drums.mid
 stemscribe melodic song.mp3                              # бас и other → midi/<stem>.mid
 stemscribe refine song.mp3                               # M5: velocity, дубли, гармоники
-stemscribe midi song.mp3                                 # стемы + MIDI + meta.json
+stemscribe midi song.mp3                                 # стемы + multitrack MIDI + meta.json
+stemscribe run song.mp3 --markers                       # то же + маркер на каждый такт
 ```
 
 Общие опции (для всех подкоманд):
@@ -141,6 +150,7 @@ tests/
 ├── test_cli.py         справка, разбор аргументов, коды возврата
 ├── test_config.py      настройки, пути, meta.json, версия
 ├── test_drums.py       M3: классификация, velocity, синтетические удары, MIDI
+├── test_export.py      M6: каналы, программы, темп, размер, маркеры, meta.json, перезапись
 ├── test_melodic.py     M4: короткие ноты, регистр, монофония, velocity, MIDI, sidecar
 ├── test_rhythm.py      M2: темп, размер, тональность, meta.json (мок beat_this)
 ├── test_separation.py  M1: стемы, кэш, прогресс, ошибки (мок demucs)

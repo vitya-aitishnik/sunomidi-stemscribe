@@ -178,8 +178,25 @@ def test_modules_import_without_heavy_dependencies() -> None:
     for name in STAGE_MODULES:
         module = importlib.import_module(f"stemscribe.{name}")
         assert module.__doc__, f"{name} must carry a docstring"
-    for heavy in ("torch", "demucs", "librosa", "pretty_midi", "basic_pitch"):
-        assert heavy not in sys.modules, f"{heavy} must not be imported at import time"
+    # The property is about *import time*, so it has to be measured in a fresh
+    # interpreter: by the time this test runs, other test modules legitimately
+    # have pretty_midi or librosa in this session's ``sys.modules``.
+    script = (
+        "import importlib, sys;"
+        f"[importlib.import_module('stemscribe.{name}') for name in {STAGE_MODULES!r}];"
+        "heavy = [m for m in ('torch', 'demucs', 'librosa', 'pretty_midi', 'basic_pitch')"
+        " if m in sys.modules];"
+        "print(','.join(heavy))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == EXIT_OK, result.stderr
+    assert result.stdout.strip() == "", f"imported at import time: {result.stdout.strip()}"
 
 
 def test_python_dash_m_help_runs() -> None:

@@ -24,7 +24,7 @@ from typing import TypeVar
 from .config import SUPPORTED_EXTENSIONS, Settings
 from .drums import DRUM_MIDI_NAME, drum_counts, write_drum_midi
 from .errors import NotImplementedStep, UsageError
-from .export import ExportResult, export_song
+from .export import ExportResult, export
 from .melodic import MelodicSummary, summarize, write_melodic_midi, write_melodic_notes_json
 from .rhythm import AnalysisResult, estimate_rhythm
 from .separation import SeparationResult, separate_drums, separate_stems
@@ -462,10 +462,35 @@ class Pipeline:
         )
         return report
 
-    def export(self, song: Path, analysis: AnalysisResult, notes: list[NoteEvent]) -> ExportResult:
-        """Write MIDI files and ``meta.json`` (M6)."""
-        self._notify("экспорт MIDI и meta.json")
-        return export_song(Path(song).expanduser(), analysis, notes, self.settings)
+    def export(
+        self,
+        song: Path,
+        notes: list[NoteEvent] | None = None,
+        *,
+        analysis: AnalysisResult | None = None,
+        markers: bool = False,
+    ) -> ExportResult:
+        """Collect every stem into one multitrack MIDI and extend ``meta.json`` (M6).
+
+        ``notes`` are the M5 result; without them the per-stem ``.mid`` files of
+        the project are read back, which is what a standalone export after an
+        earlier run needs.  ``analysis`` only matters when ``meta.json`` is
+        missing: the sidecar is then built from it through the same
+        ``analysis_payload`` the analysis stage uses.
+        """
+        path = Path(song).expanduser()
+        self._notify("экспорт multitrack MIDI и meta.json")
+        result = export(
+            self.settings.song_dir(path),
+            notes=notes,
+            analysis=analysis,
+            markers=markers,
+        )
+        self._notify(
+            f"MIDI: {result.midi_path} ({result.total_notes} нот на "
+            f"{len(result.tracks)} дорожках, {result.size} байт)"
+        )
+        return result
 
     # --- full run --------------------------------------------------------------
 
@@ -489,7 +514,7 @@ class Pipeline:
         finally:
             timings[name] = time.perf_counter() - started
 
-    def run(self, song: Path) -> RunReport:
+    def run(self, song: Path, *, markers: bool = False) -> RunReport:
         """Run the whole pipeline for one song and return a report.
 
         Returns a partial report when a later milestone is still a stub; see
@@ -522,7 +547,13 @@ class Pipeline:
 
         if report.analysis is not None and report.transcription is not None:
             report.exported = stage(
-                "export", lambda: self.export(path, report.analysis, report.transcription.notes)
+                "export",
+                lambda: self.export(
+                    path,
+                    report.transcription.notes,
+                    analysis=report.analysis,
+                    markers=markers,
+                ),
             )
 
         report.elapsed_s = time.perf_counter() - started

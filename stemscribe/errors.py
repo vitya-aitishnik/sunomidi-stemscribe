@@ -57,6 +57,19 @@ class TranscriptionError(StemscribeError):
         super().__init__(message)
 
 
+class ExportError(StemscribeError):
+    """The export stage could not write the multitrack file or ``meta.json``.
+
+    Same shape as :class:`AnalysisError`: ``hint`` is the actionable second
+    line the CLI prints — which command to run first, or which extra to
+    install — rather than a traceback from pretty_midi or mido.
+    """
+
+    def __init__(self, message: str, hint: str = "") -> None:
+        self.hint = hint
+        super().__init__(message)
+
+
 class NotImplementedStep(StemscribeError):
     """A pipeline stage exists as a placeholder only.
 

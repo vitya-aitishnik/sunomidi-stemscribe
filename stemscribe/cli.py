@@ -31,11 +31,13 @@ from .config import (
 )
 from .errors import (
     AnalysisError,
+    ExportError,
     NotImplementedStep,
     SeparationError,
     StemscribeError,
     TranscriptionError,
 )
+from .export import ExportResult
 from .melodic import pitch_name
 from .pipeline import DrumRunReport, MelodicRunReport, Pipeline, RefineRunReport, RunReport
 from .rhythm import AnalysisResult
@@ -187,6 +189,12 @@ def build_parser() -> argparse.ArgumentParser:
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
         sub.add_argument("song", metavar="FILE", type=Path, help="входной файл .mp3 или .wav")
+        if name in ("midi", "run"):
+            sub.add_argument(
+                "--markers",
+                action="store_true",
+                help="маркер на первую долю каждого такта в multitrack .mid",
+            )
     return parser
 
 
@@ -250,6 +258,25 @@ def _print_blocked(blocked: dict[str, str]) -> None:
     print(f"Ещё не реализовано: {stages} — см. PLAN.md, раздел 4.", file=sys.stderr)
 
 
+def _print_export(exported: ExportResult) -> None:
+    """Print the multitrack path and one line per track: notes, range, velocity."""
+    numerator, denominator = exported.time_signature
+    print(f"MIDI multitrack: {exported.midi_path} "
+          f"({exported.size} байт, {exported.total_notes} нот, "
+          f"{len(exported.tracks)} дорожек, {exported.bpm:.2f} BPM, "
+          f"{numerator}/{denominator})")
+    for track in exported.tracks:
+        program = "ударные (GM)" if track.is_drum else f"program {track.program}"
+        print(f"  {track.name:<8} канал {track.channel:<3} {program:<18} "
+              f"{track.notes:>4} нот  "
+              f"{pitch_name(track.pitch_min)}–{pitch_name(track.pitch_max)}  "
+              f"velocity {track.velocity_min}/{track.velocity_median}/{track.velocity_max}")
+    if exported.markers:
+        print(f"  маркеров по тактам: {exported.markers}")
+    if exported.meta_path is not None:
+        print(f"meta.json: {exported.meta_path}")
+
+
 def _print_report(report: RunReport) -> None:
     print(f"Файл: {report.song}")
     print(f"Результаты: {report.out_dir}")
@@ -261,12 +288,9 @@ def _print_report(report: RunReport) -> None:
         print(f"Ноты: {len(report.kept_notes)} принято, "
               f"{len(report.notes) - len(report.kept_notes)} отброшено")
     if report.exported is not None:
-        for path in report.exported.midi_files:
-            print(f"MIDI: {path}")
-        if report.exported.meta_path is not None:
-            print(f"meta.json: {report.exported.meta_path}")
+        _print_export(report.exported)
     elif report.analysis is not None and report.analysis.meta_path is not None:
-        # M6 has not rewritten meta.json yet: show the analysis-only sidecar.
+        # Export did not run: show the analysis-only sidecar.
         print(f"meta.json (анализ): {report.analysis.meta_path}")
     _print_blocked(report.blocked)
     print(f"Время: {report.elapsed_s:.1f} с")
@@ -351,7 +375,9 @@ def _print_refine(report: RefineRunReport) -> None:
     print(f"Время: {report.elapsed_s:.1f} с")
 
 
-def _dispatch(command: str, pipeline: Pipeline, song: Path) -> int:
+def _dispatch(
+    command: str, pipeline: Pipeline, song: Path, *, markers: bool = False
+) -> int:
     """Run one subcommand and print its result."""
     if command == "analyze":
         _print_analysis(pipeline.analyze(song))
@@ -369,16 +395,13 @@ def _dispatch(command: str, pipeline: Pipeline, song: Path) -> int:
         _print_refine(pipeline.refine_to_midi(song))
         return EXIT_OK
     if command == "midi":
-        report = pipeline.run(song)
+        report = pipeline.run(song, markers=markers)
         if report.exported is not None:
-            for path in report.exported.midi_files:
-                print(path)
-            if report.exported.meta_path is not None:
-                print(report.exported.meta_path)
+            _print_export(report.exported)
         _print_blocked(report.blocked)
         return EXIT_NOT_IMPLEMENTED if report.blocked else EXIT_OK
     if command == "run":
-        report = pipeline.run(song)
+        report = pipeline.run(song, markers=markers)
         _print_report(report)
         return EXIT_NOT_IMPLEMENTED if report.blocked else EXIT_OK
     raise StemscribeError(f"unknown command: {command}")  # pragma: no cover
@@ -416,7 +439,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     pipeline = Pipeline(settings, progress=_progress_to_stderr)
     try:
-        return _dispatch(args.command, pipeline, song)
+        return _dispatch(
+            args.command, pipeline, song, markers=getattr(args, "markers", False)
+        )
     except NotImplementedStep as exc:
         print(f"{APP_NAME}: ещё не реализовано — {exc.stage}", file=sys.stderr)
         if exc.milestone:
@@ -434,6 +459,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_RUNTIME
     except TranscriptionError as exc:
         print(f"{APP_NAME}: ошибка транскрипции — {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"Подсказка: {exc.hint}", file=sys.stderr)
+        return EXIT_RUNTIME
+    except ExportError as exc:
+        print(f"{APP_NAME}: ошибка экспорта — {exc}", file=sys.stderr)
         if exc.hint:
             print(f"Подсказка: {exc.hint}", file=sys.stderr)
         return EXIT_RUNTIME
