@@ -16,8 +16,16 @@ from pathlib import Path
 import pytest
 
 from stemscribe.cli import build_parser, main
-from stemscribe.config import KEY_FILTER_MODES, QUANTIZE_MODES, HumanizeSettings, Settings
+from stemscribe.config import (
+    KEY_FILTER_MODES,
+    QUANTIZE_MODES,
+    QUANTIZE_PERCUSSION_MODES,
+    HumanizeSettings,
+    Settings,
+)
 from stemscribe.humanize import (
+    GM_HIHAT_CYMBAL_NOTES,
+    GM_KICK_SNARE_NOTES,
     PAIR_WINDOW_S,
     REASON_MERGED,
     REASON_OUT_OF_KEY,
@@ -34,11 +42,15 @@ from stemscribe.humanize import (
     grid_times,
     humanize,
     key_scale_pitch_classes,
+    measure_percussion_quantize,
     measure_stem_offsets,
     median_offset,
     merge_fragments,
     nearest_grid,
+    percussion_family,
+    percussion_pitch_quantized,
     quantize_notes,
+    snapshot_percussion,
     thresholds_for,
     tremolo_mask,
     velocity_floor,
@@ -643,6 +655,156 @@ def test_quantize_off_is_a_no_op() -> None:
     assert notes[0].start == pytest.approx(0.030)
 
 
+# --- quantize: the kit, piece by piece -------------------------------------------
+
+
+def kit_off_the_grid(late_s: float = 0.020, hat_late_s: float = 0.030) -> list[NoteEvent]:
+    """Eight beats of a plain pattern: kick and snare on the count, hats between.
+
+    The kick and the snare sit ``late_s`` after the beat, every hat ``hat_late_s``
+    after the eighth it belongs to — the same shape as the test recording, where the
+    hats were heard 10–30 ms behind the grid and that lag *was* the groove.
+    """
+    notes: list[NoteEvent] = []
+    for beat in range(8):
+        base = beat * BEAT
+        if beat % 2 == 0:
+            notes.append(note(36, base + late_s, base + late_s + 0.10,
+                              stem="drums", velocity=115))
+        else:
+            notes.append(note(38, base + late_s, base + late_s + 0.10,
+                              stem="drums", velocity=105))
+        for eighth in (0.0, 0.5):
+            start = base + eighth * BEAT + hat_late_s
+            notes.append(note(42, start, start + 0.05, stem="drums", velocity=70))
+    return notes
+
+
+def kit_by_pitch(notes: list[NoteEvent], pitch: int) -> list[NoteEvent]:
+    return [item for item in notes if item.pitch == pitch]
+
+
+@pytest.mark.parametrize("pitch", sorted(GM_KICK_SNARE_NOTES))
+def test_kick_and_snare_pitches_are_snapped_in_the_default_mode(pitch: int) -> None:
+    assert percussion_pitch_quantized("drums", pitch, "kick_snare")
+
+
+@pytest.mark.parametrize("pitch", sorted(GM_HIHAT_CYMBAL_NOTES))
+def test_hats_and_cymbals_are_not_snapped_in_the_default_mode(pitch: int) -> None:
+    assert not percussion_pitch_quantized("drums", pitch, "kick_snare")
+
+
+def test_the_rest_of_the_kit_is_not_snapped_either() -> None:
+    """Toms, cowbell, tambourine: the owner asked for the two pieces that mark the beat."""
+    for pitch in (41, 43, 45, 47, 48, 50, 54, 56, 60, 75):
+        assert percussion_family(pitch) == "other"
+        assert not percussion_pitch_quantized("drums", pitch, "kick_snare")
+
+
+def test_the_percussion_mode_is_a_property_of_the_kit_only() -> None:
+    """A bass line is quantised in every mode: ``off`` is about the drums."""
+    for mode in QUANTIZE_PERCUSSION_MODES:
+        assert percussion_pitch_quantized("bass", 40, mode)
+        assert percussion_pitch_quantized("other", 60, mode)
+        assert percussion_pitch_quantized(None, 60, mode)
+
+
+def test_percussion_family_names_the_three_groups() -> None:
+    assert percussion_family(35) == "kick_snare"
+    assert percussion_family(36) == "kick_snare"
+    assert percussion_family(38) == "kick_snare"
+    assert percussion_family(40) == "kick_snare"
+    assert percussion_family(42) == "hihat"
+    assert percussion_family(46) == "hihat"
+    assert percussion_family(57) == "hihat"
+
+
+def test_an_unknown_percussion_mode_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        percussion_pitch_quantized("drums", 36, "kick")
+    with pytest.raises(ValueError):
+        quantize_notes([note(36, 0.02, 0.12, stem="drums")], [0.0, 0.17], step_s=0.17,
+                       percussion="kick")
+
+
+def test_quantize_snaps_kick_and_snare_but_leaves_the_hat_where_it_was() -> None:
+    grid = grid_times(analysis().beats, 4)
+    step = BEAT / 4.0
+    kick = note(36, 0.020, 0.120, stem="drums")
+    snare = note(38, BEAT + 0.020, BEAT + 0.120, stem="drums")
+    hat = note(42, 0.030, 0.080, stem="drums")
+
+    moved = quantize_notes([kick, snare, hat], grid, step_s=step, percussion="kick_snare")
+
+    assert moved == {"drums": 2}
+    assert kick.start == pytest.approx(0.0, abs=1e-9)
+    assert snare.start == pytest.approx(BEAT, abs=1e-9)
+    assert hat.start == pytest.approx(0.030)                 # the groove stays
+    assert hat.end == pytest.approx(0.080)
+
+
+def test_quantize_all_snaps_the_whole_kit() -> None:
+    grid = grid_times(analysis().beats, 4)
+    step = BEAT / 4.0
+    notes = [note(36, 0.020, 0.12, stem="drums"),
+             note(42, 0.030, 0.08, stem="drums"),
+             note(49, BEAT / 2 + 0.025, BEAT / 2 + 0.30, stem="drums")]
+
+    moved = quantize_notes(notes, grid, step_s=step, percussion="all")
+
+    assert moved == {"drums": 3}
+    assert [item.start for item in notes] == pytest.approx([0.0, 0.0, BEAT / 2], abs=1e-9)
+
+
+def test_quantize_off_never_moves_the_kit() -> None:
+    grid = grid_times(analysis().beats, 4)
+    step = BEAT / 4.0
+    notes = kit_off_the_grid()
+
+    moved = quantize_notes(notes, grid, step_s=step, percussion="off")
+
+    assert moved == {}
+    assert all(item.start == pytest.approx(original.start) for item, original in
+               zip(notes, kit_off_the_grid()))
+
+
+def test_quantize_off_still_moves_the_melodic_stems() -> None:
+    grid = grid_times(analysis().beats, 4)
+    step = BEAT / 4.0
+    bass = note(40, 0.025, 0.300)
+    hat = note(42, 0.030, 0.080, stem="drums")
+
+    moved = quantize_notes([bass, hat], grid, step_s=step, percussion="off")
+
+    assert moved == {"bass": 1}
+    assert bass.start == pytest.approx(0.0, abs=1e-9)
+    assert hat.start == pytest.approx(0.030)
+
+
+def test_snapshot_and_measure_report_the_same_hits_before_and_after() -> None:
+    """The sidecar must compare the very hits the quantiser decided about."""
+    grid = grid_times(analysis().beats, 4)
+    notes = kit_off_the_grid()
+    hits = snapshot_percussion(notes, grid)
+
+    assert len(hits) == 24
+    assert {hit.family for hit in hits} == {"kick_snare", "hihat"}
+    assert all(hit.offset_s == pytest.approx(0.020) for hit in hits if hit.family == "kick_snare")
+    assert all(hit.offset_s == pytest.approx(0.030) for hit in hits if hit.family == "hihat")
+
+    quantize_notes(notes, grid, step_s=BEAT / 4.0, percussion="kick_snare")
+    report = measure_percussion_quantize(hits, grid, mode="kick_snare")
+
+    assert report.hits == {"kick_snare": 8, "hihat": 16, "other": 0}
+    assert report.quantized == {"kick_snare": 8, "hihat": 0, "other": 0}
+    assert report.hihat_untouched == 16
+    assert report.untouched_total == 16
+    assert report.offset_before["hihat"] == pytest.approx(0.030)
+    assert report.offset_after["hihat"] == pytest.approx(0.030)
+    assert report.offset_after["kick_snare"] == pytest.approx(0.0, abs=1e-9)
+    assert report.as_dict()["hihat_offset_ms"] == pytest.approx(30.0, abs=0.1)
+
+
 # --- the whole stage ------------------------------------------------------------
 
 
@@ -746,6 +908,145 @@ def test_humanize_can_still_be_told_to_leave_the_timing_alone() -> None:
 
     assert stats.totals["quantized"] == 0
     assert accepted(notes)[0].start == pytest.approx(0.020)
+
+
+# --- the kit in the whole stage -------------------------------------------------
+
+
+def kit_settings(mode: str) -> HumanizeSettings:
+    """The stage without ALIGN, so a test can assert exact positions of the kit."""
+    return HumanizeSettings(align=False, quantize_percussion=mode)
+
+
+def test_humanize_snaps_the_kick_and_keeps_the_hats_live_by_default() -> None:
+    """The owner's split, end to end: the beat goes on the grid, the groove stays."""
+    notes = kit_off_the_grid()
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis())
+
+    block = stats.percussion_quantize
+    assert block["mode"] == "kick_snare" and block["applied"] is True
+    assert block["families"]["kick_snare"]["hits"] == 8
+    assert block["families"]["kick_snare"]["quantized"] == 8
+    assert block["families"]["hihat"]["hits"] == 16
+    assert block["families"]["hihat"]["quantized"] == 0
+    assert block["hihat_untouched"] == 16
+    assert block["untouched_total"] == 16
+    # The headline number of the report: the hats still sit 30 ms behind the grid.
+    assert block["hihat_offset_ms"] == pytest.approx(30.0, abs=0.2)
+    assert block["families"]["hihat"]["offset_before_ms"] == pytest.approx(30.0, abs=0.2)
+
+    for item in kit_by_pitch(notes, 36) + kit_by_pitch(notes, 38):
+        position = nearest_grid(item.start, grid_times(analysis().beats, 4))
+        assert item.start == pytest.approx(position, abs=1e-9)
+    expected_hats = [hit.start for hit in kit_off_the_grid() if hit.pitch == 42]
+    assert [item.start for item in kit_by_pitch(notes, 42)] == pytest.approx(expected_hats)
+
+
+def test_humanize_in_all_mode_moves_the_hats_too() -> None:
+    notes = kit_off_the_grid()
+
+    stats = humanize(
+        notes, bpm=BPM, analysis=analysis(), settings=kit_settings("all")
+    )
+
+    block = stats.percussion_quantize
+    assert block["mode"] == "all"
+    assert block["families"]["hihat"]["quantized"] == 16
+    assert block["hihat_untouched"] == 0
+    assert block["hihat_offset_ms"] == pytest.approx(0.0, abs=0.2)
+    for item in kit_by_pitch(notes, 42):
+        position = nearest_grid(item.start, grid_times(analysis().beats, 4))
+        assert item.start == pytest.approx(position, abs=1e-9)
+
+
+def test_humanize_off_mode_does_not_touch_the_kit_at_all() -> None:
+    notes = kit_off_the_grid()
+
+    stats = humanize(
+        notes, bpm=BPM, analysis=analysis(), settings=kit_settings("off")
+    )
+
+    block = stats.percussion_quantize
+    assert block["mode"] == "off"
+    assert block["families"]["kick_snare"]["quantized"] == 0
+    assert block["families"]["hihat"]["quantized"] == 0
+    assert block["untouched_total"] == 24
+    assert stats.totals["quantized"] == 0
+    for item, original in zip(notes, kit_off_the_grid()):
+        assert item.start == pytest.approx(original.start)
+
+
+def test_humanize_off_mode_still_quantizes_the_melodic_stems() -> None:
+    notes = [
+        note(45, index * BEAT + 0.020, index * BEAT + 0.30, velocity=100)
+        for index in range(4)
+    ] + kit_off_the_grid()
+
+    stats = humanize(
+        notes, bpm=BPM, analysis=analysis(), settings=kit_settings("off")
+    )
+
+    assert stats.stems["bass"]["quantized"] == 4
+    assert stats.stems["drums"]["quantized"] == 0
+    assert stats.percussion_quantize["untouched_total"] == 24
+
+
+def test_the_percussion_block_counts_the_toms_as_untouched() -> None:
+    """Only the kick and the snare are snapped; a tom fill keeps its own timing."""
+    notes = [
+        note(36, 0.020, 0.12, stem="drums", velocity=110),
+        note(45, BEAT + 0.030, BEAT + 0.16, stem="drums", velocity=100),
+        note(47, BEAT * 2 + 0.030, BEAT * 2 + 0.16, stem="drums", velocity=100),
+        note(42, BEAT * 3 + 0.025, BEAT * 3 + 0.07, stem="drums", velocity=70),
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=kit_settings("kick_snare"))
+
+    block = stats.percussion_quantize
+    assert block["families"]["other"]["hits"] == 2
+    assert block["families"]["other"]["quantized"] == 0
+    assert block["untouched_total"] == 3
+    assert notes[1].start == pytest.approx(BEAT + 0.030)
+
+
+def test_the_percussion_block_is_written_to_the_sidecar(tmp_path: Path) -> None:
+    stats = humanize(kit_off_the_grid(), bpm=BPM, analysis=analysis())
+
+    payload = json.loads(write_stats(stats, tmp_path / "humanize.json").read_text("utf-8"))
+
+    block = payload["percussion_quantize"]
+    assert block["mode"] == "kick_snare"
+    assert block["hihat_untouched"] == 16
+    assert block["hihat_offset_ms"] == pytest.approx(30.0, abs=0.2)
+    assert block["families"]["kick_snare"] == {
+        "hits": 8,
+        "quantized": 8,
+        "untouched": 0,
+        "offset_before_ms": pytest.approx(20.0, abs=0.2),
+        "offset_after_ms": pytest.approx(0.0, abs=0.2),
+        "shift_median_ms": pytest.approx(20.0, abs=0.2),
+    }
+
+
+def test_the_summary_line_says_how_much_of_the_groove_was_left_alone() -> None:
+    line = humanize(kit_off_the_grid(), bpm=BPM, analysis=analysis()).summary_line()
+
+    assert "перкуссия (kick_snare)" in line
+    assert "хэт/тарелки оставлены 16 из 16" in line
+    assert "+30.0 мс" in line
+
+
+def test_without_a_grid_the_percussion_block_says_it_did_not_run() -> None:
+    notes = kit_off_the_grid()
+
+    stats = humanize(notes, bpm=BPM)
+
+    block = stats.percussion_quantize
+    assert block["applied"] is False
+    assert block["hihat_untouched"] == 16
+    assert block["families"]["hihat"]["offset_after_ms"] is None
+    assert "не квантовалась" in stats.summary_line()
 
 
 def test_close_pair_metric_matches_the_owner_complaint() -> None:
@@ -1267,6 +1568,61 @@ def test_settings_carry_the_quantize_mode(tmp_path: Path) -> None:
 
     assert settings.humanize.quantize == "1/8"
     settings.validate()
+
+
+def test_quantize_percussion_flag_defaults_to_kick_snare() -> None:
+    args = build_parser().parse_args(["run", "song.mp3"])
+
+    assert args.quantize_percussion is None
+    assert HumanizeSettings().quantize_percussion == "kick_snare"
+    assert Settings().humanize.quantize_percussion == "kick_snare"
+
+
+@pytest.mark.parametrize("mode", QUANTIZE_PERCUSSION_MODES)
+def test_quantize_percussion_flag_accepts_every_mode(mode: str) -> None:
+    args = build_parser().parse_args(["run", "song.mp3", "--quantize-percussion", mode])
+
+    assert args.quantize_percussion == mode
+    settings = Settings.from_cli(quantize_percussion=mode)
+    assert settings.humanize.quantize_percussion == mode
+    settings.validate()
+
+
+def test_quantize_percussion_flag_rejects_an_unknown_mode(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        build_parser().parse_args(["run", "song.mp3", "--quantize-percussion", "kick"])
+
+    assert exit_info.value.code != 0
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_settings_reject_an_unknown_percussion_mode(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        HumanizeSettings(quantize_percussion="kick")
+    # The default reaches the whole settings tree and validates.
+    settings = Settings(out_dir=tmp_path)
+    assert settings.humanize.quantize_percussion == "kick_snare"
+    settings.validate()
+
+
+def test_the_percussion_mode_reaches_the_pipeline_sidecar(tmp_path: Path) -> None:
+    """The flag travels: CLI -> Settings -> humanize -> humanize.json."""
+    from stemscribe.pipeline import Pipeline
+
+    song = tmp_path / "sample.mp3"
+    song.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")
+    settings = Settings.from_cli(out=tmp_path / "out", quantize_percussion="all")
+    pipeline = Pipeline(settings)
+
+    stats = pipeline.humanize_notes(song, kit_off_the_grid(), analysis=analysis())
+
+    assert stats.percussion_quantize["mode"] == "all"
+    payload = json.loads(
+        (settings.midi_dir(song) / "humanize.json").read_text(encoding="utf-8")
+    )
+    assert payload["percussion_quantize"]["families"]["hihat"]["quantized"] == 16
 
 
 def test_humanize_stage_runs_in_the_pipeline(tmp_path: Path) -> None:

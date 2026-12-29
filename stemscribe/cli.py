@@ -27,6 +27,7 @@ from .config import (
     DEVICES,
     KEY_FILTER_MODES,
     QUANTIZE_MODES,
+    QUANTIZE_PERCUSSION_MODES,
     SEPARATION_MODELS,
     SUPPORTED_EXTENSIONS,
     Settings,
@@ -206,6 +207,15 @@ def build_parser() -> argparse.ArgumentParser:
                      "(по умолчанию 1/16; сдвиг не больше 30%% шага)",
             )
             sub.add_argument(
+                "--quantize-percussion",
+                choices=QUANTIZE_PERCUSSION_MODES,
+                default=None,
+                help="что из перкуссии привязывать к сетке: kick_snare "
+                     "(по умолчанию: только бочка 35/36 и малый 38/40, "
+                     "хэты и тарелки остаются как сыграны), all (вся перкуссия), "
+                     "off (перкуссию не трогать)",
+            )
+            sub.add_argument(
                 "--key-filter",
                 choices=KEY_FILTER_MODES,
                 default=None,
@@ -239,6 +249,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         model=args.model,
         segment=args.segment,
         quantize=getattr(args, "quantize", None),
+        quantize_percussion=getattr(args, "quantize_percussion", None),
         key_filter=getattr(args, "key_filter", None),
     )
 

@@ -472,6 +472,7 @@ class Pipeline:
         *,
         analysis: AnalysisResult | None = None,
         quantize: str | None = None,
+        quantize_percussion: str | None = None,
     ) -> HumanizeStats:
         """Make the note text playable: merge, min length, min gap, align (M5.5).
 
@@ -490,6 +491,7 @@ class Pipeline:
             analysis=analysis,
             settings=self.settings,
             quantize=quantize,
+            quantize_percussion=quantize_percussion,
             progress=self._progress,
         )
         target = write_stats(stats, self.settings.midi_dir(path) / "humanize.json")

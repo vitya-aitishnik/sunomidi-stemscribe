@@ -28,7 +28,7 @@ coverage.xml
 
 # --- stemscribe artefacts ---
 out/
-out_test/
+out*/
 .stemscribe/
 *.stemscribe-cache
 

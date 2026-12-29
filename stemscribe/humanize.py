@@ -34,8 +34,13 @@ rules are, in order (this order is the contract — see below):
 5. **LEGATO** (melodic) — carry a clipped tail to the next attack of its stem;
 6. **MIN_DUR** (melodic) — lengthen what is still short after that;
 7. **ALIGN** (every stem) — bring the stems to one offset;
-8. **QUANTIZE** (every stem, on by default) — snap attacks to 1/16 within 30 % of
-   a step;
+8. **QUANTIZE** (every melodic stem, and the kit by ``--quantize-percussion``) —
+   snap attacks to 1/16 within 30 % of a step.  On the kit the default is
+   ``kick_snare``: the bass drum and the snare state the beat and belong on the
+   grid, while hats and cymbals *play around* it — that 5–30 ms is the groove, and
+   snapping the whole kit (``all``) is what moved 280 of 326 hits on the test
+   recording and left a straight pattern where the player had a feel.  ``off``
+   leaves the kit entirely alone.
 9. **LEGATO-TOUCH** (melodic) — whatever the grid move left half-open is closed.
 
 The motor ceiling is the one rule the owner stated as absolute: an amateur cannot
@@ -75,7 +80,12 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Final
 
-from .config import DEFAULT_BPM, HumanizeSettings, Settings
+from .config import (
+    DEFAULT_BPM,
+    QUANTIZE_PERCUSSION_MODES,
+    HumanizeSettings,
+    Settings,
+)
 from .rhythm import KEY_NAMES, AnalysisResult, KeyEstimate
 from .transcription import NoteEvent
 from .velocity import PERCUSSION_STEMS
@@ -110,6 +120,11 @@ TOUCH_EPS_S: Final[float] = 1e-4
 #: not be counted as "shorter than the unit" by the acceptance metric.
 DURATION_EPS_S: Final[float] = 1e-6
 
+#: Tolerance of "the attack did not move", in seconds.  A grid move under a
+#: nanosecond is arithmetic noise, not a decision: the percussion report must not
+#: count it as a snapped hit.
+QUANTIZE_EPS_S: Final[float] = 1e-9
+
 #: Beats of extra grid generated before and after the tracked ones, so that a
 #: pickup before the first beat and a note after the last one still snap.
 GRID_EXTENSION_BEATS: Final[int] = 4
@@ -118,6 +133,20 @@ GRID_EXTENSION_BEATS: Final[int] = 4
 #: single latency to compensate (its onsets are spread over the whole subdivision):
 #: the sidecar says so instead of pretending the alignment worked.
 ALIGN_WARN_RESIDUAL_S: Final[float] = 0.005
+
+#: GM notes of the bass drum and the snare: 35 acoustic bass drum, 36 bass drum 1,
+#: 38 acoustic snare, 40 electric snare.  These two pieces *state* the beat, so a
+#: few milliseconds of model latency on them is heard as the band dragging.
+GM_KICK_SNARE_NOTES: Final[frozenset[int]] = frozenset({35, 36, 38, 40})
+
+#: GM notes of hats and cymbals: 42 closed hat, 44 pedal hat, 46 open hat, 49 crash,
+#: 51 ride, 53 ride bell, 55 splash, 57 crash 2, 59 ride 2.  A hat or a cymbal plays
+#: *around* the beat — that 5–30 ms is the groove — so snapping them to the
+#: sixteenth turns a shuffle into a straight eighths exercise.  The owner asked for
+#: exactly this split: "бочку и снейр квантовать можно, хэты и тарелки несут грув".
+GM_HIHAT_CYMBAL_NOTES: Final[frozenset[int]] = frozenset(
+    {42, 44, 46, 49, 51, 53, 55, 57, 59}
+)
 
 
 # --- thresholds -----------------------------------------------------------------
@@ -1190,12 +1219,210 @@ def _verified_shift(
 # --- quantize -------------------------------------------------------------------
 
 
+#: Quantisation of the kit: which percussion attacks the grid may move.
+#:
+#: The owner's split, and the reason the stage has a separate mode at all: a kick
+#: and a snare mark the beat, a hat and a cymbal play around it.  Measured on the
+#: test recording, snapping every piece moved 280 of 326 hits by up to 51 ms — the
+#: hat pattern came back straight, and the groove with it went.
+
+#: Family names of one percussion hit, in the order the sidecar lists them.
+PERCUSSION_FAMILIES: Final[tuple[str, ...]] = ("kick_snare", "hihat", "other")
+
+
+def percussion_family(pitch: int) -> str:
+    """Family of a GM percussion note: ``kick_snare``, ``hihat`` or ``other``.
+
+    ``other`` is everything else on the kit — toms, cowbell, tambourine, the whole
+    rest of the GM map — and it is *not* snapped either in ``kick_snare``: the
+    owner asked for the two pieces that mark the beat, not for "a drum may be
+    moved unless it happens to be metal".
+    """
+    if pitch in GM_KICK_SNARE_NOTES:
+        return "kick_snare"
+    if pitch in GM_HIHAT_CYMBAL_NOTES:
+        return "hihat"
+    return "other"
+
+
+def percussion_pitch_quantized(stem: str | None, pitch: int, mode: str) -> bool:
+    """Whether the quantiser may move this attack, given the percussion mode.
+
+    Melodic stems are quantised always — the mode is about the kit only, and a
+    bass line is not a groove that gets flattened, it is a note that has to start
+    where the count says.  On percussion:
+
+    * ``all`` — the whole kit, the way the stage behaved before the split;
+    * ``kick_snare`` (default) — only the GM kick and snare notes; hats, cymbals,
+      toms and the rest keep the position they were played at;
+    * ``off`` — nothing on the kit moves at all.
+    """
+    if mode not in QUANTIZE_PERCUSSION_MODES:
+        expected = ", ".join(QUANTIZE_PERCUSSION_MODES)
+        raise ValueError(f"quantize_percussion must be one of {expected}, got {mode!r}")
+    if stem not in PERCUSSION_STEMS:
+        return True
+    if mode == "all":
+        return True
+    if mode == "off":
+        return False
+    return pitch in GM_KICK_SNARE_NOTES
+
+
+@dataclass(slots=True)
+class PercussionHit:
+    """One percussion attack exactly as the quantiser saw it.
+
+    ``offset_s`` is the signed distance to the nearest grid line at that moment; it
+    is kept so the sidecar can report the *same* hits before and after the grid move
+    instead of re-measuring a different set.
+    """
+
+    note: NoteEvent
+    family: str
+    start_s: float
+    offset_s: float | None
+
+
+def snapshot_percussion(
+    notes: Sequence[NoteEvent], grid: Sequence[float]
+) -> list[PercussionHit]:
+    """Every accepted percussion attack with its family and its distance to the grid.
+
+    Called immediately before :func:`quantize_notes`, so the offsets are the ones
+    the model/alignment left and the starts are what the quantiser has to decide
+    about.  A note that is not percussion is not in the list at all.
+    """
+    hits: list[PercussionHit] = []
+    for note in notes:
+        if note.rejected or note.stem not in PERCUSSION_STEMS:
+            continue
+        position = nearest_grid(note.start, grid) if grid else None
+        hits.append(
+            PercussionHit(
+                note=note,
+                family=percussion_family(note.pitch),
+                start_s=note.start,
+                offset_s=None if position is None else note.start - position,
+            )
+        )
+    return hits
+
+
+@dataclass(slots=True)
+class PercussionQuantizeReport:
+    """What the percussion mode did — the ``percussion_quantize`` block of the sidecar.
+
+    The number the owner asked for is :attr:`hihat_untouched` together with
+    :attr:`hihat_offset_before_ms`/:attr:`hihat_offset_after_ms`: how many hat and
+    cymbal hits were left where they were played, and how far from the grid they
+    sit.  Under ``all`` those hits are moved and the offsets collapse towards zero —
+    which is exactly the groove the mode exists to protect.
+    """
+
+    mode: str = "kick_snare"
+    #: whether the quantiser ran at all (a missing grid or ``--quantize off`` skips it).
+    applied: bool = False
+    #: family -> accepted hits the quantiser looked at.
+    hits: dict[str, int] = field(default_factory=dict)
+    #: family -> hits it actually moved.
+    quantized: dict[str, int] = field(default_factory=dict)
+    #: family -> median signed distance from the grid before the move, in seconds.
+    offset_before: dict[str, float | None] = field(default_factory=dict)
+    #: family -> median signed distance from the grid after the move, in seconds.
+    offset_after: dict[str, float | None] = field(default_factory=dict)
+    #: family -> median absolute move applied to the hits that did move, in seconds.
+    shift: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def hihat_untouched(self) -> int:
+        """Hat and cymbal hits the mode left where the drummer played them."""
+        return self.hits.get("hihat", 0) - self.quantized.get("hihat", 0)
+
+    @property
+    def untouched_total(self) -> int:
+        """Percussion hits left untouched, of every family."""
+        return sum(
+            self.hits.get(family, 0) - self.quantized.get(family, 0)
+            for family in PERCUSSION_FAMILIES
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        """Payload of the ``percussion_quantize`` block: mode, per family, headline."""
+        return {
+            "mode": self.mode,
+            "applied": self.applied,
+            "families": {
+                family: {
+                    "hits": self.hits.get(family, 0),
+                    "quantized": self.quantized.get(family, 0),
+                    "untouched": self.hits.get(family, 0) - self.quantized.get(family, 0),
+                    "offset_before_ms": _ms(self.offset_before.get(family)),
+                    "offset_after_ms": _ms(self.offset_after.get(family)),
+                    "shift_median_ms": _ms(self.shift.get(family, 0.0)),
+                }
+                for family in PERCUSSION_FAMILIES
+            },
+            # The two numbers of the report to the owner: how much of the groove was
+            # left alive, and how far off the grid that groove still sits.
+            "hihat_untouched": self.hihat_untouched,
+            "hihat_offset_ms": _ms(self.offset_after.get("hihat")),
+            "untouched_total": self.untouched_total,
+        }
+
+
+def measure_percussion_quantize(
+    hits: Sequence[PercussionHit],
+    grid: Sequence[float],
+    *,
+    mode: str,
+    applied: bool = True,
+) -> PercussionQuantizeReport:
+    """Compare the percussion attacks with the snapshot and report what moved.
+
+    A hit counts as *moved* when its start differs from the start recorded before the
+    quantiser ran — measured, not taken from the quantiser's own counters, because
+    the point of this block is to be the evidence for a listening complaint.  The
+    offsets after the move are re-measured on the same notes.
+    """
+    report = PercussionQuantizeReport(
+        mode=mode,
+        applied=applied,
+        hits={family: 0 for family in PERCUSSION_FAMILIES},
+        quantized={family: 0 for family in PERCUSSION_FAMILIES},
+    )
+    shifts: dict[str, list[float]] = {family: [] for family in PERCUSSION_FAMILIES}
+    before: dict[str, list[float]] = {family: [] for family in PERCUSSION_FAMILIES}
+    after: dict[str, list[float]] = {family: [] for family in PERCUSSION_FAMILIES}
+
+    for hit in hits:
+        family = hit.family
+        report.hits[family] = report.hits.get(family, 0) + 1
+        if hit.offset_s is not None:
+            before[family].append(hit.offset_s)
+        moved = abs(hit.note.start - hit.start_s) > QUANTIZE_EPS_S
+        if moved:
+            report.quantized[family] = report.quantized.get(family, 0) + 1
+            shifts[family].append(abs(hit.note.start - hit.start_s))
+        if grid:
+            position = nearest_grid(hit.note.start, grid)
+            if position is not None:
+                after[family].append(hit.note.start - position)
+
+    for family in PERCUSSION_FAMILIES:
+        report.offset_before[family] = float(median(before[family])) if before[family] else None
+        report.offset_after[family] = float(median(after[family])) if after[family] else None
+        report.shift[family] = float(median(shifts[family])) if shifts[family] else 0.0
+    return report
+
+
 def quantize_notes(
     notes: Sequence[NoteEvent],
     grid: Sequence[float],
     *,
     step_s: float,
     max_share: float = 0.30,
+    percussion: str = "all",
 ) -> dict[str, int]:
     """Snap attacks to the grid when the move stays inside ``max_share`` of a step.
 
@@ -1211,6 +1438,11 @@ def quantize_notes(
       arbitrary, and an arbitrary move is not an improvement — the player's position
       is kept.
 
+    ``percussion`` decides which percussion attacks take part (see
+    :func:`percussion_pitch_quantized`): ``kick_snare`` by default, so a hat stays
+    where it was played while a kick is put on the count; ``all`` for the old
+    behaviour, ``off`` to leave the kit alone.  Melodic stems are always quantised.
+
     The note keeps its length, so only its position moves; the legato touch-up pass
     that follows is what keeps the joints closed after the move.
 
@@ -1219,15 +1451,20 @@ def quantize_notes(
     moved: dict[str, int] = {}
     if not grid or step_s <= 0.0:
         return moved
+    if percussion not in QUANTIZE_PERCUSSION_MODES:
+        expected = ", ".join(QUANTIZE_PERCUSSION_MODES)
+        raise ValueError(f"quantize_percussion must be one of {expected}, got {percussion!r}")
     limit = max_share * step_s
     for note in notes:
         if note.rejected:
+            continue
+        if not percussion_pitch_quantized(note.stem, note.pitch, percussion):
             continue
         target = nearest_grid(note.start, grid)
         if target is None:  # pragma: no cover - guarded by the grid check above
             continue
         delta = target - note.start
-        if abs(delta) > limit or abs(delta) < 1e-9:
+        if abs(delta) > limit or abs(delta) < QUANTIZE_EPS_S:
             continue
         if not _strictly_nearer(note.start, grid, target):
             continue
@@ -1269,6 +1506,8 @@ class HumanizeStats:
     totals: dict[str, Any] = field(default_factory=dict)
     #: what the key filter did; see :class:`KeyFilterReport`.
     key_filter: dict[str, Any] = field(default_factory=dict)
+    #: what the percussion mode did; see :class:`PercussionQuantizeReport`.
+    percussion_quantize: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -1283,6 +1522,7 @@ class HumanizeStats:
             "totals": self.totals,
             "acceptance": self.acceptance(),
             "key_filter": self.key_filter,
+            "percussion_quantize": self.percussion_quantize,
             "warnings": self.warnings,
         }
 
@@ -1320,6 +1560,31 @@ class HumanizeStats:
             f"{totals.get('short_share_after', 0.0) * 100.0:.1f}%; "
             f"нот {totals.get('notes_before', 0)} → {totals.get('notes_after', 0)}"
             + self._key_line()
+            + self._percussion_line()
+        )
+
+    def _percussion_line(self) -> str:
+        """The percussion part of the summary: nothing when there is no kit."""
+        block = self.percussion_quantize
+        if not block:
+            return ""
+        mode = block.get("mode")
+        families = block.get("families") or {}
+        hihat = families.get("hihat") or {}
+        if not any(int(family.get("hits") or 0) for family in families.values()):
+            return ""
+        if not block.get("applied"):
+            return f"; перкуссия ({mode}) не квантовалась"
+        hats = int(hihat.get("hits") or 0)
+        moved = int(hihat.get("quantized") or 0)
+        kick = families.get("kick_snare") or {}
+        offset = block.get("hihat_offset_ms")
+        offset_text = "—" if offset is None else f"{float(offset):+.1f} мс"
+        return (
+            f"; перкуссия ({mode}): бочка/снейр к сетке "
+            f"{int(kick.get('quantized') or 0)} из {int(kick.get('hits') or 0)}, "
+            f"хэт/тарелки оставлены {hats - moved} из {hats} ударов, "
+            f"медиана {offset_text} от сетки"
         )
 
     def _key_line(self) -> str:
@@ -1342,6 +1607,7 @@ def humanize(
     analysis: AnalysisResult | None = None,
     settings: Settings | HumanizeSettings | None = None,
     quantize: str | None = None,
+    quantize_percussion: str | None = None,
     progress: Any = None,
 ) -> HumanizeStats:
     """Clean the note text up so the MIDI sounds played instead of transcribed.
@@ -1356,10 +1622,21 @@ def humanize(
     skipped with a warning (a run without analysis still gets the note text
     repaired).  ``quantize`` overrides :attr:`HumanizeSettings.quantize` for one
     call — that is what the ``--quantize`` flag does; the default is ``1/16``.
+    ``quantize_percussion`` overrides
+    :attr:`HumanizeSettings.quantize_percussion` the same way — ``kick_snare`` by
+    default, so the beat is snapped and the groove of the hats is kept.
     """
     config = _humanize_settings(settings)
     thresholds = thresholds_for(bpm, config, quantize=quantize)
     mode = config.quantize if quantize is None else quantize
+    percussion_mode = (
+        config.quantize_percussion if quantize_percussion is None else quantize_percussion
+    )
+    if percussion_mode not in QUANTIZE_PERCUSSION_MODES:
+        expected = ", ".join(QUANTIZE_PERCUSSION_MODES)
+        raise ValueError(
+            f"quantize_percussion must be one of {expected}, got {percussion_mode!r}"
+        )
     grid = grid_times(
         analysis.beats if analysis is not None else (),
         config.align_grid,
@@ -1484,7 +1761,11 @@ def humanize(
         align.warnings.append("сетка неизвестна (анализ не запускался) — ALIGN пропущен")
 
     # 8. QUANTIZE — on by default; the only step that may move an aligned attack.
+    #    The kit is decided by ``percussion_mode``: a kick and a snare state the
+    #    beat, a hat and a cymbal play around it, and snapping them is how the
+    #    groove of the test recording was flattened (280 of 326 hits moved).
     quantized: dict[str, int] = {}
+    percussion_hits = snapshot_percussion(notes, grid)
     if thresholds.quantize_step_s is not None:
         if not grid:
             align.warnings.append(
@@ -1494,14 +1775,30 @@ def humanize(
             _emit(
                 progress,
                 f"нормализация: квантование к сетке {mode} "
-                f"(сдвиг не больше {thresholds.quantize_shift_s * 1000.0:.0f} мс)",
+                f"(сдвиг не больше {thresholds.quantize_shift_s * 1000.0:.0f} мс; "
+                f"перкуссия: {percussion_mode})",
             )
             quantized = quantize_notes(
                 notes,
                 grid,
                 step_s=thresholds.quantize_step_s,
                 max_share=config.quantize_max_share,
+                percussion=percussion_mode,
             )
+    percussion_report = measure_percussion_quantize(
+        percussion_hits,
+        grid,
+        mode=percussion_mode,
+        applied=thresholds.quantize_step_s is not None and bool(grid),
+    )
+    if percussion_report.hits.get("hihat"):
+        _emit(
+            progress,
+            f"нормализация: перкуссия ({percussion_mode}) — хэт/тарелки "
+            f"квантовано {percussion_report.quantized.get('hihat', 0)} из "
+            f"{percussion_report.hits['hihat']}, медиана "
+            f"{_ms(percussion_report.offset_after.get('hihat')) or 0.0:+.1f} мс от сетки",
+        )
 
     # 9. LEGATO-TOUCH — the grid move must not leave a hole where a joint was.
     closed = close_short_gaps(
@@ -1514,6 +1811,7 @@ def humanize(
 
     after = _stem_snapshot(notes, grid, thresholds.unit_s)
     stats.key_filter = key_report.as_dict()
+    stats.percussion_quantize = percussion_report.as_dict()
     stats.reference_stem = align.reference
     stats.warnings = list(align.warnings)
     if key_report.warning:

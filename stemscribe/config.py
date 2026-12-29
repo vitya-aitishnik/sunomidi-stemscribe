@@ -37,6 +37,13 @@ DEFAULT_BPM: Final[float] = 120.0
 #: transcribed timing.
 QUANTIZE_MODES: Final[tuple[str, ...]] = ("off", "1/16", "1/8")
 
+#: Modes of the drum quantisation (``--quantize-percussion``).  ``kick_snare``
+#: (default) snaps only the GM kick and snare notes — they mark the beat — and
+#: leaves hats and cymbals where the drummer played them, because their timing is
+#: the groove; ``all`` snaps the whole kit like any melodic stem; ``off`` never
+#: moves a percussion attack.
+QUANTIZE_PERCUSSION_MODES: Final[tuple[str, ...]] = ("kick_snare", "all", "off")
+
 #: Modes of the key filter (``--key-filter``): ``off`` keeps every note, ``safe``
 #: drops only short quiet notes outside the scale, ``strict`` drops all of them.
 KEY_FILTER_MODES: Final[tuple[str, ...]] = ("off", "safe", "strict")
@@ -431,6 +438,11 @@ class HumanizeSettings:
     quantize: str = "1/16"
     #: an attack is only snapped when the move stays inside this share of a step.
     quantize_max_share: float = 0.30
+    #: QUANTIZE of the kit: ``kick_snare`` (default), ``all`` or ``off``.  A kick
+    #: and a snare state the beat and belong on the grid; a hat or a cymbal plays
+    #: *around* it — an eighth-note shuffle lives in the 10–30 ms a hat sits off the
+    #: sixteenth — so snapping the whole kit flattens the groove the owner heard.
+    quantize_percussion: str = "kick_snare"
 
     #: KEY FILTER: ``off`` (default), ``safe`` or ``strict``, against the key of
     #: ``meta.json``.  ``safe`` drops a note outside the scale only when it is both
@@ -505,6 +517,12 @@ class HumanizeSettings:
         if not 0.0 < self.quantize_max_share <= 1.0:
             raise ValueError(
                 f"quantize_max_share must be in (0, 1], got {self.quantize_max_share}"
+            )
+        if self.quantize_percussion not in QUANTIZE_PERCUSSION_MODES:
+            expected = ", ".join(QUANTIZE_PERCUSSION_MODES)
+            raise ValueError(
+                f"quantize_percussion must be one of {expected}, "
+                f"got {self.quantize_percussion!r}"
             )
         if self.key_filter not in KEY_FILTER_MODES:
             expected = ", ".join(KEY_FILTER_MODES)
@@ -618,6 +636,12 @@ class Settings:
             raise ValueError(
                 f"unknown quantize mode {self.humanize.quantize!r}; expected one of {expected}"
             )
+        if self.humanize.quantize_percussion not in QUANTIZE_PERCUSSION_MODES:
+            expected = ", ".join(QUANTIZE_PERCUSSION_MODES)
+            raise ValueError(
+                f"unknown percussion quantize mode {self.humanize.quantize_percussion!r}; "
+                f"expected one of {expected}"
+            )
         if self.humanize.key_filter not in KEY_FILTER_MODES:
             expected = ", ".join(KEY_FILTER_MODES)
             raise ValueError(
@@ -661,7 +685,8 @@ class Settings:
     def from_cli(cls, *, out: Path | None = None, device: str = "auto", jobs: int = 1,
                  force: bool = False, model: str | None = None,
                  segment: int | None = None, quantize: str | None = None,
-                 key_filter: str | None = None) -> Settings:
+                 key_filter: str | None = None,
+                 quantize_percussion: str | None = None) -> Settings:
         """Build settings from already-parsed command line options."""
         settings = cls()
         if out is not None:
@@ -674,6 +699,10 @@ class Settings:
             settings.models = replace(settings.models, separator=model)
         if quantize is not None:
             settings.humanize = replace(settings.humanize, quantize=quantize)
+        if quantize_percussion is not None:
+            settings.humanize = replace(
+                settings.humanize, quantize_percussion=quantize_percussion
+            )
         if key_filter is not None:
             settings.humanize = replace(settings.humanize, key_filter=key_filter)
         return settings
