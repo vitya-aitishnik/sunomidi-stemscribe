@@ -44,18 +44,22 @@ rules are, in order (this order is the contract — see below):
 9. **LEGATO-TOUCH** (melodic) — whatever the grid move left half-open is closed;
 10. **SPLIT** (opt-in, ``--split-basis weights`` or the legacy ``--split-duration``)
    — the *last* step: a dense melodic stem is divided into 1–3 tracks.  The default
-   weighted base scores every note by six features (duration, overlap polyphony,
-   harmonic attack proximity, velocity, register, metrical position), weights the
-   axes, clusters the vectors with a deterministic k-means and names the clusters
-   from their centroids (``.pad``, ``.chords``, ``.lead``); the legacy base divides
-   by note length into
-   ``<stem>.acc``/``.lead``.  Both run here because the line must be drawn on the
-   duration the owner will hear, after MERGE and MIN_DUR stretched every fragment;
-   the notes themselves are only renamed, never moved, so ``off`` puts the tracks
-   back together.  A chord — notes attacking within ±15 ms — is decided as a body
-   by the *median* duration of its notes in the legacy base, otherwise a strum with
-   a held top voice would come back as two attacks in two tracks; the weighted base
-   needs no such rule because overlap polyphony already reads the chord as a body.
+   weighted base scores every note by seven features (duration, top voice of its
+   stack, overlap polyphony with a four-voice cap, harmonic attack proximity,
+   velocity, register, metrical position), weights the axes, clusters the vectors
+   with a deterministic k-means and names the clusters from their centroids
+   (``.pad``, ``.chords``, ``.lead``); the legacy base divides by note length into
+   ``<stem>.acc``/``.lead``.  The weighted features are measured on the **raw** notes
+   (:class:`RawFeatureIndex`, built before MERGE), not on the cleaned text: a legato
+   tail or a play-speed stretch says how long a note is *heard*, not how many voices
+   sounded, and read on the stretched lengths a single line looked like a
+   thirteen-voice chord (a hand takes four).  The legacy base still runs here, on the
+   duration the owner will hear, because it is a length rule and nothing else; the
+   notes themselves are only renamed, never moved, so ``off`` puts the tracks back
+   together.  A chord — notes attacking within ±15 ms — is decided as a body by the
+   *median* duration of its notes in the legacy base, otherwise a strum with a held
+   top voice would come back as two attacks in two tracks; the weighted base needs no
+   such rule because overlap polyphony already reads the chord as a body.
 
 The motor ceiling is the one rule the owner stated as absolute: an amateur cannot
 "jump like a grasshopper" on one key, so two attacks of one pitch less than 125 ms
@@ -565,6 +569,7 @@ def merge_fragments(
     tremolo_tolerance_s: float = 0.010,
     stems: Sequence[str] | None = None,
     reason: str = REASON_MERGED,
+    features: "RawFeatureIndex | None" = None,
 ) -> MergeCounts:
     """Fold torn fragments of one press into one note, decision by decision.
 
@@ -594,6 +599,10 @@ def merge_fragments(
 
     ``velocity_soft=None`` disables the velocity rules and makes the function a
     pure gap merge; that is how :func:`humanize` runs the MIN_GAP safety net.
+
+    ``features`` is the :class:`RawFeatureIndex` the weighted split will read: every
+    fold is recorded there, so a press built from three fragments is clustered by the
+    features of its longest fragment instead of losing them.
 
     Returns :class:`MergeCounts` with the counters the sidecar reports.
     """
@@ -646,7 +655,7 @@ def merge_fragments(
                     and attack < motor_floor_s
                     and not (protected[index] and protected[previous])
                 ):
-                    _fold(kept, note, reason, counts.merged_motor, stem)
+                    _fold(kept, note, reason, counts.merged_motor, stem, features)
                     continue
                 if motor_floor_s > 0.0 and attack < motor_floor_s:
                     counts.kept_tremolo[stem] = counts.kept_tremolo.get(stem, 0) + 1
@@ -656,7 +665,7 @@ def merge_fragments(
                     continue
                 if pure_gap:
                     if gap < gap_s:
-                        _fold(kept, note, reason, counts.merged_gap, stem)
+                        _fold(kept, note, reason, counts.merged_gap, stem, features)
                     else:
                         counts.kept_gap[stem] = counts.kept_gap.get(stem, 0) + 1
                         kept, previous = note, index
@@ -676,7 +685,7 @@ def merge_fragments(
 
                 if merge:
                     bucket = counts.merged_velocity if by_velocity else counts.merged_gap
-                    _fold(kept, note, reason, bucket, stem)
+                    _fold(kept, note, reason, bucket, stem, features)
                     continue
 
                 if by_velocity:
@@ -732,6 +741,7 @@ def _fold(
     reason: str,
     bucket: dict[str, int],
     stem: str,
+    features: "RawFeatureIndex | None" = None,
 ) -> None:
     """Fold ``right`` into ``left``: one press, held, with the louder attack."""
     left.end = max(left.end, right.end)
@@ -739,6 +749,10 @@ def _fold(
         left.velocity = right.velocity
     left.confidence = max(left.confidence, right.confidence)
     left.flags = tuple(dict.fromkeys((*left.flags, *right.flags)))
+    if features is not None:
+        # The split's features were measured on the raw text; one press that absorbed
+        # a fragment must answer as one note, so the merge group is recorded here.
+        features.merge(left, right)
     _drop(right, f"{reason}:{left.pitch}")
     bucket[stem] = bucket.get(stem, 0) + 1
 
@@ -1710,12 +1724,17 @@ class SplitReport:
     would_tear: int = 0
     #: weighted base: half-width of the harmonic-attack window, milliseconds.
     harmony_ms: float | None = None
-    #: weighted base: the six weights the features were scaled with.
+    #: weighted base: what the features were measured on — ``raw``, i.e. the notes as
+    #: transcribed before the normalisation stage stretched them (see
+    #: :class:`RawFeatureIndex`).
+    basis: str = ""
+    #: weighted base: the seven weights the features were scaled with.
     weights: dict[str, float] = field(default_factory=dict)
     #: weighted base: new track name -> notes in it (``other.pad``: 171, ...).
     tracks: dict[str, int] = field(default_factory=dict)
-    #: weighted base: overlap polyphony of every candidate note, song-wide:
-    #: ``single`` (no other note overlaps), ``two_plus``, and the exact histogram.
+    #: weighted base: overlap polyphony of every candidate note, song-wide, measured
+    #: on the **raw** durations: ``single`` (no other note overlaps), ``two_plus``, the
+    #: exact histogram, ``mean_voices`` (cap 4) and the uncapped ``mean_polyphony``.
     polyphony: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
@@ -1732,6 +1751,7 @@ class SplitReport:
             "applied": self.applied,
             "threshold_ms": self.threshold_ms,
             "harmony_ms": self.harmony_ms,
+            "basis": self.basis,
             "weights": self.weights,
             "acc": self.acc,
             "lead": self.lead,
@@ -1825,16 +1845,248 @@ def split_by_duration(
 #: compounds (9, 14, 15, 16 semitones = a ninth, a tenth, an eleventh, a twelfth).
 HARMONIC_INTERVALS: Final[frozenset[int]] = frozenset({3, 4, 5, 7, 8, 9, 12, 14, 15, 16})
 
-#: Order of the six coordinates of the ``--split-basis weights`` feature vector; the
-#: sidecar writes every centroid under these names.
+#: Order of the seven coordinates of the ``--split-basis weights`` feature vector;
+#: the sidecar writes every centroid under these names.
 SPLIT_FEATURES: Final[tuple[str, ...]] = (
     "duration",
+    "top_voice",
     "polyphony",
     "attack_harmony",
     "velocity",
     "register",
     "metrical_position",
 )
+
+#: Position of every coordinate inside :data:`SPLIT_FEATURES`.  The cluster naming
+#: reads the axes by name, so reordering the tuple cannot silently swap two of them.
+FEATURE_INDEX: Final[dict[str, int]] = {
+    name: position for position, name in enumerate(SPLIT_FEATURES)
+}
+
+#: What the weighted split's features are measured on, written into ``humanize.json``:
+#: the notes as transcribed, before MERGE/LEGATO/MIN_DUR/QUANTIZE stretch them.
+SPLIT_BASIS_RAW: Final[str] = "raw"
+
+
+def top_voice_flags(
+    notes: Sequence[NoteEvent], neighbours: Sequence[Sequence[int]]
+) -> list[float]:
+    """``1.0`` for the highest note of every sounding stack, ``0.0`` for those under it.
+
+    ``neighbours`` is the overlap graph of :func:`_overlap_neighbours`, so the stack
+    of a note is the note plus everything it sounds together with (at least 20 ms of
+    shared sound).  The owner's rule: the top note of a stack is almost always the
+    melody or the counter-melody, and the notes below it are the accompaniment —
+    which is the only thing that tells a lead line from an inner voice of the same
+    length and loudness.  A lone note is the top of its own one-note stack.
+
+    Ties are broken by the earlier attack and then by the order in ``notes``, so a
+    doubled pitch has exactly one top voice and two runs always agree.  Returned in
+    the order of ``notes``.
+    """
+    flags: list[float] = []
+    for index, note in enumerate(notes):
+        best = (-note.pitch, note.start, index)
+        winner = index
+        for other in neighbours[index]:
+            candidate = (-notes[other].pitch, notes[other].start, other)
+            if candidate < best:
+                best, winner = candidate, other
+        flags.append(1.0 if winner == index else 0.0)
+    return flags
+
+
+@dataclass(slots=True)
+class RawNoteFeatures:
+    """One note's features **as transcribed**, before MERGE/LEGATO/MIN_DUR/QUANTIZE.
+
+    Everything the weighted split clusters is read from here and not from the note
+    itself: the normalisation stage stretches a tail by the ``play-speed`` profile
+    and by legato, and a stretched tail is how a single line came to look like a
+    thirteen-voice chord (a hand takes four).  The pitch and the attack never move,
+    so those two are the same before and after; the length and the overlap are not.
+    """
+
+    #: length of the note as the model reported it, seconds.
+    duration: float
+    #: number of *other* raw notes sounding together with it for at least 20 ms.
+    polyphony: int
+    #: ``1.0`` when it is the highest note of its raw stack, else ``0.0``.
+    top_voice: float
+    #: ``1.0`` when another raw attack within half a unit forms a chord interval.
+    attack_harmony: float
+    #: raw model velocity.
+    velocity: float
+    #: MIDI pitch.
+    pitch: float
+    #: closeness of the raw attack to the nearest beat, ``1`` on it and ``0`` between.
+    metrical_position: float
+
+
+class RawFeatureIndex:
+    """The weighted split's features, measured once on the notes as transcribed.
+
+    Built at the very start of :func:`humanize`, before MERGE folds a fragment into
+    its neighbour, before LEGATO carries a tail and before MIN_DUR stretches a short
+    note.  Every later step keeps the :class:`~stemscribe.transcription.NoteEvent`
+    objects it edits, so the index finds a surviving note by identity and hands back
+    the values it had on the raw text.
+
+    A note that MERGE folded into another leaves its identity behind: the surviving
+    note inherits the features of the **longest** member of its merge group, because
+    the longest fragment is the one that carries the musical meaning of the press
+    (a 600 ms held note with a 40 ms artefact glued to its end is still that held
+    note, not the artefact).
+    """
+
+    __slots__ = (
+        "bpm",
+        "overlap_min_s",
+        "harmony_s",
+        "_rows",
+        "_origins",
+        "_stacks",
+        "_polyphony_by_stem",
+        "_spans_by_stem",
+    )
+
+    def __init__(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        bpm: float,
+        settings: HumanizeSettings,
+        stems: Sequence[str] | None = None,
+    ) -> None:
+        self.bpm = float(bpm)
+        self.overlap_min_s = settings.split_overlap_min_s
+        self.harmony_s = settings.split_harmony_s(bpm)
+        self._rows: dict[int, RawNoteFeatures] = {}
+        self._origins: dict[int, list[NoteEvent]] = {}
+        self._stacks: dict[int, tuple[tuple[float, ...], tuple[int, ...]]] = {}
+        self._polyphony_by_stem: dict[str, list[int]] = {}
+        self._spans_by_stem: dict[str, list[tuple[float, float]]] = {}
+
+        grouped: dict[str, list[NoteEvent]] = {}
+        for note in notes:
+            if note.rejected:
+                continue
+            if stems is not None and note.stem not in stems:
+                continue
+            grouped.setdefault(note.stem, []).append(note)
+
+        for stem, group in sorted(grouped.items()):
+            ordered = sorted(group, key=lambda item: item.start)
+            others, neighbours = _overlap_neighbours(ordered, self.overlap_min_s)
+            tops = top_voice_flags(ordered, neighbours)
+            harmony = _harmonic_attacks(ordered, self.harmony_s)
+            metre = _metrical_positions(ordered, self.bpm)
+            # The bass is one line by definition: nothing sounds under it, so it can
+            # never be a melody over an accompaniment and its top-voice vote is 0.
+            is_bass = stem == "bass"
+            self._polyphony_by_stem[stem] = list(others)
+            self._spans_by_stem[stem] = [(note.start, note.end) for note in ordered]
+            for index, note in enumerate(ordered):
+                family = (index, *neighbours[index])
+                self._stacks[id(note)] = (
+                    tuple(sorted(float(ordered[position].pitch) for position in family)),
+                    tuple(sorted(id(ordered[position]) for position in family)),
+                )
+                self._rows[id(note)] = RawNoteFeatures(
+                    duration=note.duration,
+                    polyphony=others[index],
+                    top_voice=0.0 if is_bass else tops[index],
+                    attack_harmony=harmony[index],
+                    velocity=float(note.velocity),
+                    pitch=float(note.pitch),
+                    metrical_position=metre[index],
+                )
+                self._origins[id(note)] = [note]
+
+    def merge(self, keeper: NoteEvent, folded: NoteEvent) -> None:
+        """Record that MERGE folded ``folded`` into ``keeper`` (one press, one row)."""
+        sources = self._origins.get(id(keeper))
+        if sources is None:
+            sources = [keeper]
+            self._origins[id(keeper)] = sources
+        sources.extend(self._origins.pop(id(folded), [folded]))
+
+    def row(self, note: NoteEvent) -> RawNoteFeatures | None:
+        """The raw features of ``note`` itself, or ``None`` when it was not indexed."""
+        return self._rows.get(id(note))
+
+    def row_for(self, note: NoteEvent) -> RawNoteFeatures:
+        """The raw features a surviving note is clustered by.
+
+        Its own row, unless MERGE folded other fragments into it: then the row of the
+        longest member of the merge group, as :class:`RawFeatureIndex` explains.  A
+        note the index never saw (a caller that built the index on a different list)
+        is described by its current values, which is the honest fallback.
+        """
+        members = self._origins.get(id(note))
+        if not members:
+            return self._describe(note)
+        best: RawNoteFeatures | None = None
+        best_duration = -1.0
+        for member in members:
+            row = self._rows.get(id(member))
+            if row is None:
+                continue
+            if row.duration > best_duration + 1e-12:
+                best, best_duration = row, row.duration
+        return best if best is not None else self._describe(note)
+
+    def stack(self, note: NoteEvent) -> tuple[tuple[float, ...], tuple[int, ...]] | None:
+        """Pitches and identities of the raw stack ``note`` sounded in, if indexed."""
+        return self._stacks.get(id(note))
+
+    def mean_polyphony(self, stem: str) -> float:
+        """Mean number of *other* raw voices over every raw note of ``stem``."""
+        return _mean(self._polyphony_by_stem.get(stem, []))
+
+    def sounding_voices(self, stem: str) -> float:
+        """How many of the stem's raw notes sound together while the stem sounds.
+
+        The sweep integrates the number of notes sounding at every instant and
+        divides by the time the stem is not silent — a line with rests is one voice
+        while it plays, not a fraction of one.  This is the physical check behind
+        "a hand takes four": the mean per-note overlap counts a long note against
+        every attack under it, while this number is how thick the part is on the ear.
+        """
+        spans = self._spans_by_stem.get(stem)
+        if not spans:
+            return 0.0
+        edges: list[tuple[float, int]] = []
+        for start, end in spans:
+            edges.append((start, 1))
+            edges.append((end, -1))
+        edges.sort()
+        area = 0.0
+        sounding = 0.0
+        current = 0
+        previous: float | None = None
+        for moment, delta in edges:
+            if previous is not None and current > 0:
+                stretch = moment - previous
+                area += stretch * current
+                sounding += stretch
+            current += delta
+            previous = moment
+        return area / sounding if sounding > 1e-9 else 0.0
+
+    @staticmethod
+    def _describe(note: NoteEvent) -> RawNoteFeatures:
+        """A row built from the note as it stands — the fallback for an unindexed note."""
+        return RawNoteFeatures(
+            duration=note.duration,
+            polyphony=0,
+            top_voice=0.0,
+            attack_harmony=0.0,
+            velocity=float(note.velocity),
+            pitch=float(note.pitch),
+            metrical_position=0.0,
+        )
+
 
 
 def _percentile(values: Sequence[float], q: float) -> float:
@@ -2071,29 +2323,23 @@ def _choose_clusters(
 
 
 def _overload_stats(
-    notes: Sequence[NoteEvent], counts: Sequence[int], neighbours: Sequence[Sequence[int]]
+    counts: Sequence[int], stacks: Sequence[tuple[float, ...]]
 ) -> dict[str, Any]:
-    """Notes whose moment holds five or more voices, and the spread of that stack.
+    """Notes whose raw moment holds five or more voices, and the spread of that stack.
 
     A hand takes at most four notes; five sounding together is two sources — two
     hands on different parts, a guitar over a keyboard.  The register spread of the
     stack (max pitch − min pitch, semitones) says whether it is one wide chord or two
     instruments: a wide spread is the signature of two sources and is the case that
-    can earn a third track at k = 3.  ``counts`` are *other* notes, so a stack of
-    ``count + 1`` voices is overloaded when ``count >= 4``.
+    can earn a third track at k = 3.  ``counts`` are *other* notes on the raw text, so
+    a stack of ``count + 1`` voices is overloaded when ``count >= 4``.
     """
     overloaded = [index for index, count in enumerate(counts) if count >= 4]
-    spreads: list[float] = []
-    stacks: set[tuple[int, ...]] = set()
-    for index in overloaded:
-        stack = (index, *neighbours[index])
-        pitches = [float(notes[position].pitch) for position in stack]
-        spreads.append(max(pitches) - min(pitches))
-        stacks.add(tuple(sorted(stack)))
+    spreads = [max(stacks[index]) - min(stacks[index]) for index in overloaded]
     return {
         "notes": len(overloaded),
-        "share": round(len(overloaded) / len(notes), 3) if notes else 0.0,
-        "stacks": len(stacks),
+        "share": round(len(overloaded) / len(counts), 3) if counts else 0.0,
+        "stacks": len({stacks[index] for index in overloaded}),
         "spreads": spreads,
     }
 
@@ -2116,54 +2362,84 @@ def _metrical_positions(notes: Sequence[NoteEvent], bpm: float) -> list[float]:
     return positions
 
 
-def _cluster_kind(duration: float, polyphony: float) -> str:
-    """Name one cluster from its normalised duration and polyphony centroids.
+def _cluster_kind(duration: float, top_voice: float, register: float) -> str:
+    """Name one cluster from its duration, top-voice and register centroids.
 
-    * ``pad`` — long and (usually) thick: a held chord, a pad, an underlay;
-    * ``chords`` — polyphonic but not long: a comped chord figure;
-    * ``lead`` — one voice and not long: the line, a counter-melody, a fill.
+    * ``lead`` — the upper voice of the stacks, on the high side of the register:
+      the melody or the counter-melody (the owner's rule);
+    * ``pad`` — long and *not* the upper voice: a held chord, a pad, an underlay;
+    * ``chords`` — everything else: a comped figure that is neither the line nor a
+      long body.
     """
-    if duration >= 0.60 and polyphony >= 0.50:
+    if top_voice >= 0.50 and register >= 0.50:
+        return "lead"
+    if duration >= 0.50 and top_voice < 0.50:
         return "pad"
-    if polyphony >= 0.50:
-        return "chords"
-    if duration >= 0.50:
-        return "pad"
-    return "lead"
+    return "chords"
+
+
+def _pair_kinds(
+    duration: Sequence[float], top_voice: Sequence[float], register: Sequence[float]
+) -> list[str]:
+    """Name a two-cluster stem by the axis that actually separates the pair.
+
+    With k = 2 the two centroids are told apart either by length (a body against a
+    figure) or by the top-voice vote (a line against an accompaniment), and the
+    larger gap decides which reading is honest: ``pad``/``chords`` in the first case,
+    ``lead``/``chords`` — or ``lead``/``pad`` when the other one is long too — in the
+    second.
+    """
+    top_gap = abs(top_voice[0] - top_voice[1])
+    length_gap = abs(duration[0] - duration[1])
+    if length_gap >= top_gap:
+        pad = 0 if duration[0] > duration[1] else 1
+        return ["pad" if index == pad else "chords" for index in (0, 1)]
+    lead = 0 if top_voice[0] > top_voice[1] else 1
+    other = 1 - lead
+    second = "pad" if duration[other] >= 0.50 else "chords"
+    return [("lead" if index == lead else second) for index in (0, 1)]
 
 
 def cluster_kinds(centroids: Sequence[Sequence[float]]) -> list[str]:
-    """Unique automatic names of the clusters, read from their six-feature centroids.
+    """Unique automatic names of the clusters, read from their seven-feature centroids.
 
-    ``centroids`` are in :data:`SPLIT_FEATURES` order and normalised ``0..1``.  The
-    body cluster (duration + polyphony) is named first, then the rest; a name that is
-    already taken falls back to the closest unused one, so k = 2 yields the two names
-    that fit the data (``pad``+``lead`` or ``chords``+``lead``) and k = 3 yields
-    ``pad``, ``chords`` and ``lead``.  A single cluster is not renamed.
+    ``centroids`` are in :data:`SPLIT_FEATURES` order and normalised ``0..1``, so the
+    axes are read by :data:`FEATURE_INDEX` and not by position.  The line is named
+    first (``top_voice`` picks it, ``register`` breaks a tie), then the body
+    (``duration`` on a cluster that is *not* the line), and whatever is left is
+    ``chords``; k = 2 falls back to :func:`_pair_kinds` when both centroids read the
+    same.  A name that is already taken is replaced by the first unused one, so a
+    two-cluster stem never gets two tracks with one name and a single cluster is not
+    renamed.  The order of the returned names matches ``centroids``.
     """
     count = len(centroids)
     if count == 1:
         return ["single"]
-    order = sorted(
-        range(count),
-        key=lambda index: (-(centroids[index][0] + centroids[index][1]), index),
-    )
-    kinds = [""] * count
+    duration = [float(c[FEATURE_INDEX["duration"]]) for c in centroids]
+    top_voice = [float(c[FEATURE_INDEX["top_voice"]]) for c in centroids]
+    register = [float(c[FEATURE_INDEX["register"]]) for c in centroids]
+
+    kinds = [
+        _cluster_kind(duration[index], top_voice[index], register[index])
+        for index in range(count)
+    ]
+    if count == 2 and kinds[0] == kinds[1]:
+        kinds = _pair_kinds(duration, top_voice, register)
+
+    # A duplicate name goes to the cluster with the weaker claim (the shortest, the
+    # lowest voice), and the first unused name keeps the sidecar diffable.
+    claim = [duration[index] + top_voice[index] for index in range(count)]
     used: set[str] = set()
-    for index in order:
-        duration, polyphony = centroids[index][0], centroids[index][1]
-        kind = _cluster_kind(duration, polyphony)
+    named = [""] * count
+    for index in sorted(range(count), key=lambda item: (-claim[item], item)):
+        kind = kinds[index]
         if kind in used:
-            if polyphony >= 0.50:
-                preferences = ("chords", "pad", "lead")
-            elif duration >= 0.50:
-                preferences = ("pad", "chords", "lead")
-            else:
-                preferences = ("lead", "chords", "pad")
-            kind = next(name for name in preferences if name not in used)
-        kinds[index] = kind
+            kind = next(
+                name for name in ("chords", "pad", "lead") if name not in used
+            )
+        named[index] = kind
         used.add(kind)
-    return kinds
+    return named
 
 
 def split_by_weights(
@@ -2172,16 +2448,31 @@ def split_by_weights(
     bpm: float,
     settings: HumanizeSettings,
     stems: Sequence[str] | None = None,
+    features: RawFeatureIndex | None = None,
 ) -> SplitReport:
-    """Divide every selected stem by k-means in a six-feature weighted space.
+    """Divide every selected stem by k-means in a seven-feature weighted space.
 
-    Each accepted note gets six features, every one normalised to ``0..1`` inside
+    The features are read from ``features`` — the :class:`RawFeatureIndex` the
+    pipeline built on the **raw** notes — and never from the note objects: by the time
+    the split runs, MERGE has folded fragments into presses, LEGATO has carried tails
+    and MIN_DUR has stretched short notes, so a note's current length says how long it
+    is *heard*, not how many fingers held it.  Read on the stretched lengths, a padded
+    tail made a single line look like a thirteen-voice chord; a hand takes four.  A
+    direct call without an index builds one from ``notes`` as they stand.
+
+    Each accepted note gets seven features, every one normalised to ``0..1`` inside
     its own stem:
 
-    * **duration** — ``(duration - p10) / (p90 - p10)``.  The owner's physical
+    * **duration** — ``(raw duration - p10) / (p90 - p10)``.  The owner's physical
       argument: a pad, an underlay, a held chord cannot play fast.
-    * **polyphony by overlap** — how many *other* notes sound together with it for at
-      least 20 ms, normalised on a **four-voice** chord: 1 voice → 0, 4 voices (3
+    * **top voice** — ``1`` when the note is the highest of every raw note it sounds
+      together with, else ``0``; always ``0`` for the bass.  The owner's rule: the
+      upper note of a stack is the melody or the counter-melody, the notes below it
+      are the accompaniment.  This is the axis that lets ``.lead`` exist at all —
+      ``other`` holds almost no single notes (1 and 7 of 843), so a line has to be
+      recognised *inside* a stack, not by standing alone.
+    * **polyphony by overlap** — how many *other* raw notes sound together with it for
+      at least 20 ms, normalised on a **four-voice** chord: 1 voice → 0, 4 voices (3
       others) → 1, and 5+ voices stay at 1.  The corrected chord test: a rolled chord
       or an arpeggio has staggered attacks but overlapping notes, and the count does
       not depend on the tempo.
@@ -2194,13 +2485,13 @@ def split_by_weights(
     * **metrical position** — ``1 - distance_to_nearest_beat / half_beat``: a note on
       the beat gets 1, a note halfway between two beats gets 0.
 
-    The six features are multiplied by the config weights (the scale of each axis,
+    The seven features are multiplied by the config weights (the scale of each axis,
     sum 1.0) and the weighted vectors are clustered by :func:`kmeans_vectors` for
     k = 1, 2, 3; the largest k that passes :func:`_choose_clusters` is used.  Clusters
-    are **named from their centroids**, not from a rank: the long+polyphonic one is
-    ``.pad``, a polyphonic short one is ``.chords``, a single-voice one is ``.lead``;
-    k = 2 gives the two names that fit the centroids.  The weighted sum of the same
-    features is kept only as a diagnostic ``score`` column in the sidecar.
+    are **named from their centroids**, not from a rank: high top voice on a high
+    register is ``.lead``, a long cluster that is not the line is ``.pad``, the rest is
+    ``.chords``; k = 2 is named by the axis that separates the two.  The weighted sum of
+    the same features is kept only as a diagnostic ``score`` column in the sidecar.
 
     ``stems`` limits the work to those stems; ``None`` touches every accepted note.
     """
@@ -2210,7 +2501,14 @@ def split_by_weights(
         mode="weights",
         harmony_ms=_ms(harmony_s),
         weights=weights.as_dict(),
+        basis=SPLIT_BASIS_RAW,
     )
+    index = (
+        features
+        if features is not None
+        else RawFeatureIndex(notes, bpm=bpm, settings=settings, stems=stems)
+    )
+    scale = [getattr(weights, name) for name in SPLIT_FEATURES]
     grouped: dict[str, list[NoteEvent]] = {}
     for note in notes:
         if note.rejected:
@@ -2220,14 +2518,26 @@ def split_by_weights(
         grouped.setdefault(note.stem, []).append(note)
 
     histogram: dict[int, int] = {}
+    voice_samples: list[int] = []
+    overlap_samples: list[int] = []
     overload_notes = 0
     overload_stacks = 0
     overload_spreads: list[float] = []
     for stem, group in sorted(grouped.items()):
         ordered = sorted(group, key=lambda item: item.start)
-        durations = [note.duration for note in ordered]
-        velocities = [float(note.velocity) for note in ordered]
-        pitches = [float(note.pitch) for note in ordered]
+        raw = [index.row_for(note) for note in ordered]
+        durations = [row.duration for row in raw]
+        velocities = [row.velocity for row in raw]
+        pitches = [row.pitch for row in raw]
+        polyphony = [row.polyphony for row in raw]
+        # The owner's physical cap: a hand takes four notes, so a fifth sounding note
+        # is two sources and the voice count stops at 4 (the feature is normalised on
+        # the same four: 1 voice -> 0, 4 voices -> 1).
+        voices = [min(4, count + 1) for count in polyphony]
+        stacks = [
+            stack[0] if stack is not None else (row.pitch,)
+            for stack, row in zip((index.stack(note) for note in ordered), raw)
+        ]
 
         velocity_median = median(velocities)
         iqr = _percentile(velocities, 75.0) - _percentile(velocities, 25.0)
@@ -2240,37 +2550,29 @@ def split_by_weights(
         duration_feature = _normalise_percentiles(durations)
         velocity_feature = _normalise_percentiles(velocity_raw)
         register_feature = _normalise_percentiles(register_raw)
-        polyphony, neighbours = _overlap_neighbours(ordered, settings.split_overlap_min_s)
-        # 1 voice (no other note) -> 0, 4 voices (3 others) -> 1, and a pile of 5+
-        # voices does not push the score past 1: the owner's hand takes at most four
-        # notes, so five sounding notes are already two sources — a fact for the
-        # sidecar, not a louder chord vote that would drag the clustering.
+        # The same cap as ``voices``, as the 0..1 feature: 1 voice (no other note) -> 0,
+        # 4 voices (3 others) -> 1, and a pile of 5+ raw notes sounding together does
+        # not push the axis past 1.
         polyphony_feature = [min(1.0, count / 3.0) for count in polyphony]
-        harmony_feature = _harmonic_attacks(ordered, harmony_s)
-
-        metre_feature = _metrical_positions(ordered, bpm)
+        top_feature = [row.top_voice for row in raw]
+        harmony_feature = [row.attack_harmony for row in raw]
+        metre_feature = [row.metrical_position for row in raw]
         rows = [
             [
-                duration_feature[index],
-                polyphony_feature[index],
-                harmony_feature[index],
-                velocity_feature[index],
-                register_feature[index],
-                metre_feature[index],
+                duration_feature[index_of_note],
+                top_feature[index_of_note],
+                polyphony_feature[index_of_note],
+                harmony_feature[index_of_note],
+                velocity_feature[index_of_note],
+                register_feature[index_of_note],
+                metre_feature[index_of_note],
             ]
-            for index in range(len(ordered))
+            for index_of_note in range(len(ordered))
         ]
         # The weights are the scale of each axis, not a coefficient of a score: the
         # vector is weighted first and only then clustered.
         vectors = [
-            [
-                weights.duration * row[0],
-                weights.polyphony * row[1],
-                weights.attack_harmony * row[2],
-                weights.velocity * row[3],
-                weights.register * row[4],
-                weights.metrical_position * row[5],
-            ]
+            [scale[position] * value for position, value in enumerate(row)]
             for row in rows
         ]
 
@@ -2281,19 +2583,16 @@ def split_by_weights(
             for index_of_cluster in range(clusters)
         ]
         normalised = [
-            _mean_vector([rows[index] for index in members]) if members else [0.0] * 6
+            _mean_vector([rows[index] for index in members])
+            if members
+            else [0.0] * len(SPLIT_FEATURES)
             for members in members_by_cluster
         ]
         kinds = cluster_kinds(normalised)
-        # Diagnostic only: the weighted sum of the same six features, never the base
+        # Diagnostic only: the weighted sum of the same seven features, never the base
         # of the split.  It lets the owner compare a cluster with the old score model.
         scores = [
-            weights.duration * row[0]
-            + weights.polyphony * row[1]
-            + weights.attack_harmony * row[2]
-            + weights.velocity * row[3]
-            + weights.register * row[4]
-            + weights.metrical_position * row[5]
+            sum(scale[position] * value for position, value in enumerate(row))
             for row in rows
         ]
 
@@ -2314,17 +2613,33 @@ def split_by_weights(
                         "duration_ms": round(
                             _mean([durations[index] for index in members]) * 1000.0, 1
                         ),
+                        "top_voice": round(
+                            _mean([top_feature[index] for index in members]), 2
+                        ),
+                        "voices": round(
+                            _mean([voices[index] for index in members]), 2
+                        ),
                         "polyphony": round(
                             _mean([polyphony[index] for index in members]), 2
                         ),
-                        "attack_harmony": round(normalised[index_of_cluster][2], 2),
+                        "attack_harmony": round(
+                            normalised[index_of_cluster][
+                                FEATURE_INDEX["attack_harmony"]
+                            ],
+                            2,
+                        ),
                         "velocity": round(
                             _mean([velocities[index] for index in members]), 1
                         ),
                         "register": round(
                             _mean([pitches[index] for index in members]), 1
                         ),
-                        "metrical_position": round(normalised[index_of_cluster][5], 2),
+                        "metrical_position": round(
+                            normalised[index_of_cluster][
+                                FEATURE_INDEX["metrical_position"]
+                            ],
+                            2,
+                        ),
                         "score": round(
                             _mean([scores[index] for index in members]), 3
                         ),
@@ -2339,15 +2654,25 @@ def split_by_weights(
                 note.stem = f"{stem}.{kinds[label]}"
             report.applied = True
 
+        voice_samples.extend(voices)
+        overlap_samples.extend(polyphony)
         for count in polyphony:
             histogram[count] = histogram.get(count, 0) + 1
-        overload = _overload_stats(ordered, polyphony, neighbours)
+        overload = _overload_stats(polyphony, stacks)
         overload_notes += overload["notes"]
         overload_stacks += overload["stacks"]
         overload_spreads.extend(overload["spreads"])
         report.stems[stem] = {
             "notes": len(ordered),
             "attack_rate": round(attack_density(ordered), 2),
+            # ``mean_voices`` is the playable number (cap 4, the owner's hand);
+            # ``mean_polyphony`` is the uncapped count of other notes under the note
+            # (the same field the pre-29.12 report had), and ``sounding_voices`` is
+            # how thick the stem is at an average moment of the raw timeline.
+            "mean_voices": round(_mean(voices), 2),
+            "mean_polyphony": round(_mean(polyphony), 2),
+            "mean_top_voice": round(_mean(top_feature), 2),
+            "sounding_voices": round(index.sounding_voices(stem), 2),
             "k": clusters,
             "reason": reason,
             "score": {
@@ -2367,6 +2692,10 @@ def split_by_weights(
             "single": singles,
             "two_plus": total - singles,
             "share_two_plus": round((total - singles) / total, 3),
+            # The playable average (cap 4) and the uncapped per-note count of other
+            # notes under the note — the number the pre-29.12 report printed.
+            "mean_voices": round(_mean(voice_samples), 2),
+            "mean_polyphony": round(_mean(overlap_samples), 2),
             "by_count": {str(count): histogram[count] for count in sorted(histogram)},
             "overload": {
                 "notes": overload_notes,
@@ -2387,6 +2716,7 @@ def _split_stems(
     thresholds: Thresholds,
     config: HumanizeSettings,
     melodic: Sequence[str],
+    features: RawFeatureIndex | None = None,
 ) -> SplitReport:
     """Run the requested split base on the stems that need it, or say why not.
 
@@ -2398,9 +2728,10 @@ def _split_stems(
     density and dividing a sparse part would tear a phrase, not an accompaniment.
 
     Two bases: ``--split-basis weights`` (the score model of
-    :func:`split_by_weights`) and, for compatibility, ``--split-duration`` with its
-    length threshold (:func:`split_by_duration`).  A stem the weighted model cannot
-    separate stays whole (k = 1) and keeps its name.
+    :func:`split_by_weights`, which reads ``features`` — the index of the raw notes)
+    and, for compatibility, ``--split-duration`` with its length threshold
+    (:func:`split_by_duration`).  A stem the weighted model cannot separate stays
+    whole (k = 1) and keeps its name.
     """
     if config.split_basis == "off" and config.split_duration_s(thresholds.bpm) is None:
         return SplitReport(mode="off")
@@ -2422,7 +2753,11 @@ def _split_stems(
 
     if config.split_basis == "weights":
         report = split_by_weights(
-            notes, bpm=thresholds.bpm, settings=config, stems=candidates
+            notes,
+            bpm=thresholds.bpm,
+            settings=config,
+            stems=candidates,
+            features=features,
         )
         if not candidates:
             report.warnings.append(_no_candidates_warning(config, rates))
@@ -2696,6 +3031,16 @@ def humanize(
     # profile by definition.  A slow profile never loosens it.
     short_threshold = min(thresholds.unit_s, thresholds.min_duration_s)
     before = _stem_snapshot(notes, grid, thresholds.unit_s, short_threshold)
+    # The weighted split's features are measured here, on the **raw** notes: from the
+    # next line on, MERGE folds fragments, LEGATO carries tails and MIN_DUR stretches
+    # short notes, and a stretched length is how one line came to look like a
+    # thirteen-voice chord (a hand takes four).  The index keeps the values by note
+    # identity and is handed to the split at the end of the stage.
+    features = (
+        RawFeatureIndex(notes, bpm=thresholds.bpm, settings=config)
+        if config.split_basis == "weights"
+        else None
+    )
 
     # 1. MERGE — velocity first, gap second, a chord decided as a body.
     _emit(
@@ -2717,6 +3062,7 @@ def humanize(
         velocity_hard=thresholds.merge_velocity_hard,
         chord_window_s=thresholds.chord_window_s,
         stems=melodic,
+        features=features,
     )
 
     # 2. MIN_GAP + MOTOR — the safety net of every stem: 1/32 of silence, and no
@@ -2734,6 +3080,7 @@ def humanize(
         motor_floor_s=thresholds.motor_floor_s,
         tremolo_series=thresholds.tremolo_series,
         tremolo_tolerance_s=thresholds.tremolo_step_tolerance_s,
+        features=features,
     )
 
     # 3. KEY FILTER — opt-in, against the tonality of the analysis.  It runs before
@@ -2904,11 +3251,12 @@ def humanize(
     stats.totals["short_without_room"] = starved
     stats.totals["short_without_room_share"] = _share(starved, total_unit)
 
-    # 10. SPLIT — the last step, after the durations are final: the line between a
-    #     chord and a line is the *length of the note as it will be heard*, not the
-    #     length the model first reported.  Renaming the stem is all that happens
-    #     (the notes keep their time and velocity), so ``off`` restores one track.
-    split_report = _split_stems(notes, thresholds, config, melodic)
+    # 10. SPLIT — the last step, but its features were measured on the raw text (see
+    #     ``features`` above): a legato tail or a play-speed stretch says how long a
+    #     note is heard, not how many voices sounded.  Renaming the stem is all that
+    #     happens (the notes keep their time and velocity), so ``off`` restores one
+    #     track.
+    split_report = _split_stems(notes, thresholds, config, melodic, features=features)
     stats.split = split_report.as_dict()
     for warning in split_report.warnings:
         stats.warnings.append(warning)

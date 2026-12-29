@@ -20,6 +20,7 @@ from stemscribe.config import (
     slugify,
 )
 from stemscribe.export import dumps_meta, meta_payload
+from stemscribe.humanize import SPLIT_FEATURES
 from stemscribe.rhythm import AnalysisResult
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -168,17 +169,17 @@ def test_split_basis_is_off_by_default_and_carries_the_owner_weights() -> None:
 
     assert humanize.split_basis == "off"
     weights = humanize.split_weights
-    assert (weights.duration, weights.polyphony, weights.attack_harmony) == (
-        0.35,
+    # The owner's seven weights of 29.12.2026: the length axis stays the largest, the
+    # new top-voice axis is second, the chord/overlap axis third.
+    assert (weights.duration, weights.top_voice, weights.polyphony) == (
+        0.30,
         0.25,
-        0.10,
+        0.15,
     )
-    assert (weights.velocity, weights.register, weights.metrical_position) == (
-        0.10,
-        0.10,
-        0.10,
-    )
+    assert (weights.attack_harmony, weights.velocity) == (0.05, 0.10)
+    assert (weights.register, weights.metrical_position) == (0.10, 0.05)
     assert sum(weights.as_dict().values()) == pytest.approx(1.0)
+    assert list(weights.as_dict()) == list(SPLIT_FEATURES)
 
 
 def test_the_harmony_window_is_half_a_sixteenth_and_clamped() -> None:

@@ -33,6 +33,7 @@ from stemscribe.humanize import (
     align_stems,
     attack_density,
     chords_of,
+    cluster_kinds,
     close_short_gaps,
     count_close_pairs,
     count_short_notes,
@@ -60,6 +61,10 @@ from stemscribe.humanize import (
     tremolo_mask,
     velocity_floor,
     write_stats,
+    FEATURE_INDEX,
+    RawFeatureIndex,
+    SPLIT_FEATURES,
+    top_voice_flags,
 )
 from stemscribe.rhythm import AnalysisResult, KeyEstimate
 from stemscribe.transcription import NoteEvent
@@ -2185,28 +2190,38 @@ def test_kmeans_is_deterministic_and_orders_centroids_by_duration() -> None:
     assert all(vectors[index][0] < 0.30 for index, label in enumerate(labels) if label == 0)
 
 
-def test_the_weighted_split_names_the_long_chord_cluster_pad() -> None:
-    """The centroid, not a rank, names the cluster: 1.2 s three-voice chords are pads."""
+def test_the_weighted_split_names_the_pad_and_the_lead_from_the_centroids() -> None:
+    """The centroid, not a rank, names the cluster.
+
+    The 1.2 s three-voice chords separate into their body (long, top voice 0 — the
+    two lower notes of each chord) and their upper note; the upper note sits low, so
+    it is a chord tone, while the short high line is the lead: high top voice *and*
+    high register, exactly the owner's rule.
+    """
     notes = weighted_mix()
 
     report = split_by_weights(notes, bpm=BPM, settings=weights_settings())
 
     assert report.mode == "weights" and report.applied is True
-    assert set(report.tracks) == {"other.pad", "other.lead"}
-    assert {item.stem for item in notes} == {"other.pad", "other.lead"}
+    assert set(report.tracks) == {"other.pad", "other.chords", "other.lead"}
+    assert {item.stem for item in notes} == {"other.pad", "other.chords", "other.lead"}
     stem = report.stems["other"]
-    assert stem["k"] == 2
+    assert stem["k"] == 3
     pad = next(item for item in stem["clusters"] if item["kind"] == "pad")
     lead = next(item for item in stem["clusters"] if item["kind"] == "lead")
+    chords = next(item for item in stem["clusters"] if item["kind"] == "chords")
     assert pad["mean"]["duration_ms"] > lead["mean"]["duration_ms"]
     assert pad["mean"]["polyphony"] == pytest.approx(2.0)
     assert lead["mean"]["polyphony"] == pytest.approx(0.0)
     assert pad["centroid"]["duration"] > lead["centroid"]["duration"]
     assert pad["centroid"]["polyphony"] > lead["centroid"]["polyphony"]
-    assert set(pad["centroid"]) == {
-        "duration", "polyphony", "attack_harmony",
-        "velocity", "register", "metrical_position",
-    }
+    # The lead's top-voice vote is 1 on a high register; the pad's body never is the
+    # upper voice of its stack, and the upper note of a *low* chord is still a chord.
+    assert lead["centroid"]["top_voice"] == pytest.approx(1.0)
+    assert pad["centroid"]["top_voice"] == pytest.approx(0.0)
+    assert lead["centroid"]["register"] > chords["centroid"]["register"]
+    assert chords["mean"]["top_voice"] == pytest.approx(1.0)
+    assert set(pad["centroid"]) == set(SPLIT_FEATURES)
 
 
 def test_the_weighted_split_leaves_one_track_when_the_spread_is_small() -> None:
@@ -2260,8 +2275,10 @@ def test_humanize_runs_the_weighted_split_and_writes_its_clusters() -> None:
 
     assert stats.split["mode"] == "weights"
     assert stats.split["applied"] is True
-    assert stats.split["weights"]["duration"] == pytest.approx(0.35)
-    assert stats.split["weights"]["metrical_position"] == pytest.approx(0.10)
+    assert stats.split["weights"]["duration"] == pytest.approx(0.30)
+    assert stats.split["weights"]["top_voice"] == pytest.approx(0.25)
+    assert stats.split["weights"]["metrical_position"] == pytest.approx(0.05)
+    assert stats.split["basis"] == "raw"
     assert stats.split["harmony_ms"] == pytest.approx(85.0, abs=0.5)
     assert set(stats.split["tracks"]) <= {"other.pad", "other.chords", "other.lead"}
     assert sum(stats.split["tracks"].values()) == len(notes)
@@ -2279,7 +2296,9 @@ def test_the_weighted_split_is_written_into_the_sidecar(tmp_path: Path) -> None:
     assert block["polyphony"]["single"] > 0
     assert block["polyphony"]["by_count"]
     clusters = block["stems"]["other"]["clusters"]
-    assert {item["name"] for item in clusters} == {"other.pad", "other.lead"}
+    assert {item["name"] for item in clusters} == {
+        "other.pad", "other.chords", "other.lead",
+    }
     assert all("centroid" in item and "score" in item["mean"] for item in clusters)
     # The score is only a diagnostic column now, not the base of the split.
     assert block["stems"]["other"]["score"]["mean"] > 0.0
@@ -2297,3 +2316,104 @@ def test_a_sparse_stem_is_not_divided_by_the_weighted_base() -> None:
     assert stats.split["applied"] is False
     assert stats.split["warnings"]
     assert {item.stem for item in notes} == {"other"}
+
+
+# --- the features are read on the raw notes (owner's correction of 29.12.2026) --
+
+
+def centroid(**values: float) -> list[float]:
+    """A normalised centroid vector in :data:`SPLIT_FEATURES` order, zeros by default."""
+    return [float(values.get(name, 0.0)) for name in SPLIT_FEATURES]
+
+
+def test_top_voice_is_the_upper_note_of_a_stack_and_never_the_bass() -> None:
+    """The highest note of every sounding stack is the line; the bass never votes."""
+    chord = [note(72, 0.20, 0.90, stem="other"), note(60, 0.0, 1.0, stem="other"),
+             note(67, 0.0, 1.0, stem="other")]
+    stack = [note(36, 0.0, 1.0, stem="bass"), note(48, 0.0, 1.0, stem="bass")]
+
+    index = RawFeatureIndex(
+        [*chord, *stack], bpm=BPM, settings=HumanizeSettings(split_basis="weights")
+    )
+
+    assert [index.row(item).top_voice for item in chord] == [1.0, 0.0, 0.0]
+    # Two bass notes are still one line: nothing sounds under a bass, so it never
+    # claims the melody of a stack it does not have.
+    assert [index.row(item).top_voice for item in stack] == [0.0, 0.0]
+
+
+def test_top_voice_flags_a_lone_note_as_the_top_of_its_own_stack() -> None:
+    notes = [note(60, 0.0, 0.5), note(64, 1.0, 1.5)]
+
+    flags = top_voice_flags(notes, [[], []])
+
+    assert flags == [1.0, 1.0]
+
+
+def test_polyphony_and_duration_are_measured_before_the_profile_stretches_a_tail() -> None:
+    """A single line stays a single line whatever the play-speed profile does.
+
+    Twelve short notes 250 ms apart: LEGATO and MIN_DUR stretch each of them past the
+    distance to the next attack, so read *after* normalisation they all overlap and
+    the stem looks polyphonic (that is how 13.7 voices appeared in a pad cluster).  On
+    the raw text they share no sound at all, and the split must report 0.
+    """
+    notes = [
+        note(60 + index % 5, index * 0.25, index * 0.25 + 0.06, stem="other", velocity=90)
+        for index in range(12)
+    ]
+
+    stats = humanize(
+        notes, bpm=BPM, settings=HumanizeSettings(split_basis="weights", play_speed=1.5)
+    )
+
+    stem = stats.split["stems"]["other"]
+    assert stem["mean_polyphony"] == pytest.approx(0.0)
+    assert stem["mean_voices"] == pytest.approx(1.0)      # one note, one voice
+    assert stem["sounding_voices"] == pytest.approx(1.0)  # ...and it is alone on the ear
+    assert stats.split["polyphony"]["single"] == 12
+    assert stats.split["polyphony"]["two_plus"] == 0
+    # ...while the notes really are heard longer than they were transcribed: the
+    # stretch is real, it is just not a voice.
+    assert max(item.duration for item in notes) > 0.06
+
+
+def test_a_merged_press_is_clustered_by_its_longest_fragment() -> None:
+    """MERGE folds a fragment away; the press answers with the longest fragment's row.
+
+    The keeper here is the *short* fragment (it attacks first), so the inheritance rule
+    is what the test sees: without it the press would be clustered as a 50 ms blip.
+    """
+    blip = note(60, 0.0, 0.05, stem="other", velocity=90)
+    held = note(60, 0.06, 0.66, stem="other", velocity=92)
+    later = note(64, 1.00, 1.05, stem="other", velocity=90)
+    notes = [blip, held, later]
+
+    index = RawFeatureIndex(notes, bpm=BPM, settings=HumanizeSettings(split_basis="weights"))
+    merge_fragments(notes, gap_s=0.10, features=index)
+
+    assert held.rejected is True
+    assert index.row(blip).duration == pytest.approx(0.05)
+    # ...but the press is clustered as the 600 ms note it really is, not the blip.
+    assert index.row_for(blip).duration == pytest.approx(0.60)
+    assert index.row_for(later).duration == pytest.approx(0.05)
+
+
+def test_a_two_cluster_split_is_named_by_the_axis_that_separates_it() -> None:
+    """k = 2: a length gap reads pad/chords, a top-voice gap reads lead/chords."""
+    long_body = centroid(duration=0.90, top_voice=0.05, register=0.30, polyphony=0.8)
+    short_figure = centroid(duration=0.10, top_voice=0.20, register=0.60, polyphony=0.4)
+    line = centroid(duration=0.30, top_voice=0.95, register=0.85, polyphony=0.2)
+    under = centroid(duration=0.32, top_voice=0.10, register=0.55, polyphony=0.5)
+
+    assert cluster_kinds([long_body, short_figure]) == ["pad", "chords"]
+    assert cluster_kinds([under, line]) == ["chords", "lead"]
+
+
+def test_cluster_kinds_names_the_upper_low_note_a_chord_tone_not_a_lead() -> None:
+    """``lead`` needs the high register as well as the high top voice (owner's rule)."""
+    body = centroid(duration=1.0, top_voice=0.0, register=0.1, polyphony=0.7)
+    upper = centroid(duration=1.0, top_voice=1.0, register=0.2, polyphony=0.7)
+    line = centroid(duration=0.1, top_voice=1.0, register=0.9, polyphony=0.0)
+
+    assert cluster_kinds([body, upper, line]) == ["pad", "chords", "lead"]

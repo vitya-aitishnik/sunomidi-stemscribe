@@ -456,44 +456,62 @@ def split_duration_ms(value: str | float) -> float | None:
 
 @dataclass(slots=True, frozen=True)
 class SplitWeights:
-    """Weights of the six features of the ``--split-basis weights`` model.
+    """Weights of the seven features of the ``--split-basis weights`` model.
 
-    Each feature is normalised to ``0..1`` inside its own stem, then **multiplied by
-    its weight** and the weighted vector is clustered by k-means: the weight is the
-    scale of the axis, not a coefficient of a single score.  So raising ``duration``
-    pulls the clusters apart along the length axis, and raising ``polyphony`` pulls
-    them apart along the overlap axis — the owner can tilt the model without changing
-    the decision rule.  The weights must sum to exactly 1.
+    Each feature is measured on the notes **as transcribed** — before MERGE,
+    LEGATO, MIN_DUR or QUANTIZE touch them (see
+    :class:`~stemscribe.humanize.RawFeatureIndex`) — normalised to ``0..1`` inside
+    its own stem, then **multiplied by its weight** and the weighted vector is
+    clustered by k-means: the weight is the scale of the axis, not a coefficient of
+    a single score.  So raising ``duration`` pulls the clusters apart along the
+    length axis, and raising ``polyphony`` pulls them apart along the overlap axis
+    — the owner can tilt the model without changing the decision rule.  The weights
+    must sum to exactly 1.
+
+    **Top voice** is the melody axis: the highest note of a sounding stack is almost
+    always the melody or the counter-melody, the notes under it are the
+    accompaniment.  It is the only feature that separates a lead line from an inner
+    voice of the same length and loudness, which is why it carries the second
+    largest scale (0.25).
 
     **Polyphony by overlap** carries the chord/line distinction: a note that sounds
     together with three others is a chord, a pad or an underlay whatever the attacks
     say.  The owner's correction: simultaneity of *attacks* is the wrong test for a
     piano — a rolled chord, a guitar arpeggio and a drum roll spread their attacks
     over 30–150 ms and are still one chord.  Overlap sees through that and does not
-    depend on the tempo.  **Duration** is the largest single scale (0.35), because a
-    pad physically cannot play fast.  **Attack harmony** is a small auxiliary axis:
-    two attacks within half a unit whose pitches form a chord interval.  **Metrical
-    position** tells a downbeat pad from a syncopated line, and velocity/register
-    separate a melody from an inner line that shares its lengths.
+    depend on the tempo.  Both overlap features are read on the raw note lengths: a
+    legato tail or a ``play-speed`` stretch says how long the note is *heard*, not
+    how many fingers held it, and a padded tail can make a single line look like a
+    thirteen-voice chord.
+
+    **Duration** is the largest single scale (0.30), because a pad physically cannot
+    play fast.  **Attack harmony** is a small auxiliary axis: two attacks within
+    half a unit whose pitches form a chord interval.  **Metrical position** tells a
+    downbeat pad from a syncopated line, and velocity/register separate a melody
+    from an inner line that shares its lengths.
     """
 
     #: ``(duration - p10) / (p90 - p10)``: long notes score high (the pad/body).
-    duration: float = 0.35
+    duration: float = 0.30
+    #: 1 when this note is the highest of every note it sounds together with, 0 when
+    #: another voice sits above it.  Always 0 for the bass, which has no melody under it.
+    top_voice: float = 0.25
     #: number of *other* notes overlapping this one by at least 20 ms: 1 voice -> 0,
     #: 4 voices (3 others) -> 1; a 5+ voice stack stays at 1.
-    polyphony: float = 0.25
+    polyphony: float = 0.15
     #: 1 when another attack within half a unit forms a chord interval with this note.
-    attack_harmony: float = 0.10
+    attack_harmony: float = 0.05
     #: ``(velocity - median) / IQR``, normalised by the stem's percentiles.
     velocity: float = 0.10
     #: pitch relative to the stem's median, normalised by the stem's percentiles.
     register: float = 0.10
     #: closeness to the nearest beat: 1 on the beat, 0 halfway between two beats.
-    metrical_position: float = 0.10
+    metrical_position: float = 0.05
 
     def __post_init__(self) -> None:
         names = (
             "duration",
+            "top_voice",
             "polyphony",
             "attack_harmony",
             "velocity",
@@ -519,6 +537,7 @@ class SplitWeights:
         """The weights as written into the ``split`` block of ``humanize.json``."""
         return {
             "duration": self.duration,
+            "top_voice": self.top_voice,
             "polyphony": self.polyphony,
             "attack_harmony": self.attack_harmony,
             "velocity": self.velocity,
