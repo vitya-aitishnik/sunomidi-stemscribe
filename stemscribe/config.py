@@ -37,6 +37,10 @@ DEFAULT_BPM: Final[float] = 120.0
 #: transcribed timing.
 QUANTIZE_MODES: Final[tuple[str, ...]] = ("off", "1/16", "1/8")
 
+#: Modes of the key filter (``--key-filter``): ``off`` keeps every note, ``safe``
+#: drops only short quiet notes outside the scale, ``strict`` drops all of them.
+KEY_FILTER_MODES: Final[tuple[str, ...]] = ("off", "safe", "strict")
+
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 
 
@@ -328,20 +332,44 @@ class MelodicSettings:
 class HumanizeSettings:
     """Tunables of the notation cleanup before export (see :mod:`stemscribe.humanize`).
 
-    A transcription model reports what it heard, not how a player plays: one held
-    note comes back as three fragments with 20-60 ms of silence between them, a
-    grace note is 15 ms long, and every stem carries the model's own latency, so
-    the kit and the piano sit a few milliseconds apart.  The stage after M5 fixes
-    exactly those three things, and every threshold follows the tempo: at 88 BPM
-    a sixteenth is 170 ms, so "half a sixteenth" is 85 ms; at 60 BPM the same
-    figure is 125 ms and a fixed millisecond constant would be wrong.
+    The profile is **an amateur who can play** — a competent listener with an
+    instrument, not a session player and not the model's own report.  Two
+    priorities decide every number here: a note starts where the count says it
+    starts, and it is not torn in the middle.  Long notes are also much easier to
+    trim in a DAW than a row of fragments to glue back together.
+
+    **One unit is a sixteenth of a beat** (``beat / 4``): 170 ms at 88.24 BPM.  Every
+    window of the stage is a share of that unit, clamped so that a very fast and a
+    very slow song both get playable numbers (at 60 BPM a sixteenth is 250 ms and
+    merging 125 ms of silence would swallow real repeated notes):
+
+    * ``merge_window = clamp(0.5 unit, 60, 140)`` — silence under which two
+      fragments of one pitch are one press (85 ms at 88 BPM);
+    * ``min_gap      = clamp(0.25 unit, 45, 90)`` — the hard floor under which two
+      attacks are one attack (45 ms at 88 BPM, a 1/32);
+    * ``min_duration = clamp(unit, 100, 250)`` — a note shorter than the unit is
+      model debris, not articulation (170 ms at 88 BPM);
+    * ``legato tail  = 0.75 unit`` — how far a clipped tail is carried when nothing
+      follows it in the stem (127 ms at 88 BPM).
+
+    Three rules do *not* scale with tempo, because they describe a body and not a
+    bar:
+
+    * **the motor ceiling** — a hand cannot repeat one key faster than eight times
+      a second, so two attacks of one pitch closer than ``motor_floor_s`` (125 ms)
+      are one press whatever their velocities.  The one exception is a tremolo: a
+      series of three or more repeats spaced evenly (within
+      ``tremolo_step_tolerance_s``) is a deliberate effect and is left alone;
+    * **velocity** — one strike at one strength is one press (``merge_velocity_soft``),
+      two strikes 28 or more apart were really played twice (``merge_velocity_hard``),
+      and in between the gap decides;
+    * **the chord** — notes starting together are decided as a body.
     """
 
-    #: MERGE: share of a sixteenth note within which two fragments of one pitch
-    #: are one press, clamped into ``merge_min_s``..``merge_max_s``.
+    #: MERGE: share of a unit within which two fragments of one pitch are one press.
     merge_share: float = 0.5
-    merge_min_s: float = 0.030
-    merge_max_s: float = 0.080
+    merge_min_s: float = 0.060
+    merge_max_s: float = 0.140
 
     #: MERGE by velocity (the owner's rule, independent of tempo): two fragments
     #: whose velocities differ by at most this are the same press torn apart by the
@@ -356,22 +384,37 @@ class HumanizeSettings:
     #: is merged or kept as a body, not pitch by pitch (owner's rule).
     chord_window_s: float = 0.015
 
-    #: MIN_DUR: the same half-sixteenth, clamped wider — a real eighth-note
-    #: staccato at 60 BPM is 125 ms and must survive.
-    min_duration_share: float = 0.5
-    min_duration_min_s: float = 0.030
-    min_duration_max_s: float = 0.120
+    #: MOTOR: fastest repetition of one pitch a hand can strike — 8 attacks a
+    #: second.  Anything closer is one press, whatever the velocity difference.
+    motor_floor_s: float = 0.125
+    #: ...unless the repeats are an evenly spaced series of this many notes, i.e. a
+    #: tremolo, which is a technique and not a model artefact.
+    tremolo_series: int = 3
+    #: how equal the steps of a tremolo have to be (owner's ±10 ms).
+    tremolo_step_tolerance_s: float = 0.010
+
+    #: MIN_DUR: one unit — a note shorter than the subdivision the grid counts in
+    #: cannot be played as written, it is debris.
+    min_duration_share: float = 1.0
+    min_duration_min_s: float = 0.100
+    min_duration_max_s: float = 0.250
 
     #: MIN_GAP: two attacks of one pitch closer than this are one attack.  The
-    #: plan calls it a 1/32 note; numerically it is a quarter of a sixteenth
-    #: (≈42 ms at 88 BPM), which is where a double trigger starts to sound.
+    #: plan calls it a 1/32 note; numerically it is a quarter of a unit.
     min_gap_share: float = 0.25
-    min_gap_min_s: float = 0.020
+    min_gap_min_s: float = 0.045
     min_gap_max_s: float = 0.090
 
+    #: LEGATO: a tail that nothing follows is carried to this share of a unit.
+    legato_tail_share: float = 0.75
+    #: LEGATO: a note is "clipped" — and therefore carried to the next attack of
+    #: its stem — when less than this share of a unit of silence is left before
+    #: that attack (and always when the note is shorter than the unit).
+    legato_trigger_share: float = 0.5
+
     #: a too-short note is deleted instead of extended when its velocity is below
-    #: this percentile of the song — a quiet 15 ms blip is model debris, a loud
-    #: one is a real grace note and gets lengthened.
+    #: this percentile of the song — a quiet blip is model debris, a loud one is a
+    #: real grace note and gets lengthened.
     quiet_percentile: float = 20.0
 
     #: ALIGN: compensate the per-stem latency measured against the 1/16 grid.
@@ -382,17 +425,44 @@ class HumanizeSettings:
     #: placement (swing, rubato, a wrong bar) — warn and leave the stem alone.
     align_max_shift_s: float = 0.040
 
-    #: QUANTIZE: ``off``, ``1/16`` or ``1/8``; opt-in, the model's timing is kept
-    #: by default.
-    quantize: str = "off"
+    #: QUANTIZE: ``off``, ``1/16`` or ``1/8``.  On by default: an amateur plays
+    #: *around* the grid for feel, so the attacks are pulled to it while the move
+    #: stays inside ``quantize_max_share`` of a step.
+    quantize: str = "1/16"
     #: an attack is only snapped when the move stays inside this share of a step.
     quantize_max_share: float = 0.30
 
+    #: KEY FILTER: ``off`` (default), ``safe`` or ``strict``, against the key of
+    #: ``meta.json``.  ``safe`` drops a note outside the scale only when it is both
+    #: shorter than the unit and quieter than the median of its stem — the profile of
+    #: an artefact, not of a blue note the player meant.  ``strict`` drops every note
+    #: outside the scale, for a song that stays in one key.
+    key_filter: str = "off"
+    #: below this key confidence neither mode removes anything: a doubtful tonality
+    #: must not delete notes, the sidecar says so instead.
+    key_confidence_min: float = 0.60
+
     def __post_init__(self) -> None:
         for name in ("merge_min_s", "merge_max_s", "min_duration_min_s",
-                     "min_duration_max_s", "min_gap_min_s", "min_gap_max_s"):
+                     "min_duration_max_s", "min_gap_min_s", "min_gap_max_s",
+                     "motor_floor_s"):
             if getattr(self, name) <= 0.0:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if self.tremolo_series < 3:
+            raise ValueError(f"tremolo_series must be >= 3, got {self.tremolo_series}")
+        if self.tremolo_step_tolerance_s < 0.0:
+            raise ValueError(
+                "tremolo_step_tolerance_s must be >= 0, got "
+                f"{self.tremolo_step_tolerance_s}"
+            )
+        if not 0.0 < self.legato_tail_share <= 2.0:
+            raise ValueError(
+                f"legato_tail_share must be in (0, 2], got {self.legato_tail_share}"
+            )
+        if not 0.0 < self.legato_trigger_share <= 2.0:
+            raise ValueError(
+                f"legato_trigger_share must be in (0, 2], got {self.legato_trigger_share}"
+            )
         if self.merge_min_s >= self.merge_max_s:
             raise ValueError("merge_min_s must be smaller than merge_max_s")
         if not 0 <= self.merge_velocity_soft < self.merge_velocity_hard <= 127:
@@ -436,6 +506,15 @@ class HumanizeSettings:
             raise ValueError(
                 f"quantize_max_share must be in (0, 1], got {self.quantize_max_share}"
             )
+        if self.key_filter not in KEY_FILTER_MODES:
+            expected = ", ".join(KEY_FILTER_MODES)
+            raise ValueError(
+                f"key_filter must be one of {expected}, got {self.key_filter!r}"
+            )
+        if not 0.0 <= self.key_confidence_min <= 1.0:
+            raise ValueError(
+                f"key_confidence_min must be in [0, 1], got {self.key_confidence_min}"
+            )
 
     # --- tempo-dependent thresholds -------------------------------------------
 
@@ -445,24 +524,39 @@ class HumanizeSettings:
         return 60.0 / tempo
 
     def sixteenth_s(self, bpm: float) -> float:
-        """Seconds per sixteenth note at ``bpm``."""
+        """Seconds per sixteenth note at ``bpm`` — the **unit** of this profile."""
         return self.beat_s(bpm) / 4.0
+
+    #: the unit of the whole stage is a sixteenth of a beat.
+    unit_s = sixteenth_s
 
     def merge_gap_s(self, bpm: float) -> float:
         """Gap under which two same-pitch fragments are one press."""
-        return _clamp(self.merge_share * self.sixteenth_s(bpm), self.merge_min_s, self.merge_max_s)
+        return _clamp(self.merge_share * self.unit_s(bpm), self.merge_min_s, self.merge_max_s)
 
     def min_duration_s(self, bpm: float) -> float:
         """Shortest note worth keeping, or the length a shorter one is stretched to."""
         return _clamp(
-            self.min_duration_share * self.sixteenth_s(bpm),
+            self.min_duration_share * self.unit_s(bpm),
             self.min_duration_min_s,
             self.min_duration_max_s,
         )
 
     def min_gap_s(self, bpm: float) -> float:
         """Distance under which two attacks of one pitch are one attack."""
-        return _clamp(self.min_gap_share * self.sixteenth_s(bpm), self.min_gap_min_s, self.min_gap_max_s)
+        return _clamp(self.min_gap_share * self.unit_s(bpm), self.min_gap_min_s, self.min_gap_max_s)
+
+    def legato_tail_s(self, bpm: float) -> float:
+        """How far a clipped tail is carried when nothing follows it in the stem."""
+        return _clamp(
+            self.legato_tail_share * self.unit_s(bpm),
+            self.min_duration_min_s,
+            self.min_duration_max_s,
+        )
+
+    def legato_trigger_s(self, bpm: float) -> float:
+        """Silence before the next attack under which a tail counts as clipped."""
+        return self.legato_trigger_share * self.unit_s(bpm)
 
     def quantize_step_s(self, bpm: float, mode: str | None = None) -> float | None:
         """Grid step of the requested quantisation, or ``None`` when it is off."""
@@ -472,7 +566,7 @@ class HumanizeSettings:
         if selected == "off":
             return None
         division = 2 if selected == "1/8" else 4
-        return self.sixteenth_s(bpm) * (4.0 / division)
+        return self.unit_s(bpm) * (4.0 / division)
 
 
 @dataclass(slots=True)
@@ -524,6 +618,12 @@ class Settings:
             raise ValueError(
                 f"unknown quantize mode {self.humanize.quantize!r}; expected one of {expected}"
             )
+        if self.humanize.key_filter not in KEY_FILTER_MODES:
+            expected = ", ".join(KEY_FILTER_MODES)
+            raise ValueError(
+                f"unknown key filter mode {self.humanize.key_filter!r}; "
+                f"expected one of {expected}"
+            )
 
     # --- paths -----------------------------------------------------------------
 
@@ -560,7 +660,8 @@ class Settings:
     @classmethod
     def from_cli(cls, *, out: Path | None = None, device: str = "auto", jobs: int = 1,
                  force: bool = False, model: str | None = None,
-                 segment: int | None = None, quantize: str | None = None) -> Settings:
+                 segment: int | None = None, quantize: str | None = None,
+                 key_filter: str | None = None) -> Settings:
         """Build settings from already-parsed command line options."""
         settings = cls()
         if out is not None:
@@ -573,4 +674,6 @@ class Settings:
             settings.models = replace(settings.models, separator=model)
         if quantize is not None:
             settings.humanize = replace(settings.humanize, quantize=quantize)
+        if key_filter is not None:
+            settings.humanize = replace(settings.humanize, key_filter=key_filter)
         return settings

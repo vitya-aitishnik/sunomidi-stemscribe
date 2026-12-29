@@ -25,6 +25,7 @@ from .config import (
     APP_NAME,
     APP_VERSION,
     DEVICES,
+    KEY_FILTER_MODES,
     QUANTIZE_MODES,
     SEPARATION_MODELS,
     SUPPORTED_EXTENSIONS,
@@ -202,7 +203,15 @@ def build_parser() -> argparse.ArgumentParser:
                 choices=QUANTIZE_MODES,
                 default=None,
                 help="привязка атак к сетке: off, 1/16 или 1/8 "
-                     "(по умолчанию off; сдвиг не больше 30%% шага)",
+                     "(по умолчанию 1/16; сдвиг не больше 30%% шага)",
+            )
+            sub.add_argument(
+                "--key-filter",
+                choices=KEY_FILTER_MODES,
+                default=None,
+                help="фильтр по тональности из meta.json: off (по умолчанию), "
+                     "safe (только короткие тихие ноты вне лада), "
+                     "strict (все ноты вне лада)",
             )
     return parser
 
@@ -230,6 +239,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         model=args.model,
         segment=args.segment,
         quantize=getattr(args, "quantize", None),
+        key_filter=getattr(args, "key_filter", None),
     )
 
 

@@ -16,23 +16,31 @@ from pathlib import Path
 import pytest
 
 from stemscribe.cli import build_parser, main
-from stemscribe.config import QUANTIZE_MODES, HumanizeSettings, Settings
+from stemscribe.config import KEY_FILTER_MODES, QUANTIZE_MODES, HumanizeSettings, Settings
 from stemscribe.humanize import (
     PAIR_WINDOW_S,
     REASON_MERGED,
+    REASON_OUT_OF_KEY,
     REASON_SHORT_QUIET,
     align_stems,
     chords_of,
+    close_short_gaps,
     count_close_pairs,
+    count_short_notes,
+    drop_quiet_debris,
     enforce_min_duration,
+    extend_legato,
+    filter_by_key,
     grid_times,
     humanize,
+    key_scale_pitch_classes,
     measure_stem_offsets,
     median_offset,
     merge_fragments,
     nearest_grid,
     quantize_notes,
     thresholds_for,
+    tremolo_mask,
     velocity_floor,
     write_stats,
 )
@@ -73,8 +81,18 @@ def accepted(notes: list[NoteEvent]) -> list[NoteEvent]:
     return [item for item in notes if not item.rejected]
 
 
-def analysis(bpm: float = BPM, beats: int = 9, *, start: float = 0.0) -> AnalysisResult:
-    """A steady 4/4 grid of ``beats`` beats, one downbeat every four."""
+def analysis(
+    bpm: float = BPM,
+    beats: int = 9,
+    *,
+    start: float = 0.0,
+    key: KeyEstimate | None = None,
+) -> AnalysisResult:
+    """A steady 4/4 grid of ``beats`` beats, one downbeat every four.
+
+    The key defaults to C major with the confidence the real analysis reports on
+    the test song (0.86) — a filter test needs a tonality the detector trusts.
+    """
     period = 60.0 / bpm
     position = tuple(start + index * period for index in range(beats))
     return AnalysisResult(
@@ -82,7 +100,7 @@ def analysis(bpm: float = BPM, beats: int = 9, *, start: float = 0.0) -> Analysi
         beats=position,
         downbeats=position[::4],
         time_signature=(4, 4),
-        key=KeyEstimate(),
+        key=key if key is not None else KeyEstimate(tonic="C", mode="major", confidence=0.86),
         duration=beats * period,
     )
 
@@ -90,12 +108,13 @@ def analysis(bpm: float = BPM, beats: int = 9, *, start: float = 0.0) -> Analysi
 def merge(notes: list[NoteEvent], **kwargs: object):
     """``merge_fragments`` with the production thresholds at the test tempo."""
     options = {
-        "gap_s": 0.080,
-        "min_gap_s": 0.0425,
+        "gap_s": 0.085,
+        "min_gap_s": 0.045,
         "max_gap_s": 0.120,
         "velocity_soft": 12,
         "velocity_hard": 28,
         "chord_window_s": 0.015,
+        "motor_floor_s": 0.125,
     }
     options.update(kwargs)
     return merge_fragments(notes, **options)  # type: ignore[arg-type]
@@ -106,38 +125,59 @@ def merge(notes: list[NoteEvent], **kwargs: object):
 
 def test_thresholds_follow_the_tempo() -> None:
     """The same rules resolve to different milliseconds at different BPM."""
-    fast = thresholds_for(120.0)
-    slow = thresholds_for(60.0)
+    fast = thresholds_for(120.0)                 # unit = 125 ms
+    slow = thresholds_for(60.0)                  # unit = 250 ms
 
     assert fast.beat_s == pytest.approx(0.5)
-    assert fast.merge_gap_s == pytest.approx(0.0625)      # half of a 125 ms sixteenth
-    assert fast.min_duration_s == pytest.approx(0.0625)
-    assert fast.min_gap_s == pytest.approx(0.03125)
+    assert fast.unit_s == pytest.approx(0.125)
+    assert fast.merge_gap_s == pytest.approx(0.0625)      # half a unit, 62.5 ms
+    assert fast.min_duration_s == pytest.approx(0.125)    # one unit
+    assert fast.min_gap_s == pytest.approx(0.045)         # 31 ms, clamped up
 
     assert slow.beat_s == pytest.approx(1.0)
-    assert slow.merge_gap_s == pytest.approx(0.080)       # 125 ms, clamped to the cap
-    assert slow.min_duration_s == pytest.approx(0.120)    # 125 ms, clamped to the cap
+    assert slow.unit_s == pytest.approx(0.25)
+    assert slow.merge_gap_s == pytest.approx(0.125)       # half a unit
+    assert slow.min_duration_s == pytest.approx(0.250)    # one unit
     assert slow.min_gap_s == pytest.approx(0.0625)
 
 
 def test_thresholds_are_clamped_at_extreme_tempos() -> None:
-    """A very fast song must not get a 10 ms merge window or a 15 ms minimum note."""
-    frantic = thresholds_for(300.0)
+    """A fast song must not get a 10 ms merge window or a 15 ms minimum note."""
+    frantic = thresholds_for(300.0)              # unit = 50 ms
 
-    assert frantic.merge_gap_s == pytest.approx(0.030)
-    assert frantic.min_duration_s == pytest.approx(0.030)
-    assert frantic.min_gap_s == pytest.approx(0.020)
+    assert frantic.merge_gap_s == pytest.approx(0.060)
+    assert frantic.min_duration_s == pytest.approx(0.100)
+    assert frantic.min_gap_s == pytest.approx(0.045)
+
+
+def test_legato_windows_follow_the_unit() -> None:
+    """The carried tail is 3/4 of a unit, the trigger half of it."""
+    resolved = thresholds_for(BPM)
+
+    assert resolved.legato_tail_s == pytest.approx(0.75 * resolved.unit_s)
+    assert resolved.legato_trigger_s == pytest.approx(0.5 * resolved.unit_s)
 
 
 def test_thresholds_at_the_test_song_tempo() -> None:
-    """88.24 BPM, the recording the owner heard: 80 / 42.5 / 85 ms."""
+    """88.24 BPM, the recording the owner heard: unit 170 ms → 85 / 45 / 170."""
     resolved = thresholds_for(BPM)
 
     assert resolved.beat_s * 1000.0 == pytest.approx(680.0, abs=0.5)
-    assert resolved.merge_gap_s * 1000.0 == pytest.approx(80.0)
-    assert resolved.min_gap_s * 1000.0 == pytest.approx(42.5, abs=0.5)
-    assert resolved.min_duration_s * 1000.0 == pytest.approx(85.0, abs=0.5)
-    assert resolved.quantize_step_s is None
+    assert resolved.unit_s * 1000.0 == pytest.approx(170.0, abs=0.5)
+    assert resolved.merge_gap_s * 1000.0 == pytest.approx(85.0, abs=0.5)
+    assert resolved.min_gap_s * 1000.0 == pytest.approx(45.0, abs=0.5)
+    assert resolved.min_duration_s * 1000.0 == pytest.approx(170.0, abs=0.5)
+    # Quantisation is on by default, on the unit itself (169.99 ms at 88.24 BPM).
+    assert resolved.quantize_step_s == pytest.approx(resolved.unit_s)
+
+
+def test_motor_ceiling_does_not_depend_on_tempo() -> None:
+    """A hand is a hand: eight attacks a second at any tempo."""
+    for bpm in (55.0, 88.24, 140.0, 200.0):
+        resolved = thresholds_for(bpm)
+        assert resolved.motor_floor_s == pytest.approx(0.125)
+        assert resolved.tremolo_series == 3
+        assert resolved.tremolo_step_tolerance_s == pytest.approx(0.010)
 
 
 def test_velocity_thresholds_do_not_depend_on_tempo() -> None:
@@ -275,20 +315,20 @@ def test_different_velocities_are_a_real_repetition() -> None:
     assert counts.kept_repeat == {"bass": 1}
     assert counts.gap_normalized == {"bass": 1}
     kept = accepted(notes)
-    assert kept[1].start == pytest.approx(1.200 + 0.0425, abs=1e-4)
+    assert kept[1].start == pytest.approx(1.200 + 0.045, abs=1e-4)
 
 
 def test_in_between_velocities_are_decided_by_the_gap() -> None:
-    """12 < |Δv| < 28: the gap decides, at half a sixteenth."""
+    """12 < |Δv| < 28: the gap decides, at half a unit (85 ms at 88 BPM)."""
     near = [note(45, 1.000, 1.200, velocity=80), note(45, 1.240, 1.400, velocity=62)]
     far = [note(45, 1.000, 1.200, velocity=80), note(45, 1.300, 1.500, velocity=62)]
 
     near_counts = merge(near)
     far_counts = merge(far)
 
-    assert len(accepted(near)) == 1                # 40 ms gap < 80 ms window
+    assert len(accepted(near)) == 1                # 40 ms gap < 85 ms window
     assert near_counts.merged_gap == {"bass": 1}
-    assert len(accepted(far)) == 2                 # 100 ms gap > 80 ms window
+    assert len(accepted(far)) == 2                 # 100 ms gap > 85 ms window
     assert far_counts.kept_gap == {"bass": 1}
 
 
@@ -470,6 +510,7 @@ def test_a_genuinely_short_note_is_still_cleaned_up_after_the_merges() -> None:
 
 
 def test_a_short_but_loud_note_survives_as_a_lengthened_note() -> None:
+    """A loud 40 ms attack is a real note: LEGATO carries it to one unit."""
     notes = [
         note(45, 1.000, 1.040, velocity=110),
         note(45, 1.300, 1.500, velocity=100),
@@ -478,8 +519,8 @@ def test_a_short_but_loud_note_survives_as_a_lengthened_note() -> None:
     stats = humanize(notes, bpm=BPM)
 
     assert not notes[0].rejected
-    assert notes[0].duration == pytest.approx(0.085, abs=1e-4)
-    assert stats.totals["extended"] == 1
+    assert notes[0].duration == pytest.approx(0.170, abs=1e-4)
+    assert stats.totals["legato"] == 1
 
 
 # --- align ----------------------------------------------------------------------
@@ -631,28 +672,31 @@ def test_humanize_reports_what_it_did_per_stem_and_in_total() -> None:
     assert stats.stems["bass"]["merged_gap"] == 1        # velocities were 15 apart
     assert stats.stems["bass"]["kept_repeat"] == 1       # 35 apart: really played twice
     assert stats.stems["bass"]["deleted"] == 1           # the 10-velocity blip
-    assert stats.stems["bass"]["extended"] == 1          # the loud 15 ms note
+    assert stats.stems["bass"]["legato"] == 1            # the loud 15 ms note
     assert stats.stems["bass"]["pairs_before"] == 2
-    assert stats.stems["bass"]["pairs_after"] == 1
-    assert stats.stems["drums"]["merged_min_gap"] == 1     # the kit is cleaned by MIN_GAP
-    assert stats.thresholds["merge_gap_ms"] == pytest.approx(80.0)
+    assert stats.stems["bass"]["pairs_after"] == 0
+    # The kit is cleaned by the motor ceiling: one piece, 60 ms apart.
+    assert stats.stems["drums"]["merged_motor"] == 1
+    assert stats.stems["drums"]["gaps_closed"] == 0       # percussion keeps its gaps
+    assert stats.thresholds["merge_gap_ms"] == pytest.approx(85.0)
+    assert stats.thresholds["motor_floor_ms"] == pytest.approx(125.0)
     assert stats.reference_stem == "other"
 
 
 def test_humanize_merges_more_at_a_faster_tempo() -> None:
-    """The gap window really is a fraction of a sixteenth, not a constant."""
-    slow_notes = [note(45, 1.0, 1.20, velocity=80), note(45, 1.258, 1.50, velocity=80)]
-    fast_notes = [note(45, 1.0, 1.20, velocity=80), note(45, 1.258, 1.50, velocity=80)]
+    """The gap window really is a fraction of the unit, not a constant."""
+    notes = [note(45, 1.0, 1.20, velocity=80), note(45, 1.280, 1.50, velocity=65)]
 
     # Velocities are equal, so the tempo would not matter — make them differ into
     # the "gap decides" band (12 < |Δv| < 28).
-    slow_notes[1].velocity = fast_notes[1].velocity = 65
-    slow = humanize(slow_notes, bpm=60.0)
-    fast = humanize(fast_notes, bpm=140.0)
+    slow = humanize([note(45, 1.0, 1.20, velocity=80), note(45, 1.280, 1.50, velocity=65)],
+                    bpm=60.0)
+    fast = humanize([note(45, 1.0, 1.20, velocity=80), note(45, 1.280, 1.50, velocity=65)],
+                    bpm=140.0)
 
-    # 60 BPM: half a sixteenth is 125 ms -> 58 ms of silence is one press.
+    # 60 BPM: half a unit is 125 ms -> 80 ms of silence is one press.
     assert slow.totals["merged_gap"] == 1
-    # 140 BPM: half a sixteenth is 54 ms -> two separate presses.
+    # 140 BPM: half a unit is 54 ms, clamped up to 60 -> two separate presses.
     assert fast.totals["merged_gap"] == 0
 
 
@@ -679,13 +723,26 @@ def test_humanize_quantizes_to_the_sixteenth_grid_when_asked() -> None:
         assert item.start == pytest.approx(index * BEAT, abs=1e-9)
 
 
-def test_humanize_leaves_the_timing_alone_by_default() -> None:
+def test_humanize_quantizes_to_the_grid_by_default() -> None:
+    """The owner asked for the grid on by default — 1/16, at most 30 % of a step."""
     notes = [
         note(45, index * BEAT + 0.020, index * BEAT + 0.30, velocity=100)
         for index in range(4)
     ]
 
     stats = humanize(notes, bpm=BPM, analysis=analysis())
+
+    assert stats.totals["quantized"] == 4
+    assert accepted(notes)[0].start == pytest.approx(0.0, abs=1e-9)
+
+
+def test_humanize_can_still_be_told_to_leave_the_timing_alone() -> None:
+    notes = [
+        note(45, index * BEAT + 0.020, index * BEAT + 0.30, velocity=100)
+        for index in range(4)
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), quantize="off")
 
     assert stats.totals["quantized"] == 0
     assert accepted(notes)[0].start == pytest.approx(0.020)
@@ -699,6 +756,20 @@ def test_close_pair_metric_matches_the_owner_complaint() -> None:
     assert PAIR_WINDOW_S == pytest.approx(0.080)
 
 
+def test_the_summary_line_names_the_profile_and_both_criteria() -> None:
+    notes = [
+        note(45, index * BEAT + 0.020, index * BEAT + 0.30, velocity=100)
+        for index in range(4)
+    ]
+
+    line = humanize(notes, bpm=BPM, analysis=analysis()).summary_line()
+
+    assert "любитель+" in line
+    assert "моторика" in line
+    assert "рваных пар" in line
+    assert "короче 1/16" in line
+
+
 def test_humanize_stats_are_written_as_json(tmp_path: Path) -> None:
     notes = [note(45, 1.0, 1.2, velocity=100), note(45, 1.25, 1.5, velocity=90)]
     stats = humanize(notes, bpm=BPM, analysis=analysis())
@@ -707,12 +778,464 @@ def test_humanize_stats_are_written_as_json(tmp_path: Path) -> None:
     payload = json.loads(path.read_text(encoding="utf-8"))
 
     assert payload["milestone"] == "M5.5"
-    assert payload["thresholds"]["min_duration_ms"] == pytest.approx(85.0, abs=0.5)
+    assert payload["profile"] == "amateur+"
+    assert payload["thresholds"]["unit_ms"] == pytest.approx(170.0, abs=0.5)
+    assert payload["thresholds"]["min_duration_ms"] == pytest.approx(170.0, abs=0.5)
+    assert payload["thresholds"]["motor_floor_ms"] == pytest.approx(125.0, abs=0.5)
+    assert payload["acceptance"]["torn_pairs_limit"] == 0.05
+    assert "passed" in payload["acceptance"]
     assert payload["thresholds"]["merge_velocity_soft"] == 12
     assert payload["stems"]["bass"]["merged_velocity"] == 1
     assert payload["totals"]["notes_after"] == 1
     for key in ("merged_velocity", "merged_gap", "merged_min_gap", "kept_repeat", "kept_gap"):
         assert key in payload["totals"]
+
+
+
+# --- the motor ceiling (owner's rule 1) -----------------------------------------
+
+
+def test_two_attacks_of_one_pitch_closer_than_a_hand_are_one_press() -> None:
+    """125 ms is a hard ceiling: 55 against 110 in velocity still means one press."""
+    notes = [note(45, 1.000, 1.050, velocity=110), note(45, 1.060, 1.120, velocity=55)]
+
+    counts = merge(notes)
+
+    assert len(accepted(notes)) == 1
+    assert counts.merged_motor == {"bass": 1}
+    assert counts.kept_repeat == {}
+
+
+def test_the_motor_ceiling_needs_a_series_to_call_it_a_tremolo() -> None:
+    """Two fast repeats are still one press — a tremolo is three or more."""
+    notes = [note(45, 1.000, 1.050, velocity=110), note(45, 1.100, 1.150, velocity=40)]
+
+    counts = merge(notes)
+
+    assert len(accepted(notes)) == 1
+    assert counts.merged_motor == {"bass": 1}
+
+
+def test_an_evenly_spaced_run_of_three_is_a_tremolo() -> None:
+    """The motor ceiling must not fold a deliberate shake into one long note."""
+    notes = [
+        note(45, 1.000 + index * 0.080, 1.050 + index * 0.080, velocity=90 + (index % 2) * 40)
+        for index in range(3)
+    ]
+
+    counts = merge(notes)
+
+    assert len(accepted(notes)) == 3
+    assert counts.merged_motor == {}
+    assert counts.kept_tremolo == {"bass": 2}
+
+
+def test_uneven_fast_repeats_are_not_a_tremolo() -> None:
+    """70 ms then 130 ms is not a series, so the first pair is one press."""
+    notes = [
+        note(45, 1.000, 1.040, velocity=110),
+        note(45, 1.070, 1.110, velocity=50),
+        note(45, 1.200, 1.240, velocity=45),
+    ]
+
+    counts = merge(notes)
+
+    assert counts.merged_motor == {"bass": 1}            # 70 ms: faster than a hand
+    assert counts.kept_repeat == {"bass": 1}             # 130 ms on, 65 apart in velocity
+    assert len(accepted(notes)) == 2
+
+
+def test_tremolo_mask_marks_the_whole_run() -> None:
+    notes = [note(45, index * 0.08, index * 0.08 + 0.05) for index in range(4)]
+
+    protected = tremolo_mask(notes, series=3, tolerance_s=0.010)
+
+    assert protected == [True, True, True, True]
+
+
+def test_the_motor_ceiling_reaches_the_kit() -> None:
+    """A doubled trigger 50 ms apart is debris on any voice."""
+    notes = [
+        note(42, 1.00, 1.04, stem="drums", velocity=90),
+        note(42, 1.05, 1.09, stem="drums", velocity=60),
+    ]
+
+    stats = humanize(notes, bpm=BPM)
+
+    assert len(accepted(notes)) == 1
+    assert stats.stems["drums"]["merged_motor"] == 1
+
+
+# --- legato (owner's rule 3) ----------------------------------------------------
+
+
+def legato(notes: list[NoteEvent], **kwargs: object) -> dict[str, int]:
+    """``extend_legato`` with the production numbers at the test tempo."""
+    options = {
+        "tail_s": 0.1275,
+        "trigger_s": 0.085,
+        "min_duration_s": 0.170,
+        "cap_s": 0.170,
+        "chord_window_s": 0.015,
+    }
+    options.update(kwargs)
+    return extend_legato(notes, **options)  # type: ignore[arg-type]
+
+
+def test_legato_carries_a_clipped_tail_to_the_next_attack_of_the_stem() -> None:
+    """A bass note is held until the next finger, whatever pitch that finger plays."""
+    notes = [note(45, 1.0, 1.10, velocity=90), note(48, 1.15, 1.40, velocity=90)]
+
+    extended = legato(notes)
+
+    assert extended == {"bass": 1}
+    assert notes[0].end == pytest.approx(1.15)
+
+
+def test_legato_never_carries_more_than_one_unit() -> None:
+    """Past a unit it is a pedal, not a finger: articulation survives a slow tempo."""
+    notes = [note(45, 1.0, 1.02, velocity=90), note(45, 2.00, 2.40, velocity=90)]
+
+    extended = legato(notes)
+
+    assert extended == {"bass": 1}
+    assert notes[0].end == pytest.approx(1.170)
+
+
+def test_legato_falls_back_to_the_tail_when_nothing_follows() -> None:
+    notes = [note(45, 1.0, 1.05, velocity=90)]
+
+    extended = legato(notes)
+
+    assert extended == {"bass": 1}
+    assert notes[0].end == pytest.approx(1.1275)
+
+
+def test_legato_leaves_a_held_note_alone() -> None:
+    """300 ms in, 300 ms of silence to the next attack: nothing was clipped."""
+    notes = [note(45, 1.0, 1.30, velocity=90), note(48, 1.60, 1.90, velocity=90)]
+
+    assert legato(notes) == {}
+    assert notes[0].end == pytest.approx(1.30)
+
+
+def test_legato_never_overlaps_the_next_attack_of_the_same_pitch() -> None:
+    notes = [note(45, 1.0, 1.05, velocity=90), note(45, 1.14, 1.40, velocity=90)]
+
+    legato(notes)
+
+    assert notes[0].end == pytest.approx(1.14)
+
+
+def test_legato_does_not_move_an_attack() -> None:
+    """Only the release is carried; every start stays where the player put it."""
+    notes = [note(45, 1.0, 1.05, velocity=90), note(48, 1.30, 1.50, velocity=90)]
+    starts = [item.start for item in notes]
+
+    legato(notes)
+
+    assert [item.start for item in notes] == starts
+
+
+# --- the touch-up pass (owner's "не рвано" after the grid move) ----------------
+
+
+def test_a_short_hole_between_two_presses_is_closed() -> None:
+    notes = [note(45, 1.00, 1.20, velocity=90), note(45, 1.26, 1.50, velocity=90)]
+
+    closed = close_short_gaps(notes, window_s=0.080)
+
+    assert closed == {"bass": 1}
+    assert notes[0].end == pytest.approx(1.26)
+    assert notes[1].start == pytest.approx(1.26)          # the attack did not move
+
+
+def test_the_touch_up_pass_leaves_a_tremolo_alone() -> None:
+    notes = [note(45, index * 0.08, index * 0.08 + 0.05, velocity=90) for index in range(4)]
+
+    assert close_short_gaps(notes, window_s=0.080) == {}
+
+
+def test_quiet_debris_is_dropped_before_the_tail_is_carried() -> None:
+    """A quiet blip must not grow into a long quiet note on its way to the next attack."""
+    notes = [note(45, 1.000, 1.040, velocity=30), note(45, 1.300, 1.500, velocity=110)]
+
+    stats = humanize(notes, bpm=BPM)
+
+    assert notes[0].rejected and notes[0].reject_reason == REASON_SHORT_QUIET
+    assert notes[0].end == pytest.approx(1.040)          # not carried
+    assert stats.totals["deleted"] == 1
+    assert stats.totals["legato"] == 0
+
+
+def test_every_melodic_note_ends_up_at_least_one_unit_long() -> None:
+    """The owner's second criterion, on a stem of short clipped attacks."""
+    notes = [note(45, index * 0.4, index * 0.4 + 0.05, velocity=90) for index in range(6)]
+
+    stats = humanize(notes, bpm=BPM)
+
+    short, total = count_short_notes(accepted(notes), thresholds_for(BPM).unit_s)
+    assert short == 0 and total == 6
+    assert stats.acceptance()["short_notes_share"] == pytest.approx(0.0)
+    assert stats.acceptance()["passed"] is True
+
+
+def test_count_short_notes_ignores_the_rounding_of_a_duration() -> None:
+    """Exactly one unit is not "shorter than the unit"."""
+    exact = note(45, 1.0, 1.0 + 0.170)
+
+    assert exact.duration <= 0.170
+    assert count_short_notes([exact], 0.170) == (0, 1)
+
+
+def test_quantize_does_not_move_an_attack_that_sits_between_two_lines() -> None:
+    """A tie is not an improvement: the grid does not know which line was meant."""
+    grid = [0.0, 0.12, 0.20, 0.40]
+    tie = note(45, 0.16, 0.36)
+
+    moved = quantize_notes([tie], grid, step_s=0.20, max_share=0.30)
+
+    assert moved == {}
+    assert tie.start == pytest.approx(0.16)
+
+
+def test_acceptance_is_measured_on_the_melodic_stems_only() -> None:
+    """A hi-hat is shorter than a sixteenth by nature; percussion is not judged."""
+    notes = [note(45, index * BEAT + 0.02, index * BEAT + 0.50, velocity=90) for index in range(4)]
+    notes += [
+        note(42, 1.00, 1.04, stem="drums", velocity=90),
+        note(42, 1.06, 1.10, stem="drums", velocity=90),
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis())
+
+    assert stats.stems["drums"]["short_share_after"] == pytest.approx(1.0)
+    assert stats.acceptance()["short_notes_share"] == pytest.approx(0.0)
+    assert stats.acceptance()["passed"] is True
+
+
+
+# --- key filter (owner's --key-filter) ------------------------------------------
+
+
+def keyed(confidence: float = 0.86, tonic: str = "C", mode: str = "major") -> AnalysisResult:
+    """The test grid with a tonality the detector trusts unless told otherwise."""
+    return analysis(key=KeyEstimate(tonic=tonic, mode=mode, confidence=confidence))
+
+
+def filter_settings(mode: str) -> HumanizeSettings:
+    return HumanizeSettings(key_filter=mode)
+
+
+def test_the_scale_keeps_the_blues_and_the_dorian_colour_tones() -> None:
+    """A blue note is played on purpose: it must not be called a mistake."""
+    major = key_scale_pitch_classes("C", "major")
+    assert major == frozenset({0, 2, 3, 4, 5, 6, 7, 9, 10, 11})
+    assert 3 in major and 6 in major and 10 in major      # b3, b5, b7
+    assert 1 not in major and 8 not in major              # Db and Ab stay outside
+
+    minor = key_scale_pitch_classes("A", "minor")
+    # A natural minor (A B C D E F G) plus the dorian F#: no Ab, no C#.
+    assert minor == frozenset({9, 11, 0, 2, 4, 5, 6, 7})
+    assert 8 not in minor and 1 not in minor
+    assert key_scale_pitch_classes("H", "major") == frozenset()
+
+
+def test_safe_key_filter_keeps_a_blues_note_that_was_played() -> None:
+    """A long, loud Eb under a C major song is the blue third, not an artefact."""
+    notes = [
+        note(60, 0.00, 0.40, stem="other", velocity=100),
+        note(64, 0.50, 0.90, stem="other", velocity=100),
+        note(67, 1.00, 1.40, stem="other", velocity=100),
+        note(63, 1.50, 1.90, stem="other", velocity=110),
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=keyed(), settings=filter_settings("safe"))
+
+    assert not notes[3].rejected
+    assert stats.key_filter["applied"] is True
+    assert stats.key_filter["removed_total"] == 0
+
+
+def test_safe_key_filter_drops_a_short_quiet_note_outside_the_scale() -> None:
+    """60 ms at velocity 40 is debris, and it is not even in the key."""
+    notes = [
+        note(60, 0.00, 0.40, stem="other", velocity=100),
+        note(64, 0.50, 0.90, stem="other", velocity=104),
+        note(67, 1.00, 1.40, stem="other", velocity=98),
+        note(61, 1.50, 1.56, stem="other", velocity=40),
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=keyed(), settings=filter_settings("safe"))
+
+    assert notes[3].rejected and notes[3].reject_reason == REASON_OUT_OF_KEY
+    assert stats.key_filter["removed_total"] == 1
+    removed = stats.key_filter["removed"][0]
+    assert removed["pitch"] == 61 and removed["stem"] == "other"
+    assert removed["start"] == pytest.approx(1.50, abs=1e-3)
+
+
+def test_safe_key_filter_keeps_a_loud_passing_tone() -> None:
+    """Short but loud: somebody played it, so `safe` leaves it alone."""
+    notes = [
+        note(60, 0.00, 0.40, stem="other", velocity=100),
+        note(64, 0.50, 0.90, stem="other", velocity=100),
+        note(67, 1.00, 1.40, stem="other", velocity=100),
+        note(61, 1.50, 1.56, stem="other", velocity=110),
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=keyed(), settings=filter_settings("safe"))
+
+    assert not notes[3].rejected
+    assert stats.key_filter["removed_total"] == 0
+
+
+def test_strict_key_filter_drops_every_note_outside_the_scale() -> None:
+    notes = [
+        note(60, 0.00, 0.40, stem="other", velocity=100),
+        note(61, 0.50, 0.90, stem="other", velocity=120),      # Db, long and loud
+        note(61, 1.50, 1.56, stem="other", velocity=40),       # Db, short and quiet
+        note(63, 1.90, 2.30, stem="other", velocity=100),      # Eb: blue third
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=keyed(), settings=filter_settings("strict"))
+
+    assert [item.rejected for item in notes] == [False, True, True, False]
+    assert stats.key_filter["removed_total"] == 2
+    assert stats.key_filter["per_stem"] == {"other": 2}
+
+
+def test_a_doubtful_key_filters_nothing_and_says_so() -> None:
+    """Confidence 0.4: neither mode may delete a note on a guess."""
+    notes = [
+        note(60, 0.00, 0.40, stem="other", velocity=100),
+        note(61, 0.50, 0.90, stem="other", velocity=120),
+    ]
+
+    stats = humanize(
+        notes, bpm=BPM, analysis=keyed(confidence=0.40), settings=filter_settings("strict")
+    )
+
+    assert all(not item.rejected for item in notes)
+    assert stats.key_filter["applied"] is False
+    assert stats.key_filter["removed_total"] == 0
+    assert any("уверенностью" in warning for warning in stats.warnings)
+
+
+def test_the_key_filter_is_off_by_default() -> None:
+    notes = [
+        note(60, 0.00, 0.40, stem="other", velocity=100),
+        note(61, 0.50, 0.56, stem="other", velocity=40),
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=keyed())
+
+    assert stats.key_filter == {
+        "mode": "off",
+        "applied": False,
+        "tonic": None,
+        "key_mode": None,
+        "confidence": None,
+        "scale": [],
+        "removed_total": 0,
+        "per_stem": {},
+        "removed": [],
+        "warning": None,
+    }
+    # The blip still goes — but as debris, not as a wrong note.
+    assert notes[1].rejected and notes[1].reject_reason == REASON_SHORT_QUIET
+
+
+def test_the_key_filter_needs_an_analysis() -> None:
+    notes = [note(61, 0.5, 0.9, velocity=120)]
+
+    stats = humanize(notes, bpm=BPM, settings=filter_settings("strict"))
+
+    assert not notes[0].rejected
+    assert any("тональность неизвестна" in warning for warning in stats.warnings)
+
+
+def test_the_key_filter_leaves_percussion_alone() -> None:
+    """A drum map is not a melody: the kit is never filtered by key."""
+    notes = [
+        note(60, 0.00, 0.40, stem="other", velocity=100),
+        note(61, 0.50, 0.56, stem="other", velocity=40),
+        note(42, 1.00, 1.04, stem="drums", velocity=40),
+        note(42, 1.20, 1.24, stem="drums", velocity=90),
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=keyed(), settings=filter_settings("strict"))
+
+    assert all(not item.rejected for item in notes if item.stem == "drums")
+    assert stats.key_filter["per_stem"] == {"other": 1}
+
+
+def test_filter_by_key_can_be_called_on_its_own() -> None:
+    notes = [
+        note(60, 0.0, 0.4, velocity=100),
+        note(61, 0.5, 0.9, velocity=100),
+        note(62, 1.0, 1.4, velocity=100),
+    ]
+
+    report = filter_by_key(
+        notes, mode="strict", unit_s=0.17, key=KeyEstimate("C", "major", 0.9)
+    )
+
+    assert report.applied and report.removed_total == 1
+    assert report.removed[0]["pitch"] == 61
+    assert [item.rejected for item in notes] == [False, True, False]
+
+
+def test_the_key_filter_block_is_written_to_the_sidecar(tmp_path: Path) -> None:
+    notes = [
+        note(60, 0.00, 0.40, stem="other", velocity=100),
+        note(64, 0.50, 0.90, stem="other", velocity=104),
+        note(61, 1.50, 1.56, stem="other", velocity=40),
+    ]
+    stats = humanize(notes, bpm=BPM, analysis=keyed(), settings=filter_settings("safe"))
+
+    payload = json.loads(write_stats(stats, tmp_path / "humanize.json").read_text("utf-8"))
+
+    block = payload["key_filter"]
+    assert block["mode"] == "safe"
+    assert block["tonic"] == "C" and block["key_mode"] == "major"
+    assert block["removed_total"] == 1
+    assert block["removed"][0]["pitch"] == 61
+    assert "outside the scale" not in json.dumps(block)
+
+
+def test_the_summary_mentions_the_key_filter_when_it_ran() -> None:
+    notes = [
+        note(60, 0.00, 0.40, stem="other", velocity=100),
+        note(64, 0.50, 0.90, stem="other", velocity=104),
+        note(61, 1.50, 1.56, stem="other", velocity=40),
+    ]
+
+    line = humanize(
+        notes, bpm=BPM, analysis=keyed(), settings=filter_settings("safe")
+    ).summary_line()
+
+    assert "вне лада убрано 1" in line
+
+
+def test_key_filter_flag_defaults_to_off_and_accepts_every_mode() -> None:
+    assert build_parser().parse_args(["run", "song.mp3"]).key_filter is None
+    for mode in KEY_FILTER_MODES:
+        args = build_parser().parse_args(["run", "song.mp3", "--key-filter", mode])
+        assert args.key_filter == mode
+
+
+def test_settings_carry_the_key_filter_mode(tmp_path: Path) -> None:
+    settings = Settings.from_cli(out=tmp_path, key_filter="strict")
+
+    assert settings.humanize.key_filter == "strict"
+    settings.validate()
+
+
+@pytest.mark.parametrize("changes", [{"key_filter": "smart"}, {"key_confidence_min": 1.5}])
+def test_key_filter_settings_reject_impossible_values(changes: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        HumanizeSettings(**changes)
 
 
 # --- CLI and pipeline wiring ----------------------------------------------------

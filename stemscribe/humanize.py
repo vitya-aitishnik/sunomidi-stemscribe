@@ -16,41 +16,53 @@ three things, and every one of them was confirmed by measurement on
    → :func:`enforce_min_duration` and the tempo-derived thresholds of
    :class:`~stemscribe.config.HumanizeSettings`.
 
-Whether two same-pitch notes a few tens of milliseconds apart are one torn press
-or a real repetition is decided by **velocity first, gap second** (the owner's
-rule, and the reason the numbers below are not BPM-dependent):
+The second listening pass fixed the *profile*: the owner does not want every
+nuance of the model kept, he wants **an amateur who can play**.  A note must start
+where the count says, and it must last without a hole in the middle; a long note is
+easier to trim in a DAW than a row of fragments to glue back together.  So the
+rules are, in order (this order is the contract — see below):
 
-* velocities within ``merge_velocity_soft`` (12) — the model cut one press into
-  pieces, because a player striking twice would not hit twice at the same
-  strength; merge, even across ``merge_hard_gap_s`` (120 ms) of silence;
-* velocities at least ``merge_velocity_hard`` (28) apart — two real attacks; keep
-  both, but push them apart to at least MIN_GAP so the pair does not read as a
-  double trigger;
-* anything in between — the gap decides, at half a sixteenth.
+1. **MERGE** (melodic) — velocity first, gap second, chords decided as a body;
+2. **MIN_GAP + MOTOR** (every stem) — a hard merge: anything still closer than
+   1/32, *and* anything repeating one pitch faster than a hand can
+   (``motor_floor_s`` = 125 ms = 8 attacks a second), whatever the velocities say;
+3. **KEY FILTER** (opt-in) — drop notes outside the key of ``meta.json``, in the
+   ``safe`` or ``strict`` way; it runs here because "shorter than a sixteenth" has
+   to be measured before MIN_DUR stretches every note to the unit;
+4. **DEBRIS** (melodic) — a blip that is short *and* quiet is deleted before the
+   legato pass could hold it until the next real attack;
+5. **LEGATO** (melodic) — carry a clipped tail to the next attack of its stem;
+6. **MIN_DUR** (melodic) — lengthen what is still short after that;
+7. **ALIGN** (every stem) — bring the stems to one offset;
+8. **QUANTIZE** (every stem, on by default) — snap attacks to 1/16 within 30 % of
+   a step;
+9. **LEGATO-TOUCH** (melodic) — whatever the grid move left half-open is closed.
 
-A chord (notes starting within ``chord_window_s`` of each other) is decided as a
-body: the median velocity difference over the matching pitches picks the rule for
-the whole chord, and a note that disagrees with the majority stays on its own.
+The motor ceiling is the one rule the owner stated as absolute: an amateur cannot
+"jump like a grasshopper" on one key, so two attacks of one pitch less than 125 ms
+apart are one press even when their velocities are 40 apart.  The only exception is
+a **tremolo** — a series of three or more repeats with equal steps (within ±10 ms),
+which is a technique, not an artefact.
 
-Order is fixed and matters:
+Nothing is BPM-dependent by accident: the unit is ``beat / 4`` (170 ms at 88 BPM),
+and ``merge_window``, ``min_gap``, ``min_duration`` and the legato tail are all
+shares of it, clamped so a very slow or very fast song still gets playable numbers.
+The velocity thresholds and the motor ceiling are not tempo-scaled — a strike is a
+strike at any tempo and a hand is a hand.
 
-    1. MERGE       (melodic) — velocity/gap, chords decided as a body
-    2. MIN_GAP     (every stem) — hard merge of anything still closer than 1/32
-    3. MIN_DUR     (melodic) — lengthen or drop what is short *after* the merges
-    4. ALIGN       (every stem) — bring the stems to one offset
-    5. QUANTIZE    (opt-in, every stem)
-
-MIN_DUR comes last on purpose: a 40 ms fragment that merges with its neighbour
-becomes a 240 ms note and must not be deleted before it gets the chance.  Deletion
-is the final clean-up, not the first filter.  ALIGN comes after the clean-up so the
-median it measures is the median of the attacks that are actually exported, and
-QUANTIZE comes last because it is the only step allowed to move an attack off the
-position the alignment just established.
+Deletion comes after the merges on purpose: a 40 ms fragment that merges with its
+neighbour becomes a 240 ms note and must not be thrown away before it gets the
+chance.  ALIGN measures the attacks that are actually exported, and QUANTIZE is the
+last thing allowed to move an attack — which is why the touch-up pass comes after
+it: a grid move of a few milliseconds must not re-open a joint the legato pass had
+closed.
 
 Nothing is deleted silently: a note that loses its identity to a merge becomes
 ``rejected`` with reason ``merged:<pitch>``, a blip below the song's 20th velocity
-percentile becomes ``rejected`` with ``short_quiet``.  Both stay in the list, so the
-sidecar keeps the evidence and the A/B can be replayed.
+percentile becomes ``rejected`` with ``short_quiet``, and a note the key filter
+dropped becomes ``rejected`` with ``out_of_key``.  All of them stay in the list, and
+every filtered note is listed by pitch and time in ``humanize.json``, so the sidecar
+keeps the evidence and the owner can put a single note back by hand.
 """
 
 from __future__ import annotations
@@ -64,7 +76,7 @@ from statistics import median
 from typing import Any, Final
 
 from .config import DEFAULT_BPM, HumanizeSettings, Settings
-from .rhythm import AnalysisResult
+from .rhythm import KEY_NAMES, AnalysisResult, KeyEstimate
 from .transcription import NoteEvent
 from .velocity import PERCUSSION_STEMS
 
@@ -74,8 +86,29 @@ REASON_MERGED: Final[str] = "merged"
 #: Reject reason of a note too short to be playing and too quiet to matter.
 REASON_SHORT_QUIET: Final[str] = "short_quiet"
 
-#: Window of the "one press, not three" metric written into the sidecar.
+#: Reject reason of a note outside the key, dropped by the key filter.
+REASON_OUT_OF_KEY: Final[str] = "out_of_key"
+
+#: Intervals of a major scale plus the blue notes (b3, b5, b7).  The owner plays
+#: blues and passing tones on purpose; a filter that calls them mistakes would
+#: delete music, so they are part of the scale for ``safe``.
+MAJOR_SCALE: Final[tuple[int, ...]] = (0, 2, 3, 4, 5, 6, 7, 9, 10, 11)
+
+#: Natural minor plus the dorian sixth — the same courtesy for a minor key.
+MINOR_SCALE: Final[tuple[int, ...]] = (0, 2, 3, 5, 7, 8, 9, 10)
+
+#: Window of the "one press, not three" metric written into the sidecar: a pair of
+#: same-pitch notes with a *silent* gap under this is heard as one ragged attack.
 PAIR_WINDOW_S: Final[float] = 0.080
+
+#: A gap smaller than this is a joint, not a silence: the legato pass deliberately
+#: leaves the two notes touching (the line continues), and that is not a tear.
+TOUCH_EPS_S: Final[float] = 1e-4
+
+#: Tolerance of every "shorter than" comparison, in seconds.  A duration that is
+#: exactly one unit long comes out of the arithmetic as 0.16999999999999993 and must
+#: not be counted as "shorter than the unit" by the acceptance metric.
+DURATION_EPS_S: Final[float] = 1e-6
 
 #: Beats of extra grid generated before and after the tracked ones, so that a
 #: pickup before the first beat and a note after the last one still snap.
@@ -96,6 +129,7 @@ class Thresholds:
 
     bpm: float
     beat_s: float
+    unit_s: float
     merge_gap_s: float
     min_duration_s: float
     min_gap_s: float
@@ -103,6 +137,11 @@ class Thresholds:
     merge_velocity_soft: int
     merge_velocity_hard: int
     chord_window_s: float
+    motor_floor_s: float
+    tremolo_series: int
+    tremolo_step_tolerance_s: float
+    legato_tail_s: float
+    legato_trigger_s: float
     quantize_step_s: float | None
     quantize_shift_s: float
 
@@ -111,13 +150,19 @@ class Thresholds:
         return {
             "bpm": round(self.bpm, 3),
             "beat_ms": round(self.beat_s * 1000.0, 1),
+            "unit_ms": round(self.unit_s * 1000.0, 1),
             "merge_gap_ms": round(self.merge_gap_s * 1000.0, 1),
             "merge_hard_gap_ms": round(self.merge_hard_gap_s * 1000.0, 1),
             "merge_velocity_soft": self.merge_velocity_soft,
             "merge_velocity_hard": self.merge_velocity_hard,
             "chord_window_ms": round(self.chord_window_s * 1000.0, 1),
+            "motor_floor_ms": round(self.motor_floor_s * 1000.0, 1),
+            "tremolo_series": self.tremolo_series,
+            "tremolo_tolerance_ms": round(self.tremolo_step_tolerance_s * 1000.0, 1),
             "min_gap_ms": round(self.min_gap_s * 1000.0, 1),
             "min_duration_ms": round(self.min_duration_s * 1000.0, 1),
+            "legato_tail_ms": round(self.legato_tail_s * 1000.0, 1),
+            "legato_trigger_ms": round(self.legato_trigger_s * 1000.0, 1),
             "quantize_step_ms": (
                 None if self.quantize_step_s is None else round(self.quantize_step_s * 1000.0, 1)
             ),
@@ -133,11 +178,11 @@ def thresholds_for(
 ) -> Thresholds:
     """Resolve the milliseconds every rule of this stage uses at ``bpm``.
 
-    Nothing downstream hard-codes a duration: at 88 BPM a sixteenth is 170 ms and
-    the merge window saturates at its 80 ms cap, while at 55 BPM the same
-    sixteenth is 273 ms and the cap is what keeps the rule from swallowing real
-    repeated notes.  The velocity thresholds, by contrast, are *not* tempo-scaled
-    — a strike is a strike at any tempo.
+    Nothing downstream hard-codes a duration: at 88 BPM a sixteenth (the unit) is
+    170 ms, so the merge window is 85, the floor 45 and the minimum note 170; at
+    55 BPM the same unit is 273 ms and the caps are what keep the rules from
+    swallowing real repeated notes.  The velocity thresholds and the motor ceiling
+    are *not* tempo-scaled — a strike is a strike and a hand is a hand.
 
     A missing tempo falls back to :data:`stemscribe.config.DEFAULT_BPM` instead of
     failing: a run without analysis still gets a usable note text.
@@ -148,6 +193,7 @@ def thresholds_for(
     return Thresholds(
         bpm=tempo,
         beat_s=config.beat_s(tempo),
+        unit_s=config.unit_s(tempo),
         merge_gap_s=config.merge_gap_s(tempo),
         min_duration_s=config.min_duration_s(tempo),
         min_gap_s=config.min_gap_s(tempo),
@@ -155,6 +201,11 @@ def thresholds_for(
         merge_velocity_soft=config.merge_velocity_soft,
         merge_velocity_hard=config.merge_velocity_hard,
         chord_window_s=config.chord_window_s,
+        motor_floor_s=config.motor_floor_s,
+        tremolo_series=config.tremolo_series,
+        tremolo_step_tolerance_s=config.tremolo_step_tolerance_s,
+        legato_tail_s=config.legato_tail_s(tempo),
+        legato_trigger_s=config.legato_trigger_s(tempo),
         quantize_step_s=step,
         quantize_shift_s=config.quantize_max_share * step if step is not None else 0.0,
     )
@@ -256,12 +307,17 @@ def measure_stem_offsets(
 
 
 def count_close_pairs(notes: Sequence[NoteEvent], window_s: float = PAIR_WINDOW_S) -> int:
-    """Same-pitch pairs whose silence is shorter than ``window_s``.
+    """Same-pitch pairs whose *silence* is shorter than ``window_s``.
 
     This is the metric behind "three presses instead of one": two notes of one
     pitch separated by 0–80 ms of silence are heard as one ragged attack.  The
     count is taken over accepted notes, so it can be compared before and after the
     stage (fragments folded away stay in the list as ``rejected`` on purpose).
+
+    A gap of zero is a **joint, not a silence**: the legato pass deliberately
+    carries a tail up to the next attack so the line continues, and two touching
+    notes are exactly what a legato is.  Only a hole counts — that is why the
+    lower bound is :data:`TOUCH_EPS_S` and not zero.
     """
     by_key: dict[tuple[str, int], list[NoteEvent]] = {}
     for note in notes:
@@ -272,9 +328,16 @@ def count_close_pairs(notes: Sequence[NoteEvent], window_s: float = PAIR_WINDOW_
         group.sort(key=lambda item: item.start)
         for first, second in zip(group, group[1:]):
             gap = second.start - first.end
-            if 0.0 <= gap < window_s:
+            if TOUCH_EPS_S < gap < window_s:
                 pairs += 1
     return pairs
+
+
+def count_short_notes(notes: Sequence[NoteEvent], unit_s: float) -> tuple[int, int]:
+    """``(shorter than the unit, total)`` over the accepted notes of a stem group."""
+    accepted = [note for note in notes if not note.rejected]
+    short = sum(1 for note in accepted if note.duration < unit_s - DURATION_EPS_S)
+    return (short, len(accepted))
 
 
 # --- merge ----------------------------------------------------------------------
@@ -288,24 +351,30 @@ class MergeCounts:
     merged_velocity: dict[str, int] = field(default_factory=dict)
     #: notes folded away because the gap said so (velocities inconclusive).
     merged_gap: dict[str, int] = field(default_factory=dict)
+    #: notes folded away by the motor ceiling: one pitch, faster than a hand.
+    merged_motor: dict[str, int] = field(default_factory=dict)
     #: pairs kept as two attacks because their velocities said "played twice".
     kept_repeat: dict[str, int] = field(default_factory=dict)
     #: pairs kept because the gap was already wider than the merge window.
     kept_gap: dict[str, int] = field(default_factory=dict)
+    #: pairs kept although inside the motor ceiling, because they are a tremolo.
+    kept_tremolo: dict[str, int] = field(default_factory=dict)
     #: repetitions pushed apart so that they no longer read as a double trigger.
     gap_normalized: dict[str, int] = field(default_factory=dict)
 
     def merged(self) -> dict[str, int]:
         """Notes absorbed per stem, whatever the reason."""
-        return _add_counts(self.merged_velocity, self.merged_gap)
+        return _add_counts(_add_counts(self.merged_velocity, self.merged_gap), self.merged_motor)
 
     def totals(self) -> dict[str, int]:
         """Song-wide counters, for ``humanize.json`` and the CLI."""
         return {
             "merged_velocity": sum(self.merged_velocity.values()),
             "merged_gap": sum(self.merged_gap.values()),
+            "merged_motor": sum(self.merged_motor.values()),
             "kept_repeat": sum(self.kept_repeat.values()),
             "kept_gap": sum(self.kept_gap.values()),
+            "kept_tremolo": sum(self.kept_tremolo.values()),
             "gap_normalized": sum(self.gap_normalized.values()),
         }
 
@@ -355,6 +424,36 @@ def chords_of(notes: Sequence[NoteEvent], window_s: float = 0.015) -> list[_Chor
     return chords
 
 
+def tremolo_mask(
+    sequence: Sequence[NoteEvent],
+    *,
+    series: int = 3,
+    tolerance_s: float = 0.010,
+) -> list[bool]:
+    """Mark the notes that belong to an evenly spaced run of ``series``+ repeats.
+
+    A tremolo is a technique: three or more strikes with the *same* step (within
+    ``tolerance_s``).  It is the one thing the motor ceiling must not touch — an
+    amateur can deliberately shake a key faster than they can play a rhythm, and
+    folding that into one long note would erase the effect the player intended.
+
+    The step is measured attack to attack, and the run is marked whole, so both
+    pairs inside a run of four are protected, not only the middle one.
+    """
+    marked = [False] * len(sequence)
+    if series < 3 or len(sequence) < series:
+        return marked
+    steps = [sequence[index + 1].start - sequence[index].start for index in range(len(sequence) - 1)]
+    run = 1
+    for index in range(1, len(steps)):
+        run = run + 1 if abs(steps[index] - steps[index - 1]) <= tolerance_s else 1
+        if run >= series - 1:
+            for hit in range(index - run, index + 2):
+                if 0 <= hit < len(marked):
+                    marked[hit] = True
+    return marked
+
+
 def merge_fragments(
     notes: Sequence[NoteEvent],
     *,
@@ -364,16 +463,26 @@ def merge_fragments(
     velocity_soft: int | None = None,
     velocity_hard: int | None = None,
     chord_window_s: float = 0.015,
+    motor_floor_s: float = 0.0,
+    tremolo_series: int = 3,
+    tremolo_tolerance_s: float = 0.010,
     stems: Sequence[str] | None = None,
     reason: str = REASON_MERGED,
 ) -> MergeCounts:
     """Fold torn fragments of one press into one note, decision by decision.
 
-    Two neighbouring notes of the same pitch are one press when their velocities
-    are within ``velocity_soft`` (the model cut one attack in pieces; a player does
-    not hit twice at the same strength), two attacks when their velocities are at
-    least ``velocity_hard`` apart, and in between the gap decides: below ``gap_s``
-    it is one press, above it two.
+    The **motor ceiling** comes first and overrides everything: a hand strikes one
+    key at most eight times a second, so two attacks of one pitch less than
+    ``motor_floor_s`` apart are one press even when their velocities are 40 apart
+    and even when the model clearly "heard" two onsets — an amateur cannot jump
+    like a grasshopper.  A tremolo (an evenly spaced run of ``tremolo_series``
+    repeats) is exempt, because there the speed is the point.
+
+    Over that floor two neighbouring notes of the same pitch are one press when
+    their velocities are within ``velocity_soft`` (the model cut one attack in
+    pieces; a player does not hit twice at the same strength), two attacks when
+    their velocities are at least ``velocity_hard`` apart, and in between the gap
+    decides: below ``gap_s`` it is one press, above it two.
 
     Chords are decided as a body: the median velocity difference over the matching
     pitches picks the rule for the whole chord, so a three-note chord is not torn
@@ -425,21 +534,35 @@ def merge_fragments(
             by_pitch.setdefault(note.pitch, []).append(note)
 
         for pitch, sequence in sorted(by_pitch.items()):
+            protected = tremolo_mask(
+                sequence, series=tremolo_series, tolerance_s=tremolo_tolerance_s
+            )
             kept: NoteEvent | None = None
-            for note in sequence:
+            previous = -1
+            for index, note in enumerate(sequence):
                 if kept is None:
-                    kept = note
+                    kept, previous = note, index
                     continue
+                attack = note.start - kept.start
+                if (
+                    motor_floor_s > 0.0
+                    and attack < motor_floor_s
+                    and not (protected[index] and protected[previous])
+                ):
+                    _fold(kept, note, reason, counts.merged_motor, stem)
+                    continue
+                if motor_floor_s > 0.0 and attack < motor_floor_s:
+                    counts.kept_tremolo[stem] = counts.kept_tremolo.get(stem, 0) + 1
                 gap = note.start - kept.end
                 if gap >= window:
-                    kept = note
+                    kept, previous = note, index
                     continue
                 if pure_gap:
                     if gap < gap_s:
                         _fold(kept, note, reason, counts.merged_gap, stem)
                     else:
                         counts.kept_gap[stem] = counts.kept_gap.get(stem, 0) + 1
-                        kept = note
+                        kept, previous = note, index
                     continue
 
                 difference = abs(kept.velocity - note.velocity)
@@ -464,7 +587,7 @@ def merge_fragments(
                     _ensure_gap(kept, note, min_gap_s, counts.gap_normalized, stem)
                 else:
                     counts.kept_gap[stem] = counts.kept_gap.get(stem, 0) + 1
-                kept = note
+                kept, previous = note, index
     return counts
 
 
@@ -545,7 +668,179 @@ def _ensure_gap(
     bucket[stem] = bucket.get(stem, 0) + 1
 
 
-# --- min duration ---------------------------------------------------------------
+# --- key filter -----------------------------------------------------------------
+
+
+def key_scale_pitch_classes(tonic: str, mode: str = "major") -> frozenset[int]:
+    """Pitch classes the key filter lets through, with the colour tones of the mode.
+
+    A major key keeps its blues notes (b3, b5, b7) and a minor key keeps the dorian
+    sixth: both are played on purpose, and a filter that treats them as mistakes
+    would delete music instead of artefacts.  An unknown tonic or mode gives an empty
+    set, which the caller must read as "the scale is not known".
+    """
+    try:
+        root = KEY_NAMES.index(tonic.strip().replace("\u266f", "#"))
+    except ValueError:
+        return frozenset()
+    intervals = MINOR_SCALE if mode.strip().lower() == "minor" else MAJOR_SCALE
+    return frozenset((root + interval) % 12 for interval in intervals)
+
+
+@dataclass(slots=True)
+class KeyFilterReport:
+    """What the key filter did — written into ``humanize.json`` as ``key_filter``."""
+
+    mode: str = "off"
+    #: notes actually tested against the scale (``False`` when the mode or the key
+    #: confidence forbade filtering).
+    applied: bool = False
+    tonic: str | None = None
+    key_mode: str | None = None
+    confidence: float | None = None
+    #: pitch classes the filter allowed, in chroma order.
+    scale: list[int] = field(default_factory=list)
+    #: every dropped note, so the owner can put one back by hand.
+    removed: list[dict[str, Any]] = field(default_factory=list)
+    per_stem: dict[str, int] = field(default_factory=dict)
+    warning: str | None = None
+
+    @property
+    def removed_total(self) -> int:
+        """How many notes the filter dropped."""
+        return len(self.removed)
+
+    def as_dict(self) -> dict[str, Any]:
+        """Payload of the ``key_filter`` block: mode, key, what went, why."""
+        return {
+            "mode": self.mode,
+            "applied": self.applied,
+            "tonic": self.tonic,
+            "key_mode": self.key_mode,
+            "confidence": None if self.confidence is None else round(self.confidence, 3),
+            "scale": self.scale,
+            "removed_total": len(self.removed),
+            "per_stem": dict(self.per_stem),
+            "removed": self.removed,
+            "warning": self.warning,
+        }
+
+
+def filter_by_key(
+    notes: Sequence[NoteEvent],
+    *,
+    mode: str,
+    unit_s: float,
+    key: KeyEstimate | None,
+    confidence_min: float = 0.60,
+    stems: Sequence[str] | None = None,
+) -> KeyFilterReport:
+    """Drop notes outside the key of the song, in the way the owner asked for.
+
+    ``off`` does nothing.  ``strict`` drops every accepted note whose pitch class is
+    outside the scale — the answer for a song that stays in one key.  ``safe`` drops
+    a note only when it is *both* shorter than the unit and quieter than the median
+    velocity of its own stem, i.e. when it looks like an artefact rather than like a
+    note somebody played: a blue note or a passing tone is usually either long or
+    loud, and survives.
+
+    A key whose confidence is below ``confidence_min`` filters nothing at all, in
+    either mode, and says so in the report: a doubtful tonality must not delete
+    notes.
+
+    The length test is taken on the note as it stands *now*.  That is why the stage
+    runs before MIN_DUR: once every note has been stretched to the unit, "shorter
+    than a sixteenth" would never be true and ``safe`` would silently filter nothing.
+    """
+    report = KeyFilterReport(mode=mode)
+    if mode == "off":
+        return report
+    if key is None:
+        report.warning = "тональность неизвестна (анализ не запускался) — фильтр по ладу не применяется"
+        return report
+    report.tonic = key.tonic
+    report.key_mode = key.mode
+    report.confidence = float(key.confidence)
+    if key.confidence < confidence_min:
+        report.warning = (
+            f"тональность {key.label()} определена с уверенностью {key.confidence:.2f} "
+            f"< {confidence_min:.2f} — фильтр по ладу не применяется"
+        )
+        return report
+    scale = key_scale_pitch_classes(key.tonic, key.mode)
+    if not scale:  # pragma: no cover - the analysis always names a known tonic
+        report.warning = f"неизвестная тоника {key.tonic!r} — фильтр по ладу не применяется"
+        return report
+    report.scale = sorted(scale)
+    report.applied = True
+
+    grouped: dict[str, list[NoteEvent]] = {}
+    for note in notes:
+        if note.rejected:
+            continue
+        if stems is not None and note.stem not in stems:
+            continue
+        grouped.setdefault(note.stem, []).append(note)
+    medians = {stem: median([note.velocity for note in group]) for stem, group in grouped.items()}
+
+    for stem, group in sorted(grouped.items()):
+        for note in sorted(group, key=lambda item: item.start):
+            if note.pitch % 12 in scale:
+                continue
+            if mode == "safe" and (
+                note.duration >= unit_s or note.velocity >= medians[stem]
+            ):
+                continue
+            _drop(note, REASON_OUT_OF_KEY)
+            report.removed.append(
+                {
+                    "stem": stem,
+                    "pitch": note.pitch,
+                    "start": round(note.start, 3),
+                    "velocity": note.velocity,
+                    "duration_ms": round(note.duration * 1000.0, 1),
+                }
+            )
+            report.per_stem[stem] = report.per_stem.get(stem, 0) + 1
+    return report
+
+
+# --- debris and length ----------------------------------------------------------
+
+
+def drop_quiet_debris(
+    notes: Sequence[NoteEvent],
+    *,
+    min_duration_s: float,
+    quiet_velocity: float,
+    stems: Sequence[str] | None = None,
+) -> dict[str, int]:
+    """Reject notes that are short *and* quiet before the tails are carried.
+
+    A 40 ms blip below the song's 20th velocity percentile is debris in a gap of
+    the arrangement.  It has to go before :func:`extend_legato` runs, otherwise the
+    legato rule would hold the debris until the next real attack and hand the DAW a
+    long quiet note that was never played.  Deletion still happens after the
+    merges — a fragment that became part of a normal note is long by now and is not
+    debris any more.
+
+    Returns ``{stem: deleted}``.
+    """
+    grouped: dict[str, list[NoteEvent]] = {}
+    for note in notes:
+        if note.rejected:
+            continue
+        if stems is not None and note.stem not in stems:
+            continue
+        if note.duration >= min_duration_s or note.velocity >= quiet_velocity:
+            continue
+        grouped.setdefault(note.stem, []).append(note)
+    deleted: dict[str, int] = {}
+    for stem, group in grouped.items():
+        for note in group:
+            _drop(note, REASON_SHORT_QUIET)
+        deleted[stem] = len(group)
+    return deleted
 
 
 def enforce_min_duration(
@@ -555,18 +850,19 @@ def enforce_min_duration(
     quiet_velocity: float | None = None,
     stems: Sequence[str] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    """Lengthen notes shorter than ``min_duration_s``; drop the inaudible ones.
+    """Lengthen notes shorter than ``min_duration_s``; optionally drop the quiet ones.
 
-    Runs *last* of the three note-text rules, on the text the merges left behind:
-    a 40 ms fragment that joined its neighbour is 240 ms long by now and must not be
+    Runs *after* the merges and the legato pass, on the text they left behind: a
+    40 ms fragment that joined its neighbour is 240 ms long by now and must not be
     deleted before it gets the chance to exist.
 
-    After that, a short note is two different things.  A loud one near the top of
-    the stem is a grace note or a pick attack whose tail the model clipped: it gets
-    stretched.  A quiet one is debris in a gap of the arrangement, and stretching it
-    would invent a note the owner then deletes by hand — it is rejected when its
-    velocity is below ``quiet_velocity`` (the song's 20th percentile).  Percussion is
-    never touched: a hi-hat *is* 40 ms long.
+    A short note is two different things.  A loud one near the top of the stem is a
+    grace note or a pick attack whose tail the model clipped: it is stretched to the
+    unit.  A quiet one is debris in a gap of the arrangement, and stretching it would
+    invent a note the owner then deletes by hand — :func:`humanize` removes those in
+    :func:`drop_quiet_debris` *before* the legato pass, so ``quiet_velocity`` is left
+    at ``None`` there and the pass only stretches.  The parameter stays for callers
+    that want the one-stop behaviour.
 
     The stretched tail never runs into the next attack of the same pitch, so the
     rule cannot create an overlap the next stage would have to undo.
@@ -586,7 +882,7 @@ def enforce_min_duration(
     for (stem, _pitch), group in grouped.items():
         group.sort(key=lambda item: item.start)
         for index, note in enumerate(group):
-            if note.duration >= min_duration_s:
+            if note.duration >= min_duration_s - DURATION_EPS_S:
                 continue
             if quiet_velocity is not None and note.velocity < quiet_velocity:
                 _drop(note, REASON_SHORT_QUIET)
@@ -598,6 +894,135 @@ def enforce_min_duration(
             note.end = max(target, note.start + 0.001)
             extended[stem] = extended.get(stem, 0) + 1
     return extended, deleted
+
+
+# --- legato ---------------------------------------------------------------------
+
+
+def extend_legato(
+    notes: Sequence[NoteEvent],
+    *,
+    tail_s: float,
+    trigger_s: float,
+    min_duration_s: float,
+    cap_s: float | None = None,
+    chord_window_s: float = 0.015,
+    stems: Sequence[str] | None = None,
+) -> dict[str, int]:
+    """Carry a clipped tail up to the next attack of its stem — "не рвано".
+
+    This is the owner's third rule and the one he cares about most: a note must not
+    stop in the middle of nothing.  If the model clipped the release — the note is
+    shorter than a unit, or less than ``trigger_s`` is left before the next attack
+    of the same pitch — the tail is extended to **the next attack of the stem**
+    (any pitch: a bass player holds the string until the next finger), so the line
+    joins up.  If nothing follows the note at all, it is carried to ``tail_s``
+    (0.75 unit) instead of being left as a stub.
+
+    The reference is the next attack of the *stem*, not of the pitch, which is what
+    separates "held" from "re-struck": a re-strike has its own attack and the tail
+    stops exactly there, while a note with nothing after it in its own voice keeps
+    sounding.  Attacks within ``chord_window_s`` of the note's own start are the
+    same attack (a strummed chord) and do not count as a following event.
+
+    The carry is capped at ``cap_s`` (one unit) from the note's own start: past that
+    it is a pedal, not a finger, and the owner is explicit that a pianist at a slow
+    tempo plays *with articulation* — a 135 ms staccato chord must not come back as
+    a 680 ms held one just because the next chord is far away.  A hole wider than the
+    unit is articulation; a hole narrower than a flam is a tear, and the touch-up
+    pass closes it.
+
+    A tail is never shortened and never pushed past the next attack of the same
+    pitch — an overlap of one pitch with itself is the one thing the export cannot
+    represent.
+
+    Returns ``{stem: notes extended}``.
+    """
+    extended: dict[str, int] = {}
+    grouped: dict[str, list[NoteEvent]] = {}
+    for note in notes:
+        if note.rejected:
+            continue
+        if stems is not None and note.stem not in stems:
+            continue
+        grouped.setdefault(note.stem, []).append(note)
+
+    for stem, group in grouped.items():
+        ordered = sorted(group, key=lambda item: item.start)
+        starts = [item.start for item in ordered]
+        by_pitch: dict[int, list[NoteEvent]] = {}
+        for note in ordered:
+            by_pitch.setdefault(note.pitch, []).append(note)
+        following: dict[int, float] = {}
+        for sequence in by_pitch.values():
+            for first, second in zip(sequence, sequence[1:]):
+                following[id(first)] = second.start
+
+        for note in ordered:
+            next_same_pitch = following.get(id(note))
+            clipped = note.duration < min_duration_s or (
+                next_same_pitch is not None and next_same_pitch - note.end < trigger_s
+            )
+            if not clipped:
+                continue
+            index = bisect_left(starts, note.start + chord_window_s)
+            if index < len(starts):
+                target = starts[index]
+                if cap_s is not None:
+                    target = min(target, note.start + cap_s)
+            else:
+                target = note.start + tail_s
+            if next_same_pitch is not None:
+                target = min(target, next_same_pitch)
+            target = max(target, note.end)
+            if target > note.end + TOUCH_EPS_S:
+                note.end = target
+                extended[stem] = extended.get(stem, 0) + 1
+    return extended
+
+
+def close_short_gaps(
+    notes: Sequence[NoteEvent],
+    *,
+    window_s: float = PAIR_WINDOW_S,
+    tremolo_series: int = 3,
+    tremolo_tolerance_s: float = 0.010,
+    stems: Sequence[str] | None = None,
+) -> dict[str, int]:
+    """Join two same-pitch notes that are left with a short hole between them.
+
+    The last thing the stage does, and it exists because of the grid: moving an
+    attack by five milliseconds re-opens a joint the legato pass had closed, and a
+    40 ms hole between two presses of one pitch is not articulation at 88 BPM — it
+    is a cut.  Where such a hole survives, the earlier note is carried to the
+    later attack, so the pair becomes one continuous line instead of a tear.
+
+    Percussion is left alone: a hi-hat *is* a short stroke and closing the gap
+    between two hits would turn the pattern into a smear.  So is a tremolo — the
+    same evenly spaced run the motor ceiling protects, because there the short
+    strokes are the effect.
+
+    Returns ``{stem: holes closed}``.
+    """
+    closed: dict[str, int] = {}
+    grouped: dict[tuple[str, int], list[NoteEvent]] = {}
+    for note in notes:
+        if note.rejected:
+            continue
+        if stems is not None and note.stem not in stems:
+            continue
+        grouped.setdefault((note.stem, note.pitch), []).append(note)
+    for (stem, _pitch), group in grouped.items():
+        group.sort(key=lambda item: item.start)
+        protected = tremolo_mask(group, series=tremolo_series, tolerance_s=tremolo_tolerance_s)
+        for index, (first, second) in enumerate(zip(group, group[1:])):
+            if protected[index] and protected[index + 1]:
+                continue
+            gap = second.start - first.end
+            if TOUCH_EPS_S < gap < window_s:
+                first.end = second.start
+                closed[stem] = closed.get(stem, 0) + 1
+    return closed
 
 
 def velocity_floor(
@@ -774,9 +1199,20 @@ def quantize_notes(
 ) -> dict[str, int]:
     """Snap attacks to the grid when the move stays inside ``max_share`` of a step.
 
-    A note further than that from the grid was not played on it (or the grid is
-    wrong there); pulling it in would turn a deliberate placement into a mistake.
-    The note keeps its length, so only its position moves.
+    Two guards, both from the owner's rule "только если сдвиг уменьшает отклонение
+    от сетки":
+
+    * the move must stay inside ``max_share`` of a step — a note further than that
+      was not played on the grid (or the grid is wrong there), and pulling it in
+      would turn a deliberate placement into a mistake;
+    * the chosen line must be *strictly* nearer than the other neighbour.  The grid
+      follows every tracked beat and is therefore not uniform, so an attack can sit
+      exactly halfway between two sixteenths; there the machine's choice is
+      arbitrary, and an arbitrary move is not an improvement — the player's position
+      is kept.
+
+    The note keeps its length, so only its position moves; the legato touch-up pass
+    that follows is what keeps the joints closed after the move.
 
     Returns ``{stem: notes moved}``.
     """
@@ -793,11 +1229,29 @@ def quantize_notes(
         delta = target - note.start
         if abs(delta) > limit or abs(delta) < 1e-9:
             continue
+        if not _strictly_nearer(note.start, grid, target):
+            continue
         duration = max(note.end - note.start, 0.001)
         note.start = max(0.0, target)
         note.end = note.start + duration
         moved[note.stem] = moved.get(note.stem, 0) + 1
     return moved
+
+
+def _strictly_nearer(time_s: float, grid: Sequence[float], target: float) -> bool:
+    """True when ``target`` is the closer of the two grid lines around ``time_s``.
+
+    A tie (the attack sits halfway between two lines) means the grid does not know
+    which line the player meant, and moving on a coin flip is worse than leaving
+    the attack where it is.
+    """
+    index = bisect_left(grid, time_s)
+    before = grid[index - 1] if index > 0 else None
+    after = grid[index] if index < len(grid) else None
+    other = after if before is not None and abs(target - before) < 1e-12 else before
+    if other is None:
+        return True
+    return abs(time_s - target) + 1e-9 < abs(time_s - other)
 
 
 # --- orchestration --------------------------------------------------------------
@@ -813,30 +1267,71 @@ class HumanizeStats:
     #: stem -> counters, offsets and role; see :meth:`as_dict`.
     stems: dict[str, dict[str, Any]] = field(default_factory=dict)
     totals: dict[str, Any] = field(default_factory=dict)
+    #: what the key filter did; see :class:`KeyFilterReport`.
+    key_filter: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         """Payload of ``humanize.json``: thresholds, per-stem work, totals."""
         return {
             "milestone": "M5.5",
+            "profile": "amateur+",
             "bpm": round(self.bpm, 3),
             "thresholds": self.thresholds,
             "reference_stem": self.reference_stem,
             "stems": self.stems,
             "totals": self.totals,
+            "acceptance": self.acceptance(),
+            "key_filter": self.key_filter,
             "warnings": self.warnings,
+        }
+
+    def acceptance(self) -> dict[str, Any]:
+        """The two criteria of the brief, measured on the exported text.
+
+        Both are computed over the **melodic** stems: a hi-hat is 40 ms long by
+        nature and a drum pattern has no "notes to hold", so judging percussion by
+        a sixteenth-note floor would always fail.  Their numbers stay in ``stems``.
+        """
+        torn = float(self.totals.get("torn_share_after", 0.0))
+        short = float(self.totals.get("short_share_after", 0.0))
+        return {
+            "torn_pairs_share": round(torn, 4),
+            "torn_pairs_limit": 0.05,
+            "short_notes_share": round(short, 4),
+            "short_notes_limit": 0.10,
+            "passed": torn < 0.05 and short < 0.10,
         }
 
     def summary_line(self) -> str:
         """One Russian line for the CLI."""
         totals = self.totals
         return (
-            f"нормализация нотного текста: склеено по velocity {totals.get('merged_velocity', 0)}, "
-            f"по зазору {totals.get('merged_gap', 0)}, "
-            f"MIN_GAP {totals.get('merged_min_gap', 0)}, "
-            f"оставлено повтором {totals.get('kept_repeat', 0)}, "
-            f"удлинено {totals.get('extended', 0)}, удалено {totals.get('deleted', 0)}; "
+            f"нормализация (любитель+): склеено {totals.get('merged', 0)} "
+            f"(velocity {totals.get('merged_velocity', 0)}, "
+            f"зазор {totals.get('merged_gap', 0)}, "
+            f"моторика {totals.get('merged_motor', 0)}), "
+            f"тремоло сохранено {totals.get('kept_tremolo', 0)}, "
+            f"legato {totals.get('legato', 0)}, MIN_DUR {totals.get('extended', 0)}, "
+            f"удалено {totals.get('deleted', 0)}, к сетке {totals.get('quantized', 0)}; "
+            f"рваных пар {totals.get('torn_share_before', 0.0) * 100.0:.1f}% → "
+            f"{totals.get('torn_share_after', 0.0) * 100.0:.1f}%, "
+            f"короче 1/16 {totals.get('short_share_before', 0.0) * 100.0:.1f}% → "
+            f"{totals.get('short_share_after', 0.0) * 100.0:.1f}%; "
             f"нот {totals.get('notes_before', 0)} → {totals.get('notes_after', 0)}"
+            + self._key_line()
+        )
+
+    def _key_line(self) -> str:
+        """The key-filter part of the summary: nothing when the filter is off."""
+        block = self.key_filter
+        if not block or block.get("mode") in (None, "off"):
+            return ""
+        if not block.get("applied"):
+            return f"; фильтр по ладу ({block.get('mode')}) не применялся"
+        return (
+            f"; вне лада убрано {block.get('removed_total', 0)} "
+            f"({block.get('mode')}, {block.get('tonic')} {block.get('key_mode')})"
         )
 
 
@@ -851,15 +1346,16 @@ def humanize(
 ) -> HumanizeStats:
     """Clean the note text up so the MIDI sounds played instead of transcribed.
 
-    Runs MERGE → MIN_GAP → MIN_DUR → ALIGN → (opt-in) QUANTIZE over ``notes`` in
-    place — in that order, for the reason the module docstring gives: a fragment is
-    merged before it can be judged too short, so the duration rule never deletes a
-    note that was about to become a normal one.
+    Runs MERGE → MIN_GAP+MOTOR → KEY FILTER → DEBRIS → LEGATO → MIN_DUR → ALIGN →
+    QUANTIZE → LEGATO-TOUCH over ``notes`` in place.  The order is the contract the module
+    docstring explains: a fragment is merged before it can be judged too short, the
+    motor ceiling is applied to every stem before any tail is carried, and the
+    touch-up pass comes last because only the grid move can re-open a joint.
 
     ``analysis`` supplies the beat grid; without it the two grid-dependent steps are
     skipped with a warning (a run without analysis still gets the note text
     repaired).  ``quantize`` overrides :attr:`HumanizeSettings.quantize` for one
-    call — that is what the ``--quantize`` flag does.
+    call — that is what the ``--quantize`` flag does; the default is ``1/16``.
     """
     config = _humanize_settings(settings)
     thresholds = thresholds_for(bpm, config, quantize=quantize)
@@ -873,7 +1369,7 @@ def humanize(
 
     melodic = sorted({note.stem for note in notes if note.stem not in PERCUSSION_STEMS})
     floor = velocity_floor(notes, config.quiet_percentile, config)
-    before = _stem_snapshot(notes, grid)
+    before = _stem_snapshot(notes, grid, thresholds.unit_s)
 
     # 1. MERGE — velocity first, gap second, a chord decided as a body.
     _emit(
@@ -885,7 +1381,11 @@ def humanize(
     merged = merge_fragments(
         notes,
         gap_s=thresholds.merge_gap_s,
-        min_gap_s=thresholds.min_gap_s,
+        # Attacks are never pushed around here: the floor is enforced by the hard
+        # MIN_GAP pass below (a hole under it is one attack, not a flam), and every
+        # hole that survives is closed by carrying the tail, not by delaying the
+        # next attack — the owner's first priority is that a note starts in time.
+        min_gap_s=0.0,
         max_gap_s=thresholds.merge_hard_gap_s,
         velocity_soft=thresholds.merge_velocity_soft,
         velocity_hard=thresholds.merge_velocity_hard,
@@ -893,25 +1393,87 @@ def humanize(
         stems=melodic,
     )
 
-    # 2. MIN_GAP — the safety net: a hard gap merge with the small window, no
-    #    velocity evidence, every stem (a doubled trigger on the kit is debris).
-    _emit(progress, f"нормализация: MIN_GAP {thresholds.min_gap_s * 1000.0:.0f} мс")
-    gap_pass = merge_fragments(notes, gap_s=thresholds.min_gap_s)
+    # 2. MIN_GAP + MOTOR — the safety net of every stem: 1/32 of silence, and no
+    #    repetition of one pitch faster than a hand, whatever the velocities say.
+    _emit(
+        progress,
+        f"нормализация: MIN_GAP {thresholds.min_gap_s * 1000.0:.0f} мс, "
+        f"моторика {thresholds.motor_floor_s * 1000.0:.0f} мс "
+        f"(тремоло из {thresholds.tremolo_series}+ с шагом ±"
+        f"{thresholds.tremolo_step_tolerance_s * 1000.0:.0f} мс — не трогаем)",
+    )
+    gap_pass = merge_fragments(
+        notes,
+        gap_s=thresholds.min_gap_s,
+        motor_floor_s=thresholds.motor_floor_s,
+        tremolo_series=thresholds.tremolo_series,
+        tremolo_tolerance_s=thresholds.tremolo_step_tolerance_s,
+    )
 
-    # 3. MIN_DUR — last of the three: what is still short after the merges is short.
+    # 3. KEY FILTER — opt-in, against the tonality of the analysis.  It runs before
+    #    MIN_DUR on purpose: "shorter than a unit" is measured on the note as
+    #    transcribed, and after MIN_DUR no note is short any more.
+    key_report = filter_by_key(
+        notes,
+        mode=config.key_filter,
+        unit_s=thresholds.unit_s,
+        key=analysis.key if analysis is not None else None,
+        confidence_min=config.key_confidence_min,
+        stems=melodic,
+    )
+    if key_report.warning:
+        _emit(progress, f"нормализация: {key_report.warning}")
+    if key_report.applied:
+        _emit(
+            progress,
+            f"нормализация: фильтр по ладу ({config.key_filter}, {key_report.tonic} "
+            f"{key_report.key_mode}): вне лада убрано {len(key_report.removed)}"
+            + (
+                " (" + ", ".join(f"{stem} {count}" for stem, count in sorted(key_report.per_stem.items())) + ")"
+                if key_report.per_stem
+                else ""
+            ),
+        )
+
+    # 4. DEBRIS — a short and quiet blip is not a note to carry; delete it before
+    #    the legato pass would hold it until the next real attack.
     _emit(
         progress,
         f"нормализация: MIN_DUR {thresholds.min_duration_s * 1000.0:.0f} мс, "
         f"тише velocity {floor:.0f} — удаление",
     )
-    extended, deleted = enforce_min_duration(
+    deleted = drop_quiet_debris(
         notes,
         min_duration_s=thresholds.min_duration_s,
         quiet_velocity=floor,
         stems=melodic,
     )
 
-    # 4. ALIGN — the stems to one offset, measured on the exported attacks.
+    # 5. LEGATO — carry a clipped tail to the next attack of its stem.
+    _emit(
+        progress,
+        f"нормализация: LEGATO до {thresholds.legato_tail_s * 1000.0:.0f} мс "
+        f"(хвост срезан ближе {thresholds.legato_trigger_s * 1000.0:.0f} мс до атаки)",
+    )
+    legato = extend_legato(
+        notes,
+        tail_s=thresholds.legato_tail_s,
+        trigger_s=thresholds.legato_trigger_s,
+        min_duration_s=thresholds.min_duration_s,
+        cap_s=thresholds.min_duration_s,
+        chord_window_s=thresholds.chord_window_s,
+        stems=melodic,
+    )
+
+    # 6. MIN_DUR — what is still short after the merges and the legato is short.
+    extended, later_deleted = enforce_min_duration(
+        notes,
+        min_duration_s=thresholds.min_duration_s,
+        stems=melodic,
+    )
+    deleted = _add_counts(deleted, later_deleted)
+
+    # 7. ALIGN — the stems to one offset, measured on the exported attacks.
     align = AlignReport()
     if config.align and grid:
         _emit(progress, "нормализация: ALIGN по сетке 1/16")
@@ -921,7 +1483,7 @@ def humanize(
     elif config.align:
         align.warnings.append("сетка неизвестна (анализ не запускался) — ALIGN пропущен")
 
-    # 5. QUANTIZE — opt-in, and the only step that may move an aligned attack.
+    # 8. QUANTIZE — on by default; the only step that may move an aligned attack.
     quantized: dict[str, int] = {}
     if thresholds.quantize_step_s is not None:
         if not grid:
@@ -929,7 +1491,11 @@ def humanize(
                 "сетка неизвестна (анализ не запускался) — квантование пропущено"
             )
         else:
-            _emit(progress, f"нормализация: квантование к сетке {mode}")
+            _emit(
+                progress,
+                f"нормализация: квантование к сетке {mode} "
+                f"(сдвиг не больше {thresholds.quantize_shift_s * 1000.0:.0f} мс)",
+            )
             quantized = quantize_notes(
                 notes,
                 grid,
@@ -937,14 +1503,28 @@ def humanize(
                 max_share=config.quantize_max_share,
             )
 
-    after = _stem_snapshot(notes, grid)
+    # 9. LEGATO-TOUCH — the grid move must not leave a hole where a joint was.
+    closed = close_short_gaps(
+        notes,
+        window_s=PAIR_WINDOW_S,
+        tremolo_series=thresholds.tremolo_series,
+        tremolo_tolerance_s=thresholds.tremolo_step_tolerance_s,
+        stems=melodic,
+    )
+
+    after = _stem_snapshot(notes, grid, thresholds.unit_s)
+    stats.key_filter = key_report.as_dict()
     stats.reference_stem = align.reference
     stats.warnings = list(align.warnings)
+    if key_report.warning:
+        stats.warnings.append(key_report.warning)
     stats.stems = _stem_rows(
         before,
         after,
         merge=merged,
         min_gap=gap_pass,
+        legato=legato,
+        closed=closed,
         extended=extended,
         deleted=deleted,
         quantized=quantized,
@@ -969,18 +1549,21 @@ def write_stats(stats: HumanizeStats, path: Path | str) -> Path:
 
 
 def _stem_snapshot(
-    notes: Sequence[NoteEvent], grid: Sequence[float]
+    notes: Sequence[NoteEvent], grid: Sequence[float], unit_s: float
 ) -> dict[str, dict[str, Any]]:
-    """Per-stem note count, close-pair count and grid offset before/after a step."""
+    """Per-stem note count, close pairs, short notes and grid offset before/after."""
     grouped: dict[str, list[NoteEvent]] = {}
     for note in notes:
         if not note.rejected:
             grouped.setdefault(note.stem or "track", []).append(note)
     snapshot: dict[str, dict[str, Any]] = {}
     for stem, group in grouped.items():
+        short, total = count_short_notes(group, unit_s)
         snapshot[stem] = {
             "notes": len(group),
             "pairs": count_close_pairs(group),
+            "short": short,
+            "total": total,
             "offset_s": median_offset(group, grid),
         }
     return snapshot
@@ -992,16 +1575,19 @@ def _stem_rows(
     *,
     merge: MergeCounts,
     min_gap: MergeCounts,
+    legato: dict[str, int],
+    closed: dict[str, int],
     extended: dict[str, int],
     deleted: dict[str, int],
     quantized: dict[str, int],
     align: AlignReport,
 ) -> dict[str, dict[str, Any]]:
     """Join the snapshots and the per-stem counters into one block per stem."""
+    empty = {"notes": 0, "pairs": 0, "short": 0, "total": 0, "offset_s": None}
     rows: dict[str, dict[str, Any]] = {}
     for stem in sorted(set(before) | set(after)):
-        old = before.get(stem, {"notes": 0, "pairs": 0, "offset_s": None})
-        new = after.get(stem, {"notes": 0, "pairs": 0, "offset_s": None})
+        old = before.get(stem, empty)
+        new = after.get(stem, empty)
         rows[stem] = {
             "role": (
                 "reference" if stem == align.reference
@@ -1013,14 +1599,24 @@ def _stem_rows(
             "merged_velocity": merge.merged_velocity.get(stem, 0),
             "merged_gap": merge.merged_gap.get(stem, 0),
             "merged_min_gap": min_gap.merged_gap.get(stem, 0),
+            "merged_motor": min_gap.merged_motor.get(stem, 0),
             "kept_repeat": merge.kept_repeat.get(stem, 0),
             "kept_gap": merge.kept_gap.get(stem, 0) + min_gap.kept_gap.get(stem, 0),
+            "kept_tremolo": min_gap.kept_tremolo.get(stem, 0),
             "gap_normalized": merge.gap_normalized.get(stem, 0),
+            "legato": int(legato.get(stem, 0)),
+            "gaps_closed": int(closed.get(stem, 0)),
             "extended": int(extended.get(stem, 0)),
             "deleted": int(deleted.get(stem, 0)),
             "quantized": int(quantized.get(stem, 0)),
             "pairs_before": int(old["pairs"]),
             "pairs_after": int(new["pairs"]),
+            "short_before": int(old["short"]),
+            "short_after": int(new["short"]),
+            "torn_share_before": _share(int(old["pairs"]), int(old["total"])),
+            "torn_share_after": _share(int(new["pairs"]), int(new["total"])),
+            "short_share_before": _share(int(old["short"]), int(old["total"])),
+            "short_share_after": _share(int(new["short"]), int(new["total"])),
             "offset_before_ms": _ms(old["offset_s"]),
             "offset_after_ms": _ms(new["offset_s"]),
             "shift_ms": _ms(align.shift.get(stem, 0.0)),
@@ -1030,10 +1626,22 @@ def _stem_rows(
 
 
 def _totals(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Sum the per-stem rows into the ``totals`` block of ``humanize.json``."""
+    """Sum the per-stem rows into the ``totals`` block of ``humanize.json``.
+
+    The two acceptance shares are aggregated over the **melodic** rows only: the
+    owner's criterion is about notes that are held and repeated, and a drum hit is
+    neither.  Percussion keeps its own numbers in ``stems``.
+    """
 
     def total(key: str) -> int:
         return sum(int(row.get(key) or 0) for row in rows.values())
+
+    melodic = [row for row in rows.values() if row["role"] != "percussion"]
+
+    def share(key: str, count: str) -> float:
+        notes = sum(int(row.get(count) or 0) for row in melodic)
+        hits = sum(int(row.get(key) or 0) for row in melodic)
+        return _share(hits, notes)
 
     return {
         "notes_before": total("notes_before"),
@@ -1041,16 +1649,30 @@ def _totals(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "merged_velocity": total("merged_velocity"),
         "merged_gap": total("merged_gap"),
         "merged_min_gap": total("merged_min_gap"),
-        "merged": total("merged_velocity") + total("merged_gap") + total("merged_min_gap"),
+        "merged_motor": total("merged_motor"),
+        "merged": total("merged_velocity") + total("merged_gap") + total("merged_min_gap")
+        + total("merged_motor"),
         "kept_repeat": total("kept_repeat"),
         "kept_gap": total("kept_gap"),
+        "kept_tremolo": total("kept_tremolo"),
         "gap_normalized": total("gap_normalized"),
+        "legato": total("legato"),
+        "gaps_closed": total("gaps_closed"),
         "extended": total("extended"),
         "deleted": total("deleted"),
         "quantized": total("quantized"),
         "pairs_before": total("pairs_before"),
         "pairs_after": total("pairs_after"),
+        "torn_share_before": share("pairs_before", "notes_before"),
+        "torn_share_after": share("pairs_after", "notes_after"),
+        "short_share_before": share("short_before", "notes_before"),
+        "short_share_after": share("short_after", "notes_after"),
     }
+
+
+def _share(count: int, total: int) -> float:
+    """``count / total`` as a float, ``0.0`` when there is nothing to divide by."""
+    return float(count) / float(total) if total else 0.0
 
 
 def _add_counts(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
