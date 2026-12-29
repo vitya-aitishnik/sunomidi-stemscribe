@@ -72,12 +72,19 @@ GM_PROGRAMS: Final[dict[str, int]] = {
     "piano": 0,      # acoustic grand
 }
 
-#: Programs of the two halves of a stem divided by ``--split-duration``, keyed by
-#: the suffix: the long notes are the accompaniment and go to the acoustic grand
-#: (0), the short ones are the melody and go to the steel guitar (25).  A suffix
-#: rather than a stem name, so any dense stem (``other``, ``piano``, ``guitar``)
-#: split the same way gets the same pair of voices.
-SPLIT_PROGRAMS: Final[dict[str, int]] = {".acc": 0, ".lead": 25}
+#: Programs of the tracks of a divided stem, keyed by the suffix.  The legacy
+#: halves are ``.acc`` (accompaniment, acoustic grand 0) and ``.lead`` (melody,
+#: steel guitar 25).  The weighted base names its clusters from their centroids:
+#: ``.pad`` is the long underlay (GM 89 "Pad 2 (warm)", 0-based 88), ``.chords`` the
+#: comped chord figure (acoustic grand 0) and ``.lead`` the single-voice line (steel
+#: guitar 25).  A suffix rather than a stem name, so any dense stem (``other``,
+#: ``piano``, ``guitar``) split the same way gets the same voices.
+SPLIT_PROGRAMS: Final[dict[str, int]] = {
+    ".acc": 0,
+    ".lead": 25,
+    ".pad": 88,
+    ".chords": 0,
+}
 
 
 def program_for(name: str) -> int:
@@ -697,22 +704,18 @@ def _write_stem_files(
 def _drop_unsplit_stem_files(
     midi_dir: Path, grouped: Mapping[str, list[NoteEvent]]
 ) -> list[str]:
-    """Delete ``<stem>.mid`` of a stem this run divided into ``.acc``/``.lead``.
+    """Delete ``<stem>.mid`` of a stem this run divided into tracks.
 
     The previous stage wrote the whole instrument to ``<stem>.mid``.  If it stays
-    next to the two halves, a later ``stemscribe midi`` — which reads
-    ``midi/*.mid`` back — would export the stem once more and the sidecar would
-    list a track the file does not have.  Only a file of *this* project is touched,
-    and only when both halves are present, so an unrelated leftover is never
-    removed.
+    next to the halves (``.acc``/``.lead`` or ``.pad``/``.chords``/``.lead``), a later
+    ``stemscribe midi`` — which reads ``midi/*.mid`` back — would export the stem
+    once more and the sidecar would list a track the file does not have.  Only a
+    file of *this* project is touched, and only when at least one split track of the
+    base is part of this export; an unrelated leftover is never removed.
     """
     removed: list[str] = []
-    for name in list(grouped):
-        base = base_stem(name)
-        if base == name:
-            continue  # not a split track
-        if f"{base}.acc" not in grouped or f"{base}.lead" not in grouped:
-            continue  # a half without its twin keeps its whole-stem file
+    split_bases = {base_stem(name) for name in grouped if base_stem(name) != name}
+    for base in sorted(split_bases):
         if base in grouped:
             continue  # the undivided stem is still part of this export
         stale = midi_dir / f"{base}.mid"

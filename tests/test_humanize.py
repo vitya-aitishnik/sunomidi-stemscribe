@@ -42,17 +42,20 @@ from stemscribe.humanize import (
     filter_by_key,
     grid_times,
     humanize,
+    kmeans_vectors,
     key_scale_pitch_classes,
     measure_percussion_quantize,
     measure_stem_offsets,
     median_offset,
     merge_fragments,
     nearest_grid,
+    overlap_polyphony,
     percussion_family,
     percussion_pitch_quantized,
     quantize_notes,
     snapshot_percussion,
     split_by_duration,
+    split_by_weights,
     thresholds_for,
     tremolo_mask,
     velocity_floor,
@@ -2128,3 +2131,169 @@ def test_a_sparse_run_does_not_get_a_split_line() -> None:
     line = humanize(notes, bpm=BPM, settings=split_auto()).summary_line()
 
     assert "деление по длине (auto) не применялось" in line
+
+# --- split by a weighted score (--split-basis weights) -------------------------
+
+
+def weighted_mix() -> list[NoteEvent]:
+    """Eight three-voice pads, then sixteen single-voice melody notes.
+
+    The pads are long and polyphonic (high body score); the melody notes are short,
+    single-voice, louder and higher (low body score).  The two blocks do not overlap
+    in time, so the polyphony of a melody note is exactly zero.
+    """
+    notes: list[NoteEvent] = []
+    for index in range(8):
+        start = index * 1.5
+        for pitch in (48, 52, 55):
+            notes.append(note(pitch, start, start + 1.2, stem="other", velocity=70))
+    for index in range(16):
+        start = 13.0 + index * 0.25
+        notes.append(
+            note(72 + index % 7, start, start + 0.12, stem="other", velocity=110)
+        )
+    return notes
+
+
+def weights_settings() -> HumanizeSettings:
+    """The stage's settings with ``--split-basis weights`` on."""
+    return HumanizeSettings(split_basis="weights")
+
+
+def test_overlap_polyphony_counts_a_chord_but_not_a_butt_joint() -> None:
+    chord = [note(60, 0.0, 1.0), note(64, 0.05, 0.95), note(67, 0.1, 0.9)]
+    line = [note(60, 0.0, 0.5), note(64, 0.5, 1.0)]
+    thirty_ms = [note(60, 0.0, 0.30), note(64, 0.27, 0.60)]
+
+    assert overlap_polyphony(chord) == [2, 2, 2]
+    assert overlap_polyphony(line) == [0, 0]      # a joint is not a chord
+    assert overlap_polyphony(thirty_ms) == [1, 1]  # 30 ms of shared sound is a chord
+
+
+def test_kmeans_is_deterministic_and_orders_centroids_by_duration() -> None:
+    vectors = [
+        [0.05, 0.10], [0.06, 0.10], [0.07, 0.00],
+        [0.35, 0.30], [0.36, 0.30], [0.33, 0.20],
+    ]
+
+    first = kmeans_vectors(vectors, 2)
+    second = kmeans_vectors(vectors, 2)
+
+    assert first == second
+    labels, centres = first
+    assert centres[0][0] < centres[1][0]
+    assert all(vectors[index][0] < 0.30 for index, label in enumerate(labels) if label == 0)
+
+
+def test_the_weighted_split_names_the_long_chord_cluster_pad() -> None:
+    """The centroid, not a rank, names the cluster: 1.2 s three-voice chords are pads."""
+    notes = weighted_mix()
+
+    report = split_by_weights(notes, bpm=BPM, settings=weights_settings())
+
+    assert report.mode == "weights" and report.applied is True
+    assert set(report.tracks) == {"other.pad", "other.lead"}
+    assert {item.stem for item in notes} == {"other.pad", "other.lead"}
+    stem = report.stems["other"]
+    assert stem["k"] == 2
+    pad = next(item for item in stem["clusters"] if item["kind"] == "pad")
+    lead = next(item for item in stem["clusters"] if item["kind"] == "lead")
+    assert pad["mean"]["duration_ms"] > lead["mean"]["duration_ms"]
+    assert pad["mean"]["polyphony"] == pytest.approx(2.0)
+    assert lead["mean"]["polyphony"] == pytest.approx(0.0)
+    assert pad["centroid"]["duration"] > lead["centroid"]["duration"]
+    assert pad["centroid"]["polyphony"] > lead["centroid"]["polyphony"]
+    assert set(pad["centroid"]) == {
+        "duration", "polyphony", "attack_harmony",
+        "velocity", "register", "metrical_position",
+    }
+
+
+def test_the_weighted_split_leaves_one_track_when_the_spread_is_small() -> None:
+    notes = [
+        note(60, index * 0.4, index * 0.4 + 0.2, stem="other", velocity=90)
+        for index in range(20)
+    ]
+
+    report = split_by_weights(notes, bpm=BPM, settings=weights_settings())
+
+    assert report.applied is False
+    assert report.tracks == {}
+    assert report.stems["other"]["k"] == 1
+    assert report.stems["other"]["reason"]
+    assert {item.stem for item in notes} == {"other"}
+
+
+def test_polyphony_is_capped_at_a_four_voice_chord_and_five_voices_are_flagged() -> None:
+    notes = [
+        *(
+            note(pitch, 0.0, 1.0, stem="other", velocity=80)
+            for pitch in (48, 55, 60, 64, 67)
+        ),
+        *(
+            note(72, 2.0 + index * 0.5, 2.1 + index * 0.5, stem="other", velocity=100)
+            for index in range(8)
+        ),
+    ]
+
+    report = split_by_weights(notes, bpm=BPM, settings=weights_settings())
+
+    polyphony = report.polyphony
+    assert polyphony["single"] == 8
+    assert polyphony["two_plus"] == 5
+    assert polyphony["overload"]["notes"] == 5
+    assert polyphony["overload"]["stacks"] == 1
+    assert polyphony["overload"]["register_spread_semitones"]["max"] == 19.0
+    # Five voices are one overloaded stack, but the feature does not grow past 1:
+    # the cluster's polyphony centroid is 1.0, not 5/3.
+    assert report.stems["other"]["overload"]["notes"] == 5
+    pad = next(
+        item for item in report.stems["other"]["clusters"] if item["kind"] == "pad"
+    )
+    assert pad["centroid"]["polyphony"] == pytest.approx(1.0)
+
+
+def test_humanize_runs_the_weighted_split_and_writes_its_clusters() -> None:
+    notes = weighted_mix()
+
+    stats = humanize(notes, bpm=BPM, settings=weights_settings())
+
+    assert stats.split["mode"] == "weights"
+    assert stats.split["applied"] is True
+    assert stats.split["weights"]["duration"] == pytest.approx(0.35)
+    assert stats.split["weights"]["metrical_position"] == pytest.approx(0.10)
+    assert stats.split["harmony_ms"] == pytest.approx(85.0, abs=0.5)
+    assert set(stats.split["tracks"]) <= {"other.pad", "other.chords", "other.lead"}
+    assert sum(stats.split["tracks"].values()) == len(notes)
+    assert "деление по весам" in stats.summary_line()
+
+
+def test_the_weighted_split_is_written_into_the_sidecar(tmp_path: Path) -> None:
+    stats = humanize(weighted_mix(), bpm=BPM, settings=weights_settings())
+    payload = json.loads(
+        write_stats(stats, tmp_path / "midi" / "humanize.json").read_text(encoding="utf-8")
+    )
+
+    block = payload["split"]
+    assert block["mode"] == "weights" and block["enabled"] is True
+    assert block["polyphony"]["single"] > 0
+    assert block["polyphony"]["by_count"]
+    clusters = block["stems"]["other"]["clusters"]
+    assert {item["name"] for item in clusters} == {"other.pad", "other.lead"}
+    assert all("centroid" in item and "score" in item["mean"] for item in clusters)
+    # The score is only a diagnostic column now, not the base of the split.
+    assert block["stems"]["other"]["score"]["mean"] > 0.0
+
+
+def test_a_sparse_stem_is_not_divided_by_the_weighted_base() -> None:
+    notes = [
+        note(60 + index, index * 1.0, index * 1.0 + 0.1, stem="other")
+        for index in range(6)
+    ]
+
+    stats = humanize(notes, bpm=BPM, settings=weights_settings())
+
+    assert stats.split["mode"] == "weights"
+    assert stats.split["applied"] is False
+    assert stats.split["warnings"]
+    assert {item.stem for item in notes} == {"other"}

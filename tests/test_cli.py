@@ -234,6 +234,45 @@ def test_a_typo_in_split_duration_is_a_usage_error(
     assert "split_duration" in capsys.readouterr().err
 
 
+def test_split_basis_flag_is_parsed() -> None:
+    """``--split-basis`` takes the two named modes; the config carries the choice."""
+    parser = build_parser()
+
+    weights = parser.parse_args(["run", "song.mp3", "--split-basis", "weights"])
+    off = parser.parse_args(["midi", "song.mp3", "--split-basis", "off"])
+    assert weights.split_basis == "weights"
+    assert off.split_basis == "off"
+    assert parser.parse_args(["run", "song.mp3"]).split_basis is None
+
+
+def test_a_typo_in_split_basis_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    song = fake_wav(tmp_path)
+
+    code = main(["run", str(song), "--split-basis", "weight"])
+
+    assert code == EXIT_USAGE
+    assert "split_basis" in capsys.readouterr().err
+
+
+def test_the_two_split_bases_cannot_be_combined(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    song = fake_wav(tmp_path)
+
+    code = main(
+        [
+            "run", str(song),
+            "--split-basis", "weights",
+            "--split-duration", "auto",
+        ]
+    )
+
+    assert code == EXIT_USAGE
+    assert "mutually exclusive" in capsys.readouterr().err
+
+
 def test_python_dash_m_run_help_runs() -> None:
     result = subprocess.run(
         [sys.executable, "-m", "stemscribe", "run", "--help"],

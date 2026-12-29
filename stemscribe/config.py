@@ -81,6 +81,13 @@ SPLIT_DURATION_AUTO_FACTOR: Final[float] = 1.5
 SPLIT_DURATION_MIN_S: Final[float] = 0.120
 SPLIT_DURATION_MAX_S: Final[float] = 0.600
 
+#: Named values of ``--split-basis``.  ``off`` never divides a stem; ``weights``
+#: scores every note of a dense melodic stem (see :class:`SplitWeights`) and cuts
+#: the score into 1–3 groups by a deterministic 1D k-means.  The older
+#: ``--split-duration`` keeps working unchanged for compatibility; the two bases
+#: are mutually exclusive because they answer the same question differently.
+SPLIT_BASIS_MODES: Final[tuple[str, ...]] = ("off", "weights")
+
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 
 
@@ -448,6 +455,79 @@ def split_duration_ms(value: str | float) -> float | None:
 
 
 @dataclass(slots=True, frozen=True)
+class SplitWeights:
+    """Weights of the six features of the ``--split-basis weights`` model.
+
+    Each feature is normalised to ``0..1`` inside its own stem, then **multiplied by
+    its weight** and the weighted vector is clustered by k-means: the weight is the
+    scale of the axis, not a coefficient of a single score.  So raising ``duration``
+    pulls the clusters apart along the length axis, and raising ``polyphony`` pulls
+    them apart along the overlap axis — the owner can tilt the model without changing
+    the decision rule.  The weights must sum to exactly 1.
+
+    **Polyphony by overlap** carries the chord/line distinction: a note that sounds
+    together with three others is a chord, a pad or an underlay whatever the attacks
+    say.  The owner's correction: simultaneity of *attacks* is the wrong test for a
+    piano — a rolled chord, a guitar arpeggio and a drum roll spread their attacks
+    over 30–150 ms and are still one chord.  Overlap sees through that and does not
+    depend on the tempo.  **Duration** is the largest single scale (0.35), because a
+    pad physically cannot play fast.  **Attack harmony** is a small auxiliary axis:
+    two attacks within half a unit whose pitches form a chord interval.  **Metrical
+    position** tells a downbeat pad from a syncopated line, and velocity/register
+    separate a melody from an inner line that shares its lengths.
+    """
+
+    #: ``(duration - p10) / (p90 - p10)``: long notes score high (the pad/body).
+    duration: float = 0.35
+    #: number of *other* notes overlapping this one by at least 20 ms: 1 voice -> 0,
+    #: 4 voices (3 others) -> 1; a 5+ voice stack stays at 1.
+    polyphony: float = 0.25
+    #: 1 when another attack within half a unit forms a chord interval with this note.
+    attack_harmony: float = 0.10
+    #: ``(velocity - median) / IQR``, normalised by the stem's percentiles.
+    velocity: float = 0.10
+    #: pitch relative to the stem's median, normalised by the stem's percentiles.
+    register: float = 0.10
+    #: closeness to the nearest beat: 1 on the beat, 0 halfway between two beats.
+    metrical_position: float = 0.10
+
+    def __post_init__(self) -> None:
+        names = (
+            "duration",
+            "polyphony",
+            "attack_harmony",
+            "velocity",
+            "register",
+            "metrical_position",
+        )
+        for name in names:
+            weight = getattr(self, name)
+            if not math.isfinite(weight) or not 0.0 <= weight <= 1.0:
+                raise ValueError(
+                    f"split weight {name} must be in [0, 1], got {weight!r}"
+                )
+        total = sum(getattr(self, name) for name in names)
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(
+                "split weights must sum to 1.0, got "
+                f"{total:.6f} ("
+                + ", ".join(f"{name} {getattr(self, name)}" for name in names)
+                + ")"
+            )
+
+    def as_dict(self) -> dict[str, float]:
+        """The weights as written into the ``split`` block of ``humanize.json``."""
+        return {
+            "duration": self.duration,
+            "polyphony": self.polyphony,
+            "attack_harmony": self.attack_harmony,
+            "velocity": self.velocity,
+            "register": self.register,
+            "metrical_position": self.metrical_position,
+        }
+
+
+@dataclass(slots=True, frozen=True)
 class HumanizeSettings:
     """Tunables of the notation cleanup before export (see :mod:`stemscribe.humanize`).
 
@@ -616,6 +696,32 @@ class HumanizeSettings:
     #: accompaniment to separate — a solo line of 837 notes is already one part.
     split_min_attack_rate: float = 2.0
 
+    #: SPLIT BASIS: ``off`` (default), ``weights`` (the score model) or unset while
+    #: :attr:`split_duration` is not ``off`` (the legacy length threshold).  The two
+    #: are mutually exclusive: one run has one answer to "how to divide".
+    split_basis: str = "off"
+    #: SPLIT BASIS: weights of the five features of the score; sum 1.0.
+    split_weights: SplitWeights = field(default_factory=SplitWeights)
+    #: SPLIT BASIS: a note overlaps another when the shared stretch is at least this
+    #: long.  A 20 ms floor keeps a butt joint (one note ends where the next starts)
+    #: from counting as a chord.
+    split_overlap_min_s: float = 0.020
+    #: SPLIT BASIS: half-width of the **harmonic attack** window as a share of the
+    #: unit: half a sixteenth.  At 96.77 BPM that is ≈78 ms — wide enough for an
+    #: arpeggio or a roll, narrow enough not to join two beats.  This is the auxiliary
+    #: feature; the main chord evidence is the overlap polyphony above, which has no
+    #: window at all.
+    split_harmony_share: float = 0.5
+    split_harmony_min_s: float = 0.020
+    split_harmony_max_s: float = 0.250
+    #: SPLIT BASIS: the smallest distance between two group centres that is heard
+    #: as a different part; below it the stem stays one track.
+    split_gap_min: float = 0.15
+    #: SPLIT BASIS: every group must own at least this share of the stem's notes.
+    split_group_share_min: float = 0.08
+    #: SPLIT BASIS: most tracks a stem is divided into (1–3).
+    split_max_groups: int = 3
+
     def __post_init__(self) -> None:
         for name in ("merge_min_s", "merge_max_s", "min_duration_min_s",
                      "min_duration_max_s", "min_gap_min_s", "min_gap_max_s",
@@ -727,6 +833,45 @@ class HumanizeSettings:
             raise ValueError(
                 f"split_min_attack_rate must be positive, got {self.split_min_attack_rate}"
             )
+        if self.split_basis not in SPLIT_BASIS_MODES:
+            expected = ", ".join(SPLIT_BASIS_MODES)
+            raise ValueError(
+                f"split_basis must be one of {expected}, got {self.split_basis!r}"
+            )
+        if self.split_basis != "off" and str(self.split_duration).strip().lower() != "off":
+            raise ValueError(
+                "split_basis and split_duration are mutually exclusive: choose "
+                f"--split-basis {self.split_basis} or --split-duration "
+                f"{self.split_duration}, not both"
+            )
+        if not 0.0 < self.split_overlap_min_s <= 0.5:
+            raise ValueError(
+                "split_overlap_min_s must be in (0, 0.5], got "
+                f"{self.split_overlap_min_s}"
+            )
+        if not 0.0 < self.split_harmony_share <= 2.0:
+            raise ValueError(
+                "split_harmony_share must be in (0, 2], got "
+                f"{self.split_harmony_share}"
+            )
+        if not 0.0 < self.split_harmony_min_s < self.split_harmony_max_s:
+            raise ValueError(
+                "split harmony clamps must satisfy 0 < min < max, got "
+                f"{self.split_harmony_min_s} and {self.split_harmony_max_s}"
+            )
+        if not 0.0 < self.split_gap_min <= 1.0:
+            raise ValueError(
+                f"split_gap_min must be in (0, 1], got {self.split_gap_min}"
+            )
+        if not 0.0 < self.split_group_share_min < 1.0:
+            raise ValueError(
+                "split_group_share_min must be in (0, 1), got "
+                f"{self.split_group_share_min}"
+            )
+        if not 1 <= self.split_max_groups <= 3:
+            raise ValueError(
+                f"split_max_groups must be 1..3, got {self.split_max_groups}"
+            )
 
     # --- tempo-dependent thresholds -------------------------------------------
 
@@ -827,6 +972,21 @@ class HumanizeSettings:
         if fixed is not None:
             return f"{fixed:g}"
         return str(self.split_duration).strip().lower()
+
+    def split_harmony_s(self, bpm: float) -> float:
+        """Half-width of the harmonic-attack window of ``--split-basis weights``.
+
+        Half a unit, clamped to 20–250 ms: ≈78 ms at 96.77 BPM.  Two attacks inside
+        it whose pitches form a chord interval (3, 4, 5, 7, 8, 9, 12, 14, 15, 16
+        semitones) read as one chord — the auxiliary vote for an arpeggiated or
+        rolled chord.  The main chord evidence is :func:`split_polyphony`, which
+        measures overlap and needs no window at all.
+        """
+        return _clamp(
+            self.split_harmony_share * self.unit_s(bpm),
+            self.split_harmony_min_s,
+            self.split_harmony_max_s,
+        )
 
 
 @dataclass(slots=True)
@@ -932,7 +1092,8 @@ class Settings:
                  key_filter: str | None = None,
                  quantize_percussion: str | None = None,
                  play_speed: str | float | None = None,
-                 split_duration: str | float | None = None) -> Settings:
+                 split_duration: str | float | None = None,
+                 split_basis: str | None = None) -> Settings:
         """Build settings from already-parsed command line options."""
         settings = cls()
         if out is not None:
@@ -955,4 +1116,6 @@ class Settings:
             settings.humanize = replace(settings.humanize, play_speed=play_speed)
         if split_duration is not None:
             settings.humanize = replace(settings.humanize, split_duration=split_duration)
+        if split_basis is not None:
+            settings.humanize = replace(settings.humanize, split_basis=split_basis)
         return settings

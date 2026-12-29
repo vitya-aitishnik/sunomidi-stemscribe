@@ -695,6 +695,63 @@ def test_programs_and_order_follow_the_split_suffix() -> None:
     ]
 
 
+def test_the_weighted_split_suffixes_get_programs_and_track_order() -> None:
+    """``.pad`` is the warm pad (88), ``.chords`` the piano (0), ``.lead`` guitar (25)."""
+    assert program_for("other.pad") == 88
+    assert program_for("other.chords") == 0
+    assert program_for("other.lead") == 25
+    assert base_stem("other.pad") == "other"
+    assert base_stem("other.chords") == "other"
+    assert ordered_stems(["drums", "other.pad", "bass", "other.chords", "other.lead"]) == [
+        "bass", "other.chords", "other.lead", "other.pad", "drums",
+    ]
+
+
+def test_three_weighted_tracks_export_on_their_own_channels(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+    notes = [
+        note(40, 0.5, 1.2, stem="bass", velocity=101),
+        note(60, 0.5, 0.7, stem="other.lead", velocity=80),
+        note(64, 0.5, 0.9, stem="other.chords", velocity=75),
+        note(67, 0.5, 1.4, stem="other.pad", velocity=70),
+        note(36, 0.34, 0.44, stem="drums", velocity=118),
+    ]
+
+    result = export(project, notes=notes)
+
+    tracks = read_tracks(result.midi_path)
+    assert list(tracks) == ["bass", "other.chords", "other.lead", "other.pad", "drums"]
+    assert tracks["other.lead"][1] == 25
+    assert tracks["other.chords"][1] == 0
+    assert tracks["other.pad"][1] == 88
+    assert result.note_counts == {
+        "bass": 1, "other.lead": 1, "other.chords": 1, "other.pad": 1, "drums": 1,
+    }
+
+
+def test_a_weighted_split_replaces_its_whole_stem_file(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+    midi_dir = project / "midi"
+    midi_dir.mkdir(parents=True)
+    write_melodic_midi(
+        [note(60, 0.0, 0.5, stem="other")], midi_dir / "other.mid", bpm=BPM, name="other"
+    )
+
+    result = export(
+        project,
+        notes=[
+            note(60, 0.0, 0.3, stem="other.lead", velocity=80),
+            note(64, 0.0, 1.0, stem="other.pad", velocity=70),
+        ],
+    )
+
+    assert not (midi_dir / "other.mid").exists()
+    assert (midi_dir / "other.lead.mid").is_file() and (midi_dir / "other.pad.mid").is_file()
+    assert {path.name for path in result.midi_files} == {
+        "other.lead.mid", "other.pad.mid", "sample.mid",
+    }
+
+
 def test_a_divided_stem_replaces_its_whole_stem_file(tmp_path: Path) -> None:
     """``other.mid`` must not stay next to its two halves, or a re-export doubles it."""
     project = make_project(tmp_path)

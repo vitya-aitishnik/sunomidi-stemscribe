@@ -15,6 +15,7 @@ from stemscribe.config import (
     DRUM_STEMS,
     HumanizeSettings,
     Settings,
+    SplitWeights,
     VelocitySettings,
     slugify,
 )
@@ -157,3 +158,67 @@ def test_cli_builds_the_split_duration_setting() -> None:
     assert settings.humanize.split_duration == "auto"
     settings.validate()
     assert Settings.from_cli().humanize.split_duration == "off"
+
+
+# --- --split-basis weights ------------------------------------------------------
+
+
+def test_split_basis_is_off_by_default_and_carries_the_owner_weights() -> None:
+    humanize = HumanizeSettings()
+
+    assert humanize.split_basis == "off"
+    weights = humanize.split_weights
+    assert (weights.duration, weights.polyphony, weights.attack_harmony) == (
+        0.35,
+        0.25,
+        0.10,
+    )
+    assert (weights.velocity, weights.register, weights.metrical_position) == (
+        0.10,
+        0.10,
+        0.10,
+    )
+    assert sum(weights.as_dict().values()) == pytest.approx(1.0)
+
+
+def test_the_harmony_window_is_half_a_sixteenth_and_clamped() -> None:
+    humanize = HumanizeSettings()
+
+    assert humanize.split_harmony_s(96.77) == pytest.approx(0.0775, abs=0.001)
+    assert humanize.split_harmony_s(60.0) == pytest.approx(0.125)
+    assert humanize.split_harmony_s(400.0) == pytest.approx(0.020)  # 18.75 → clamp up
+    assert humanize.split_harmony_s(20.0) == pytest.approx(0.250)   # 375 → clamp down
+
+
+def test_split_weights_must_sum_to_one() -> None:
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        SplitWeights(duration=0.5)
+
+
+def test_a_negative_split_weight_is_rejected() -> None:
+    with pytest.raises(ValueError, match="duration"):
+        SplitWeights(duration=-0.1, polyphony=0.45)
+
+
+def test_split_basis_rejects_a_typo_and_combining_it_with_split_duration() -> None:
+    with pytest.raises(ValueError, match="split_basis"):
+        HumanizeSettings(split_basis="weight")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        HumanizeSettings(split_basis="weights", split_duration="auto")
+
+
+def test_the_k_selection_knobs_are_validated() -> None:
+    with pytest.raises(ValueError, match="split_gap_min"):
+        HumanizeSettings(split_gap_min=0.0)
+    with pytest.raises(ValueError, match="split_group_share_min"):
+        HumanizeSettings(split_group_share_min=1.0)
+    with pytest.raises(ValueError, match="split_max_groups"):
+        HumanizeSettings(split_max_groups=4)
+
+
+def test_cli_builds_the_split_basis_setting() -> None:
+    settings = Settings.from_cli(split_basis="weights")
+
+    assert settings.humanize.split_basis == "weights"
+    settings.validate()
+    assert Settings.from_cli().humanize.split_basis == "off"
