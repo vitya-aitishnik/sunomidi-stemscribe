@@ -273,6 +273,24 @@ def test_the_two_split_bases_cannot_be_combined(
     assert "mutually exclusive" in capsys.readouterr().err
 
 
+def test_stem_policies_flag_is_parsed_and_defaults_to_on() -> None:
+    """``--stem-policies`` is a switch of the per-stem table; ``on`` is the default."""
+    parser = build_parser()
+
+    assert parser.parse_args(["run", "song.mp3"]).stem_policies == "on"
+    assert parser.parse_args(["midi", "song.mp3"]).stem_policies == "on"
+    assert parser.parse_args(["run", "song.mp3", "--stem-policies", "off"]).stem_policies == "off"
+
+
+def test_stem_policies_flag_is_in_the_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["run", "--help"])
+
+    out = capsys.readouterr().out
+    assert "--stem-policies" in out
+    assert "on" in out and "off" in out
+
+
 def test_python_dash_m_run_help_runs() -> None:
     result = subprocess.run(
         [sys.executable, "-m", "stemscribe", "run", "--help"],

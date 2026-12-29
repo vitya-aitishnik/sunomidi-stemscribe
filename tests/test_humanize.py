@@ -23,6 +23,7 @@ from stemscribe.config import (
     QUANTIZE_PERCUSSION_MODES,
     HumanizeSettings,
     Settings,
+    StemPolicySettings,
 )
 from stemscribe.humanize import (
     GM_HIHAT_CYMBAL_NOTES,
@@ -60,6 +61,7 @@ from stemscribe.humanize import (
     snapshot_percussion,
     split_by_duration,
     split_by_weights,
+    stem_plans,
     thresholds_for,
     tremolo_mask,
     velocity_floor,
@@ -2656,3 +2658,232 @@ def test_drop_short_cli_flag_reaches_the_settings() -> None:
     # library caller that skips argparse gets the same answer.
     with pytest.raises(ValueError, match="drop_short"):
         Settings.from_cli(drop_short="hard")
+
+# --- per-stem policies (--stem-policies) ----------------------------------------
+
+
+def policy_settings(**humanize_changes: object) -> Settings:
+    """The whole settings tree, policies on, with a few global knobs overridden."""
+    settings = Settings()
+    if humanize_changes:
+        settings.humanize = HumanizeSettings(**humanize_changes)  # type: ignore[arg-type]
+    return settings
+
+
+def policy_note(pitch: int, start: float, end: float, *, stem: str, velocity: int = 100) -> NoteEvent:
+    """One note of a policy test; the stem is required — that is the point of the test."""
+    return note(pitch, start, end, stem=stem, velocity=velocity)
+
+
+def test_the_table_becomes_one_plan_per_distinct_configuration() -> None:
+    """``other`` and ``pad`` share a pass; ``guitar``/``piano`` and ``bass`` do not."""
+    plans = stem_plans(
+        ["bass", "guitar", "other", "other.pad", "piano"],
+        BPM,
+        HumanizeSettings(),
+        StemPolicySettings(),
+    )
+
+    by_label = {plan.label: plan for plan in plans}
+    assert set(by_label) == {"strict", "soft", "bass"}
+    assert by_label["strict"].stems == ["other", "other.pad"]
+    assert by_label["soft"].stems == ["guitar", "piano"]
+    assert by_label["bass"].stems == ["bass"]
+    # Every plan's thresholds are its own: 2.0 × half a unit is a wider merge window.
+    assert by_label["strict"].thresholds.merge_gap_s > by_label["soft"].thresholds.merge_gap_s
+    assert by_label["bass"].thresholds.merge_gap_s > by_label["soft"].thresholds.merge_gap_s
+    # ...and the strict minimum note is the clamp, not a sixteenth.
+    assert by_label["strict"].thresholds.min_duration_s == pytest.approx(0.250)
+    assert by_label["soft"].thresholds.min_duration_s == pytest.approx(1.0 * 60.0 / BPM / 4.0)
+
+
+def test_policies_off_is_one_plan_with_the_global_settings() -> None:
+    settings = Settings.from_cli(stem_policies="off")
+
+    plans = stem_plans(["bass", "guitar", "other"], BPM, settings.humanize, settings.stem_policies)
+
+    assert len(plans) == 1
+    assert plans[0].label is None
+    assert plans[0].config is settings.humanize
+    assert plans[0].stems == ["bass", "guitar", "other"]
+
+
+def test_a_stem_without_a_policy_shares_the_global_plan() -> None:
+    """A ``kazoo`` stem is not in the table: it must not become a plan of its own."""
+    plans = stem_plans(["kazoo", "vocals"], BPM, HumanizeSettings(), StemPolicySettings())
+
+    assert len(plans) == 1
+    assert plans[0].label is None
+    assert plans[0].stems == ["kazoo", "vocals"]
+
+
+def test_the_strict_policy_stretches_other_and_leaves_the_guitar_alone() -> None:
+    """Same material, two instruments: only ``other`` gets the 250 ms minimum note."""
+    notes = [
+        policy_note(60, 0.0, 0.06, stem="other"),
+        policy_note(64, 1.0, 1.06, stem="other"),
+        policy_note(67, 2.0, 2.06, stem="other"),
+        policy_note(60, 0.0, 0.06, stem="guitar"),
+        policy_note(64, 1.0, 1.06, stem="guitar"),
+        policy_note(67, 2.0, 2.06, stem="guitar"),
+        policy_note(60, 0.0, 0.06, stem="bass"),
+        policy_note(64, 1.0, 1.06, stem="bass"),
+    ]
+
+    humanize(
+        notes,
+        bpm=BPM,
+        analysis=analysis(),
+        settings=policy_settings(quantize="off", align=False),
+    )
+
+    other = [item for item in accepted(notes) if item.stem == "other"]
+    guitar = [item for item in accepted(notes) if item.stem == "guitar"]
+    bass = [item for item in accepted(notes) if item.stem == "bass"]
+    assert other and guitar and bass
+    assert min(item.duration for item in other) >= 0.240       # 2.0 × unit, clamped
+    assert all(item.duration == pytest.approx(0.170, abs=0.02) for item in guitar)
+    assert min(item.duration for item in bass) >= 0.200        # 1.25 × unit
+
+
+def test_strict_key_filter_cuts_everything_out_of_scale_and_safe_keeps_the_long_note() -> None:
+    """The audible difference of the table: a long blue note survives on the guitar only."""
+    notes = [
+        # in key, long
+        policy_note(60, 0.0, 0.60, stem="other"),
+        # out of key, long: a blue note the guitar player meant, a pad's artefact is gone
+        policy_note(61, 1.0, 1.60, stem="other"),
+        # out of key, short and quiet
+        policy_note(61, 2.0, 2.06, stem="other", velocity=40),
+        policy_note(60, 0.0, 0.60, stem="guitar"),
+        policy_note(61, 1.0, 1.60, stem="guitar"),
+        policy_note(61, 2.0, 2.06, stem="guitar", velocity=40),
+    ]
+
+    stats = humanize(
+        notes,
+        bpm=BPM,
+        analysis=analysis(),
+        settings=policy_settings(quantize="off", align=False),
+    )
+
+    assert stats.key_filter["per_stem"] == {"guitar": 1, "other": 2}
+    other = accepted([item for item in notes if item.stem == "other"])
+    guitar = accepted([item for item in notes if item.stem == "guitar"])
+    assert [item.pitch for item in other] == [60]
+    assert sorted(item.pitch for item in guitar) == [60, 61]
+    assert stats.key_filter["mode"] == "safe+strict"
+
+
+def test_the_kit_is_never_touched_by_a_policy() -> None:
+    """``drums`` has an empty policy: no lengthening, no sweep, no key filter."""
+    hits = [
+        policy_note(36, 0.0, 0.04, stem="drums"),
+        policy_note(38, 0.25, 0.29, stem="drums"),
+        policy_note(42, 0.50, 0.54, stem="drums", velocity=40),
+        policy_note(61, 0.75, 0.79, stem="drums", velocity=40),  # out of key, still a hit
+    ]
+
+    stats = humanize(hits, bpm=BPM, analysis=analysis(), settings=Settings())
+
+    assert accepted(hits) == hits
+    assert stats.stem_policies["stems"]["drums"]["policy"] == "none"
+    assert stats.stem_policies["stems"]["drums"]["applied"] is False
+    assert stats.stem_policies["stems"]["drums"]["drop_short"] == "safe"   # the global value
+
+
+def test_the_sidecar_says_what_applied_to_every_stem(tmp_path: Path) -> None:
+    """``humanize.json`` carries the effective settings of each stem, row by row."""
+    notes = [
+        policy_note(60, 0.0, 0.60, stem="other"),
+        policy_note(64, 0.0, 0.60, stem="guitar"),
+        policy_note(48, 0.0, 0.60, stem="bass"),
+        policy_note(36, 0.0, 0.04, stem="drums"),
+    ]
+    settings = Settings(out_dir=tmp_path)
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+    target = write_stats(stats, tmp_path / "humanize.json")
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    block = payload["stem_policies"]
+
+    assert block["enabled"] is True
+    assert block["overridden_fields"] == []
+    rows = block["stems"]
+    assert set(rows) == {"bass", "drums", "guitar", "other"}
+
+    other = rows["other"]
+    assert other["policy"] == "strict"
+    assert other["applied"] is True
+    assert other["play_speed"] == 2.0
+    assert other["play_speed_k"] == pytest.approx(2.0)
+    assert (other["drop_short"], other["key_filter"], other["split_basis"]) == (
+        "strict", "strict", "weights"
+    )
+    assert other["overridden"] is False
+    assert other["min_duration_ms"] == pytest.approx(250.0)
+    assert other["merge_gap_ms"] == pytest.approx(
+        HumanizeSettings(play_speed=2.0).merge_gap_s(BPM) * 1000.0, abs=0.1
+    )
+
+    assert rows["guitar"]["policy"] == "soft"
+    assert rows["guitar"]["play_speed"] == "normal"
+    assert rows["guitar"]["min_duration_ms"] == pytest.approx(60.0 / BPM / 4.0 * 1000.0, abs=0.5)
+    assert rows["bass"]["policy"] == "bass"
+    assert rows["bass"]["play_speed"] == "slow"
+    assert rows["bass"]["drop_short"] == "safe"
+    assert rows["bass"]["key_filter"] == "strict"
+
+
+def test_policies_off_writes_every_stem_with_the_global_settings(tmp_path: Path) -> None:
+    notes = [policy_note(60, 0.0, 0.60, stem="other"), policy_note(60, 0.0, 0.60, stem="guitar")]
+    settings = Settings.from_cli(out=tmp_path, stem_policies="off")
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+    payload = json.loads(write_stats(stats, tmp_path / "humanize.json").read_text("utf-8"))
+    block = payload["stem_policies"]
+
+    assert block["enabled"] is False
+    assert {row["policy"] for row in block["stems"].values()} == {None}
+    assert {row["applied"] for row in block["stems"].values()} == {False}
+    assert block["stems"]["other"]["drop_short"] == "safe"   # the global mode, not strict
+
+
+def test_a_command_line_flag_overrides_the_policy_and_the_row_says_so() -> None:
+    notes = [policy_note(60, 0.0, 0.60, stem="other")]
+    settings = Settings.from_cli(play_speed="1.15")
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+
+    row = stats.stem_policies["stems"]["other"]
+    assert row["play_speed"] == "1.15"
+    assert row["play_speed_k"] == pytest.approx(1.15)
+    assert row["overridden"] is True
+    assert row["overridden_fields"] == ["play_speed"]
+    assert row["drop_short"] == "strict"      # the knobs the flag did not touch still apply
+    assert stats.stem_policies["overridden_fields"] == ["play_speed"]
+    assert "поля из флагов: play_speed" in stats.summary_line()
+
+
+def test_the_summary_line_names_the_policy_of_every_stem() -> None:
+    notes = [
+        policy_note(60, 0.0, 0.60, stem="other"),
+        policy_note(64, 0.0, 0.60, stem="guitar"),
+    ]
+
+    line = humanize(notes, bpm=BPM, analysis=analysis(), settings=Settings()).summary_line()
+
+    assert "политики стемов: " in line
+    assert "other strict (×2.00" in line
+    assert "guitar soft (×1.00" in line
+
+
+def test_stem_policies_cli_flag_defaults_to_on_and_reaches_the_settings() -> None:
+    parser = build_parser()
+
+    default = parser.parse_args(["run", "song.mp3"])
+    off = parser.parse_args(["run", "song.mp3", "--stem-policies", "off"])
+    assert default.stem_policies == "on"
+    assert off.stem_policies == "off"
+    assert Settings.from_cli(stem_policies="on").stem_policies.enabled is True
+    assert Settings.from_cli(stem_policies="off").stem_policies.enabled is False
+    with pytest.raises(ValueError, match="stem policies"):
+        Settings.from_cli(stem_policies="maybe")

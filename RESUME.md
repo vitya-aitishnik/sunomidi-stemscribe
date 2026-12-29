@@ -23,6 +23,11 @@ M0–M6 + пост-процессинг закрыты. Последний ко�
   хэты и тарелки не трогаются — они несут грув (медиана +19.9…30.4 мс от сетки).
 - **Key filter** `--key-filter {off,safe,strict}`: safe убирает только короткие и тихие ноты вне лада
   (гамма расширена блюзовыми ступенями), при confidence < 0.6 не фильтрует.
+- **Политики на стем** `--stem-policies {on,off}` (по умолчанию on): у каждого инструмента свои
+  play_speed/drop_short/key_filter/split_basis (`config.DEFAULT_STEM_POLICIES`; None = глобальное значение).
+  other/other.pad/pad — 2.0/strict/strict/weights, guitar и piano — normal/safe/safe, bass — slow/safe/strict,
+  drums — без политик. Явный флаг сильнее политики; эффективные настройки каждого стема — блок
+  `stem_policies` в `midi/humanize.json`.
 - **Аккорды НЕ выравниваются** по длительности: разная длина нот внутри аккорда — живая деталь (решение владельца).
 
 ## Результаты на треках (профиль slow)

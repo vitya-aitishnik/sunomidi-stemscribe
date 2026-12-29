@@ -129,6 +129,8 @@ from .config import (
     QUANTIZE_PERCUSSION_MODES,
     HumanizeSettings,
     Settings,
+    StemPolicySettings,
+    StemResolution,
 )
 from .rhythm import KEY_NAMES, AnalysisResult, KeyEstimate
 from .transcription import NoteEvent
@@ -2980,6 +2982,203 @@ def _is_split_track(name: str) -> bool:
     )
 
 
+# --- per-stem policies ----------------------------------------------------------
+
+
+@dataclass(slots=True)
+class StemPlan:
+    """One pass of the stage: the stems that share **one** set of effective settings.
+
+    A plan is a *group*, not a stem.  ``other`` and ``pad`` resolve to the same
+    ``strict`` policy and therefore run in one pass, so the stage makes one call per
+    distinct configuration instead of one per stem; the plans of a run always own
+    disjoint stem lists, which is what lets the per-stem counters be summed afterwards
+    without double counting.
+
+    ``label`` is the policy that applied (``None`` when the run has no policies),
+    ``config`` the :class:`HumanizeSettings` the steps of this pass must use and
+    ``thresholds`` the milliseconds those settings resolve to at this tempo — the two
+    of them are the whole difference between "other" and "guitar".
+    """
+
+    #: policy label (``strict``, ``soft``, ``bass``, ``none``) or ``None`` without policies.
+    label: str | None
+    #: melodic stems this pass owns; disjoint from every other plan of the run.
+    stems: list[str]
+    #: effective settings of the pass: the global tree with the policy applied.
+    config: HumanizeSettings
+    #: the same settings resolved to milliseconds at the tempo of the run.
+    thresholds: Thresholds
+    #: knobs a command-line flag kept out of the policy's reach.
+    overridden_fields: tuple[str, ...] = ()
+
+
+def stem_plans(
+    stems: Sequence[str],
+    bpm: float,
+    config: HumanizeSettings,
+    policies: StemPolicySettings | None = None,
+    *,
+    quantize: str | None = None,
+) -> list[StemPlan]:
+    """Group the melodic stems by the effective settings of their policy.
+
+    Without a policy table (or with ``--stem-policies off``) the answer is one plan
+    holding every stem and the global settings — exactly the stage before the table
+    existed, which is what makes the flag a switch and not a second code path.  With
+    the table on, the stems are grouped by the four knobs a policy may set
+    (:data:`~stemscribe.config.STEM_POLICY_FIELDS`), so two stems described the same
+    way share a pass and two stems described differently do not.
+
+    The plan's thresholds are resolved **from its own settings**, not from the global
+    ones: ``strict`` hears the sixteenth twice as wide (k = 2.0) and its merge window,
+    minimum note, legato tail and short-note threshold must follow, or the policy
+    would only rename a mode without changing a single millisecond.
+    """
+    if policies is None or not policies.enabled:
+        return [
+            StemPlan(
+                None,
+                list(stems),
+                config,
+                thresholds_for(
+                    bpm, config, quantize=quantize, drop_short=config.drop_short
+                ),
+            )
+        ]
+    groups: dict[tuple[Any, ...], list[str]] = {}
+    resolved: dict[str, StemResolution] = {}
+    for stem in stems:
+        resolution = policies.resolve(stem, config)
+        resolved[stem] = resolution
+        settings = resolution.settings
+        key = (
+            settings.play_speed,
+            settings.drop_short,
+            settings.key_filter,
+            settings.split_basis,
+        )
+        groups.setdefault(key, []).append(stem)
+    plans: list[StemPlan] = []
+    for group in groups.values():
+        resolution = resolved[group[0]]
+        plans.append(
+            StemPlan(
+                resolution.policy,
+                list(group),
+                resolution.settings,
+                thresholds_for(
+                    bpm,
+                    resolution.settings,
+                    quantize=quantize,
+                    drop_short=resolution.settings.drop_short,
+                ),
+                resolution.overridden_fields,
+            )
+        )
+    return plans
+
+
+def _merge_counts(left: MergeCounts, right: MergeCounts) -> MergeCounts:
+    """Sum two merge reports, whose stems are disjoint."""
+    return MergeCounts(
+        merged_velocity=_add_counts(left.merged_velocity, right.merged_velocity),
+        merged_gap=_add_counts(left.merged_gap, right.merged_gap),
+        merged_motor=_add_counts(left.merged_motor, right.merged_motor),
+        kept_repeat=_add_counts(left.kept_repeat, right.kept_repeat),
+        kept_gap=_add_counts(left.kept_gap, right.kept_gap),
+        kept_tremolo=_add_counts(left.kept_tremolo, right.kept_tremolo),
+        gap_normalized=_add_counts(left.gap_normalized, right.gap_normalized),
+    )
+
+
+def _merge_key_reports(reports: Sequence[KeyFilterReport]) -> KeyFilterReport:
+    """Join the key-filter reports of the plans into one block of the sidecar.
+
+    One policy can ask for ``strict`` while another asks for ``off``, and the
+    sidecar must say both: ``mode`` becomes ``strict+off`` when the plans disagree,
+    and the per-stem counts and the list of dropped notes are simply concatenated
+    (the plans own disjoint stems).
+    """
+    reports = list(reports)
+    if not reports:
+        return KeyFilterReport()
+    if len(reports) == 1:
+        return reports[0]
+    # ``off`` plans add nothing to the name: a stem the table leaves alone is not
+    # one more filter mode, it is the absence of one.
+    modes = sorted({report.mode for report in reports if report.mode != "off"}) or ["off"]
+    merged = KeyFilterReport(mode="+".join(modes))
+    for report in reports:
+        if report.applied:
+            merged.applied = True
+            merged.tonic = merged.tonic or report.tonic
+            merged.key_mode = merged.key_mode or report.key_mode
+            merged.confidence = merged.confidence or report.confidence
+            merged.scale = merged.scale or report.scale
+        merged.removed.extend(report.removed)
+        merged.per_stem = _add_counts(merged.per_stem, report.per_stem)
+        merged.warning = merged.warning or report.warning
+    return merged
+
+
+def _merge_drop_reports(reports: Sequence[DropShortReport]) -> DropShortReport:
+    """Join the short-note sweep reports of the plans into one ``drop_short`` block."""
+    reports = list(reports)
+    if not reports:
+        return DropShortReport()
+    if len(reports) == 1:
+        return reports[0]
+    modes = sorted({report.mode for report in reports if report.mode != "off"}) or ["off"]
+    merged = DropShortReport(mode="+".join(modes))
+    measured = [report.threshold_ms for report in reports if report.threshold_ms is not None]
+    # The plans may sweep at different lines; the block names the widest one, because
+    # that is the longest note the stage deleted, and ``stem_policies`` carries the
+    # exact threshold of every stem.
+    merged.threshold_ms = max(measured) if measured else None
+    for report in reports:
+        merged.applied = merged.applied or report.applied
+        if merged.chord_window_ms is None:
+            merged.chord_window_ms = report.chord_window_ms
+        merged.removed.extend(report.removed)
+        merged.per_stem = _add_counts(merged.per_stem, report.per_stem)
+        merged.kept_tremolo = _add_counts(merged.kept_tremolo, report.kept_tremolo)
+        merged.kept_chord = _add_counts(merged.kept_chord, report.kept_chord)
+    return merged
+
+
+def _merge_split_reports(reports: Sequence[SplitReport]) -> SplitReport:
+    """Join the split reports of the plans into one ``split`` block."""
+    reports = [report for report in reports if report.mode != "off"]
+    if not reports:
+        return SplitReport(mode="off")
+    if len(reports) == 1:
+        return reports[0]
+    weighted = [report for report in reports if report.mode == "weights"]
+    base = weighted[0] if weighted else reports[0]
+    modes = sorted({report.mode for report in reports})
+    merged = SplitReport(
+        mode="+".join(modes) if len(modes) > 1 else base.mode,
+        threshold_ms=base.threshold_ms,
+        harmony_ms=base.harmony_ms,
+        basis=base.basis,
+        weights=base.weights,
+        polyphony=base.polyphony,
+    )
+    for report in reports:
+        merged.applied = merged.applied or report.applied
+        merged.stems.update(report.stems)
+        merged.tracks.update(report.tracks)
+        merged.acc += report.acc
+        merged.lead += report.lead
+        merged.chords += report.chords
+        merged.would_tear += report.would_tear
+        merged.warnings.extend(report.warnings)
+        if merged.threshold_ms is None:
+            merged.threshold_ms = report.threshold_ms
+    return merged
+
+
 # --- orchestration --------------------------------------------------------------
 
 
@@ -3009,6 +3208,10 @@ class HumanizeStats:
     #: gate caught — as ``{stem: {reason, rms_db?, peak?}}``.  Written here so the
     #: stage's own sidecar explains why a track the owner expected is missing.
     skipped: dict[str, Any] = field(default_factory=dict)
+    #: per-stem policies: the switch, the fields a flag locked and, for every stem
+    #: that reached the stage, the settings that actually applied to it; see
+    #: :func:`stem_policy_block`.
+    stem_policies: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -3020,6 +3223,7 @@ class HumanizeStats:
             "bpm": round(self.bpm, 3),
             "thresholds": self.thresholds,
             "reference_stem": self.reference_stem,
+            "stem_policies": self.stem_policies,
             "stems": self.stems,
             "totals": self.totals,
             "acceptance": self.acceptance(),
@@ -3088,7 +3292,32 @@ class HumanizeStats:
             + self._drop_short_line()
             + self._percussion_line()
             + self._split_line()
+            + self._stem_policy_line()
         )
+
+    def _stem_policy_line(self) -> str:
+        """The per-stem policy part of the summary: nothing when the table is off."""
+        block = self.stem_policies
+        if not block or not block.get("enabled"):
+            return ""
+        rows = block.get("stems") or {}
+        parts = []
+        for stem, row in sorted(rows.items()):
+            if not row.get("applied"):
+                continue
+            parts.append(
+                f"{stem} {row.get('policy')} (×{float(row.get('play_speed_k') or 1.0):.2f}"
+                f", {row.get('drop_short')}, лад {row.get('key_filter')}"
+                + (f", деление {row.get('split_basis')}" if row.get("split_basis") not in (None, "off") else "")
+                + ")"
+            )
+        if not parts:
+            return "; политики стемов: ни одна не изменила настроек"
+        line = "; политики стемов: " + ", ".join(parts)
+        locked = block.get("overridden_fields") or []
+        if locked:
+            line += " (поля из флагов: " + ", ".join(locked) + ")"
+        return line
 
     def _play_speed_suffix(self) -> str:
         """``", профиль slow ×1.25"`` when a profile is set, nothing otherwise."""
@@ -3221,6 +3450,17 @@ def humanize(
     ``drop_short`` overrides :attr:`HumanizeSettings.drop_short` — ``safe`` by
     default, which deletes a melodic note still shorter than half a unit once every
     other rule had its chance to save it.
+
+    ``settings`` may be the whole :class:`~stemscribe.config.Settings`, and then the
+    per-stem policies of :class:`~stemscribe.config.StemPolicySettings` decide the
+    profile of the hands, the key filter, the short-note sweep and the split base of
+    **each instrument**: ``other`` and the pads get the strictest of everything,
+    ``guitar`` and ``piano`` keep their ornaments, ``bass`` is slow but filtered
+    strictly, and the kit runs with no policy at all.  The stems are grouped into
+    plans (see :class:`StemPlan`) and every per-stem step runs once per plan; the
+    effective settings of every stem land in the ``stem_policies`` block of the
+    sidecar.  A bare :class:`HumanizeSettings` — a direct call, a test — carries no
+    table and runs the whole song with one configuration, exactly as before.
     """
     config = _humanize_settings(settings)
     drop_mode = config.drop_short if drop_short is None else drop_short
@@ -3256,6 +3496,20 @@ def humanize(
     ]
 
     melodic = sorted({note.stem for note in notes if note.stem not in PERCUSSION_STEMS})
+    # Per-stem policies (``--stem-policies``, on by default): the table of
+    # :data:`~stemscribe.config.DEFAULT_STEM_POLICIES` decides the profile of the
+    # hands, the key filter, the short-note sweep and the split base of every stem,
+    # so ``other`` runs with the strictest of everything while a guitar keeps its
+    # ornaments.  The stems are grouped into plans — one per distinct combination —
+    # and every per-stem step below runs once per plan.  A bare
+    # :class:`HumanizeSettings` (a direct call, a test) carries no table and gets one
+    # plan with the global settings.
+    policies = settings.stem_policies if isinstance(settings, Settings) else None
+    if policies is not None and drop_short is not None and drop_short not in policies.overrides:
+        # A ``drop_short`` argument of this call is a flag of its own: it locks the
+        # field against the table exactly like ``--drop-short`` does.
+        policies = policies.with_overrides(*policies.overrides, "drop_short")
+    plans = stem_plans(melodic, thresholds.bpm, config, policies, quantize=mode)
     floor = velocity_floor(notes, config.quiet_percentile, config)
     # "Short" is the song's sixteenth, unless the profile deliberately allows shorter
     # notes (``fast``): then its own minimum is the line, and the gate cannot fail the
@@ -3266,35 +3520,57 @@ def humanize(
     # next line on, MERGE folds fragments, LEGATO carries tails and MIN_DUR stretches
     # short notes, and a stretched length is how one line came to look like a
     # thirteen-voice chord (a hand takes four).  The index keeps the values by note
-    # identity and is handed to the split at the end of the stage.
+    # identity and is handed to the split at the end of the stage.  It is built when
+    # *any* plan asks for the weighted base — under the policies that is ``other``
+    # alone, and the index is measured song-wide anyway.
+    weighted = [plan for plan in plans if plan.config.split_basis == "weights"]
     features = (
-        RawFeatureIndex(notes, bpm=thresholds.bpm, settings=config)
-        if config.split_basis == "weights"
+        RawFeatureIndex(notes, bpm=thresholds.bpm, settings=weighted[0].config)
+        if weighted
         else None
     )
 
     # 1. MERGE — velocity first, gap second, a chord decided as a body.
-    _emit(
-        progress,
-        f"нормализация: MERGE до {thresholds.merge_gap_s * 1000.0:.0f} мс "
-        f"(по velocity до {thresholds.merge_hard_gap_s * 1000.0:.0f} мс; "
-        f"стемы: {', '.join(melodic) or '—'})",
-    )
-    merged = merge_fragments(
-        notes,
-        gap_s=thresholds.merge_gap_s,
-        # Attacks are never pushed around here: the floor is enforced by the hard
-        # MIN_GAP pass below (a hole under it is one attack, not a flam), and every
-        # hole that survives is closed by carrying the tail, not by delaying the
-        # next attack — the owner's first priority is that a note starts in time.
-        min_gap_s=0.0,
-        max_gap_s=thresholds.merge_hard_gap_s,
-        velocity_soft=thresholds.merge_velocity_soft,
-        velocity_hard=thresholds.merge_velocity_hard,
-        chord_window_s=thresholds.chord_window_s,
-        stems=melodic,
-        features=features,
-    )
+    if len(plans) == 1:
+        _emit(
+            progress,
+            f"нормализация: MERGE до {thresholds.merge_gap_s * 1000.0:.0f} мс "
+            f"(по velocity до {thresholds.merge_hard_gap_s * 1000.0:.0f} мс; "
+            f"стемы: {', '.join(melodic) or '—'})",
+        )
+    else:
+        _emit(
+            progress,
+            "нормализация: MERGE по политикам — "
+            + "; ".join(
+                f"{plan.label} ({', '.join(plan.stems)}) до "
+                f"{plan.thresholds.merge_gap_s * 1000.0:.0f} мс"
+                for plan in plans
+            ),
+        )
+    merged = MergeCounts()
+    for plan in plans:
+        if not plan.stems:
+            continue
+        merged = _merge_counts(
+            merged,
+            merge_fragments(
+                notes,
+                gap_s=plan.thresholds.merge_gap_s,
+                # Attacks are never pushed around here: the floor is enforced by the
+                # hard MIN_GAP pass below (a hole under it is one attack, not a flam),
+                # and every hole that survives is closed by carrying the tail, not by
+                # delaying the next attack — the owner's first priority is that a note
+                # starts in time.
+                min_gap_s=0.0,
+                max_gap_s=thresholds.merge_hard_gap_s,
+                velocity_soft=thresholds.merge_velocity_soft,
+                velocity_hard=thresholds.merge_velocity_hard,
+                chord_window_s=thresholds.chord_window_s,
+                stems=plan.stems,
+                features=features,
+            ),
+        )
 
     # 2. MIN_GAP + MOTOR — the safety net of every stem: 1/32 of silence, and no
     #    repetition of one pitch faster than a hand, whatever the velocities say.
@@ -3315,22 +3591,29 @@ def humanize(
     )
 
     # 3. KEY FILTER — opt-in, against the tonality of the analysis.  It runs before
-    #    MIN_DUR on purpose: "shorter than a unit" is measured on the note as
-    #    transcribed, and after MIN_DUR no note is short any more.
-    key_report = filter_by_key(
-        notes,
-        mode=config.key_filter,
-        unit_s=thresholds.unit_s,
-        key=analysis.key if analysis is not None else None,
-        confidence_min=config.key_confidence_min,
-        stems=melodic,
-    )
+    #    MIN_DUR on purpose: "shorter than a unit" is measured on the note as it is
+    #    transcribed, and after MIN_DUR no note is short any more.  Under the policies
+    #    each plan filters with its own mode: ``strict`` for ``other`` and ``bass``,
+    #    ``safe`` for the guitar and the piano — a melisma outside the scale stays.
+    key_reports = [
+        filter_by_key(
+            notes,
+            mode=plan.config.key_filter,
+            unit_s=thresholds.unit_s,
+            key=analysis.key if analysis is not None else None,
+            confidence_min=config.key_confidence_min,
+            stems=plan.stems,
+        )
+        for plan in plans
+        if plan.stems
+    ]
+    key_report = _merge_key_reports(key_reports)
     if key_report.warning:
         _emit(progress, f"нормализация: {key_report.warning}")
     if key_report.applied:
         _emit(
             progress,
-            f"нормализация: фильтр по ладу ({config.key_filter}, {key_report.tonic} "
+            f"нормализация: фильтр по ладу ({key_report.mode}, {key_report.tonic} "
             f"{key_report.key_mode}): вне лада убрано {len(key_report.removed)}"
             + (
                 " (" + ", ".join(f"{stem} {count}" for stem, count in sorted(key_report.per_stem.items())) + ")"
@@ -3342,50 +3625,93 @@ def humanize(
     # 4. DEBRIS — a short and quiet blip is not a note to carry; delete it before
     #    the legato pass would hold it until the next real attack.  In a dense part
     #    (>8 attacks/s) it must also be buried in a louder note within ±30 ms, so a
-    #    quiet note of a real run survives.
-    _emit(
-        progress,
-        f"нормализация: MIN_DUR {thresholds.min_duration_s * 1000.0:.0f} мс, "
-        f"тише velocity {floor:.0f} — удаление "
-        f"(плотнее {config.dense_attack_rate:.0f} атак/с — только забитые "
-        f"в ±{config.dense_neighbour_window_s * 1000.0:.0f} мс)",
-    )
-    deleted = drop_quiet_debris(
-        notes,
-        min_duration_s=thresholds.min_duration_s,
-        quiet_velocity=floor,
-        stems=melodic,
-        dense_rate=config.dense_attack_rate,
-        neighbour_window_s=config.dense_neighbour_window_s,
-        density_window_s=config.dense_window_s,
-    )
+    #    quiet note of a real run survives.  "Short" is the plan's own minimum note:
+    #    ``strict`` already lengthens to 250 ms, so a shorter blip there is debris.
+    if len(plans) == 1:
+        _emit(
+            progress,
+            f"нормализация: MIN_DUR {thresholds.min_duration_s * 1000.0:.0f} мс, "
+            f"тише velocity {floor:.0f} — удаление "
+            f"(плотнее {config.dense_attack_rate:.0f} атак/с — только забитые "
+            f"в ±{config.dense_neighbour_window_s * 1000.0:.0f} мс)",
+        )
+    else:
+        _emit(
+            progress,
+            "нормализация: MIN_DUR по политикам — "
+            + "; ".join(
+                f"{plan.label} ({', '.join(plan.stems)}) "
+                f"{plan.thresholds.min_duration_s * 1000.0:.0f} мс"
+                for plan in plans
+            )
+            + f", тише velocity {floor:.0f} — удаление",
+        )
+    deleted: dict[str, int] = {}
+    for plan in plans:
+        if not plan.stems:
+            continue
+        deleted = _add_counts(
+            deleted,
+            drop_quiet_debris(
+                notes,
+                min_duration_s=plan.thresholds.min_duration_s,
+                quiet_velocity=floor,
+                stems=plan.stems,
+                dense_rate=config.dense_attack_rate,
+                neighbour_window_s=config.dense_neighbour_window_s,
+                density_window_s=config.dense_window_s,
+            ),
+        )
 
     # 5. LEGATO — carry a clipped tail to the next attack of its stem.
-    _emit(
-        progress,
-        f"нормализация: LEGATO до {thresholds.legato_tail_s * 1000.0:.0f} мс "
-        f"(хвост срезан ближе {thresholds.legato_trigger_s * 1000.0:.0f} мс до атаки)",
-    )
-    legato = extend_legato(
-        notes,
-        tail_s=thresholds.legato_tail_s,
-        trigger_s=thresholds.legato_trigger_s,
-        min_duration_s=thresholds.min_duration_s,
-        cap_s=thresholds.min_duration_s,
-        chord_window_s=thresholds.chord_window_s,
-        stems=melodic,
-    )
+    if len(plans) == 1:
+        _emit(
+            progress,
+            f"нормализация: LEGATO до {thresholds.legato_tail_s * 1000.0:.0f} мс "
+            f"(хвост срезан ближе {thresholds.legato_trigger_s * 1000.0:.0f} мс до атаки)",
+        )
+    else:
+        _emit(
+            progress,
+            "нормализация: LEGATO по политикам — "
+            + "; ".join(
+                f"{plan.label} ({', '.join(plan.stems)}) до "
+                f"{plan.thresholds.legato_tail_s * 1000.0:.0f} мс"
+                for plan in plans
+            ),
+        )
+    legato: dict[str, int] = {}
+    for plan in plans:
+        if not plan.stems:
+            continue
+        legato = _add_counts(
+            legato,
+            extend_legato(
+                notes,
+                tail_s=plan.thresholds.legato_tail_s,
+                trigger_s=plan.thresholds.legato_trigger_s,
+                min_duration_s=plan.thresholds.min_duration_s,
+                cap_s=plan.thresholds.min_duration_s,
+                chord_window_s=thresholds.chord_window_s,
+                stems=plan.stems,
+            ),
+        )
 
     # 6. MIN_DUR — what is still short after the merges and the legato is short,
     #    unless the next attack of the stem is already closer than the minimum: a
     #    fast run keeps the length the player gave it.
-    extended, later_deleted = enforce_min_duration(
-        notes,
-        min_duration_s=thresholds.min_duration_s,
-        stems=melodic,
-        chord_window_s=thresholds.chord_window_s,
-    )
-    deleted = _add_counts(deleted, later_deleted)
+    extended: dict[str, int] = {}
+    for plan in plans:
+        if not plan.stems:
+            continue
+        grown, later_deleted = enforce_min_duration(
+            notes,
+            min_duration_s=plan.thresholds.min_duration_s,
+            stems=plan.stems,
+            chord_window_s=thresholds.chord_window_s,
+        )
+        extended = _add_counts(extended, grown)
+        deleted = _add_counts(deleted, later_deleted)
 
     # 7. ALIGN — the stems to one offset, measured on the exported attacks.
     align = AlignReport()
@@ -3450,27 +3776,56 @@ def humanize(
     #     threshold after the merges, the legato and the stretch was not saved by any
     #     of them, and it is heard as a click.  Percussion is never touched (a hit is
     #     short by nature), a tremolo run and a chord are bodies and stay whole.
-    drop_report = DropShortReport(mode=drop_mode)
-    if thresholds.drop_short_s is not None:
+    #     Each plan sweeps with its own mode and its own threshold: ``strict`` on
+    #     ``other`` deletes under a whole sixteenth, ``safe`` on the guitar and the
+    #     bass under half of it, so a melisma of the guitar survives exactly where a
+    #     pad fragment would not.
+    drop_reports: list[DropShortReport] = []
+    for plan in plans:
+        if not plan.stems:
+            continue
+        if plan.thresholds.drop_short_s is None:
+            drop_reports.append(DropShortReport(mode=plan.config.drop_short))
+            continue
         chord_window = max(config.chord_window_s, thresholds.unit_s / 8.0)
-        _emit(
-            progress,
-            f"нормализация: короткие ноты ({drop_mode}) — удаление короче "
-            f"{thresholds.drop_short_s * 1000.0:.0f} мс, кроме перкуссии, тремоло и "
-            f"аккордов (окно {chord_window * 1000.0:.0f} мс)",
+        drop_reports.append(
+            drop_short_notes(
+                notes,
+                mode=plan.config.drop_short,
+                threshold_s=plan.thresholds.drop_short_s,
+                # The vertical window of this rule is an eighth of a unit — wider than
+                # the ±15 ms of the merge because a damped inner string of a strum can
+                # start later than a strummed one, never narrower than the established
+                # chord.
+                chord_window_s=chord_window,
+                tremolo_series=thresholds.tremolo_series,
+                tremolo_tolerance_s=thresholds.tremolo_step_tolerance_s,
+                stems=plan.stems,
+            )
         )
-        drop_report = drop_short_notes(
-            notes,
-            mode=drop_mode,
-            threshold_s=thresholds.drop_short_s,
-            # The vertical window of this rule is an eighth of a unit — wider than the
-            # ±15 ms of the merge because a damped inner string of a strum can start
-            # later than a strummed one, never narrower than the established chord.
-            chord_window_s=chord_window,
-            tremolo_series=thresholds.tremolo_series,
-            tremolo_tolerance_s=thresholds.tremolo_step_tolerance_s,
-            stems=melodic,
-        )
+    drop_report = _merge_drop_reports(drop_reports)
+    if any(plan.thresholds.drop_short_s is not None for plan in plans):
+        chord_window = max(config.chord_window_s, thresholds.unit_s / 8.0)
+        if len(plans) == 1:
+            threshold_text = f"{(plans[0].thresholds.drop_short_s or 0.0) * 1000.0:.0f}"
+            _emit(
+                progress,
+                f"нормализация: короткие ноты ({plans[0].config.drop_short}) — удаление короче "
+                f"{threshold_text} мс, кроме перкуссии, тремоло и "
+                f"аккордов (окно {chord_window * 1000.0:.0f} мс)",
+            )
+        else:
+            _emit(
+                progress,
+                "нормализация: короткие ноты по политикам — "
+                + "; ".join(
+                    f"{plan.label} ({', '.join(plan.stems)}) {plan.config.drop_short} до "
+                    f"{(plan.thresholds.drop_short_s or 0.0) * 1000.0:.0f} мс"
+                    for plan in plans
+                    if plan.stems
+                )
+                + f", кроме перкуссии, тремоло и аккордов (окно {chord_window * 1000.0:.0f} мс)",
+            )
         per_stem = ", ".join(
             f"{stem} {count}" for stem, count in sorted(drop_report.per_stem.items())
         )
@@ -3481,6 +3836,9 @@ def humanize(
         )
 
     after = _stem_snapshot(notes, grid, thresholds.unit_s, short_threshold)
+    stats.stem_policies = stem_policy_block(
+        notes, config, policies, bpm=thresholds.bpm, quantize=mode
+    )
     stats.key_filter = key_report.as_dict()
     stats.drop_short = drop_report.as_dict()
     stats.percussion_quantize = percussion_report.as_dict()
@@ -3522,8 +3880,15 @@ def humanize(
     #     ``features`` above): a legato tail or a play-speed stretch says how long a
     #     note is heard, not how many voices sounded.  Renaming the stem is all that
     #     happens (the notes keep their time and velocity), so ``off`` restores one
-    #     track.
-    split_report = _split_stems(notes, thresholds, config, melodic, features=features)
+    #     track.  Each plan splits with its own base: the strict policy divides
+    #     ``other`` by the weighted model, every other stem keeps the global answer.
+    split_report = _merge_split_reports(
+        [
+            _split_stems(notes, plan.thresholds, plan.config, plan.stems, features=features)
+            for plan in plans
+            if plan.stems
+        ]
+    )
     stats.split = split_report.as_dict()
     for warning in split_report.warnings:
         stats.warnings.append(warning)
@@ -3594,6 +3959,61 @@ def _play_speed_block(thresholds: Thresholds, config: HumanizeSettings) -> dict[
             "motor_floor": _ms(thresholds.motor_floor_s),
         },
     }
+
+
+def stem_policy_block(
+    notes: Sequence[NoteEvent],
+    config: HumanizeSettings,
+    policies: StemPolicySettings | None,
+    *,
+    bpm: float,
+    quantize: str | None = None,
+) -> dict[str, Any]:
+    """The ``stem_policies`` block: what actually applied to every stem.
+
+    The owner asked for the policies to be visible in the sidecar, not only heard in
+    the MIDI: for each stem that reached the stage it writes the label of the policy
+    (``strict``, ``soft``, ``bass``, ``none``), the four effective knobs and the
+    milliseconds they resolve to at this tempo, plus ``overridden`` /
+    ``overridden_fields`` when a command-line flag had already fixed a knob and the
+    policy therefore did not get its way.
+
+    ``enabled`` is ``--stem-policies on``.  With the table off every stem is listed
+    with ``policy: null`` and the global settings, so the two runs can be compared row
+    by row.  A direct call with a bare :class:`HumanizeSettings` has no table at all
+    and gets no block: there was nothing to switch.
+    """
+    if policies is None:
+        return {}
+    block: dict[str, Any] = {
+        "enabled": bool(policies.enabled),
+        "overridden_fields": sorted(policies.overrides),
+        "stems": {},
+    }
+    stems = sorted({note.stem for note in notes if note.stem})
+    for stem in stems:
+        resolution = policies.resolve(stem, config)
+        thresholds = thresholds_for(
+            bpm,
+            resolution.settings,
+            quantize=quantize,
+            drop_short=resolution.settings.drop_short,
+        )
+        block["stems"][stem] = {
+            "policy": resolution.policy,
+            "applied": resolution.applied,
+            "play_speed": resolution.settings.play_speed,
+            "play_speed_k": round(resolution.settings.play_speed_k(), 3),
+            "drop_short": resolution.settings.drop_short,
+            "key_filter": resolution.settings.key_filter,
+            "split_basis": resolution.settings.split_basis,
+            "min_duration_ms": _ms(thresholds.min_duration_s),
+            "merge_gap_ms": _ms(thresholds.merge_gap_s),
+            "drop_short_ms": _ms(thresholds.drop_short_s),
+            "overridden": resolution.overridden,
+            "overridden_fields": list(resolution.overridden_fields),
+        }
+    return block
 
 
 def _stem_snapshot(

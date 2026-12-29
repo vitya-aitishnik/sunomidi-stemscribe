@@ -11,11 +11,14 @@ import pytest
 from stemscribe import __version__
 from stemscribe.config import (
     APP_NAME,
+    DEFAULT_STEM_POLICIES,
     DEFAULT_STEMS,
     DRUM_STEMS,
     HumanizeSettings,
     Settings,
     SplitWeights,
+    StemPolicy,
+    StemPolicySettings,
     VelocitySettings,
     slugify,
 )
@@ -254,3 +257,162 @@ def test_cli_builds_the_drop_short_setting() -> None:
     settings = Settings.from_cli()
     settings.validate()
     assert settings.humanize.drop_short == "safe"
+
+# --- stem policies --------------------------------------------------------------
+
+
+def test_the_owner_s_table_is_the_default_and_on_by_default() -> None:
+    """`other` is strict, the guitar is soft, the bass sits between, the kit is none."""
+    settings = Settings()
+
+    assert settings.stem_policies.enabled is True
+    assert settings.stem_policies.policies == DEFAULT_STEM_POLICIES
+    assert settings.stem_policies.overrides == frozenset()
+    settings.validate()
+
+    strict = DEFAULT_STEM_POLICIES["other"]
+    assert strict.label == "strict"
+    assert strict.play_speed == 2.0            # the widest clamps the stage allows
+    assert (strict.drop_short, strict.key_filter) == ("strict", "strict")
+    assert strict.split_basis == "weights"
+    # A pad of `other` is the same policy, and so is a bare `pad` stem.
+    assert DEFAULT_STEM_POLICIES["other.pad"] is strict
+    assert DEFAULT_STEM_POLICIES["pad"] is strict
+
+    soft = DEFAULT_STEM_POLICIES["guitar"]
+    assert soft.label == "soft"
+    assert (soft.play_speed, soft.drop_short, soft.key_filter) == ("normal", "safe", "safe")
+    assert soft.split_basis is None            # the guitar is not divided
+    assert DEFAULT_STEM_POLICIES["piano"] is soft
+
+    bass = DEFAULT_STEM_POLICIES["bass"]
+    assert (bass.play_speed, bass.drop_short, bass.key_filter) == ("slow", "safe", "strict")
+
+    assert DEFAULT_STEM_POLICIES["drums"].is_empty()   # the kit gets no policy at all
+
+
+def test_a_policy_only_states_the_knobs_its_instrument_needs() -> None:
+    policy = StemPolicy("soft", drop_short="safe")
+
+    assert policy.values() == {"drop_short": "safe"}
+    assert policy.as_dict() == {"label": "soft", "drop_short": "safe"}
+    assert not policy.is_empty()
+    assert StemPolicy("none").is_empty()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"drop_short": "drop"}, "drop_short"),
+        ({"key_filter": "hard"}, "key_filter"),
+        ({"split_basis": "length"}, "split_basis"),
+        ({"play_speed": "quick"}, "play_speed"),
+        ({"play_speed": 9.0}, "play_speed"),
+        ({"label": "  "}, "label"),
+    ],
+)
+def test_a_typo_in_a_policy_fails_at_construction(
+    kwargs: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        if "label" in kwargs:
+            StemPolicy(**kwargs)  # type: ignore[arg-type]
+        else:
+            StemPolicy("strict", **kwargs)  # type: ignore[arg-type]
+
+
+def test_the_table_is_looked_up_by_exact_name_and_then_by_base() -> None:
+    policies = StemPolicySettings()
+
+    assert policies.for_stem("other") is DEFAULT_STEM_POLICIES["other"]
+    assert policies.for_stem("other.pad") is DEFAULT_STEM_POLICIES["other"]
+    assert policies.for_stem("other.chords") is DEFAULT_STEM_POLICIES["other"]
+    assert policies.for_stem("guitar.lead") is DEFAULT_STEM_POLICIES["guitar"]
+    assert policies.for_stem("vocals") is None
+    assert policies.for_stem("kazoo") is None
+
+
+def test_a_stem_resolves_to_the_global_tree_plus_its_policy() -> None:
+    settings = Settings()
+    humanize = settings.humanize
+    other = settings.stem_policies.resolve("other", humanize)
+
+    assert other.policy == "strict"
+    assert other.applied is True
+    assert other.fields == {
+        "play_speed": 2.0,
+        "drop_short": "strict",
+        "key_filter": "strict",
+        "split_basis": "weights",
+    }
+    assert other.settings.drop_short == "strict"
+    assert other.settings.split_basis == "weights"
+    # Everything the policy does not name stays global.
+    assert other.settings.quantize == humanize.quantize
+    assert other.settings.motor_floor_s == humanize.motor_floor_s
+
+    # A stem with no row inherits the whole tree untouched.
+    vocals = settings.stem_policies.resolve("vocals", humanize)
+    assert vocals.policy is None
+    assert vocals.applied is False
+    assert vocals.settings is humanize
+
+    # The kit's empty policy is a row that changes nothing.
+    drums = settings.stem_policies.resolve("drums", humanize)
+    assert drums.policy == "none"
+    assert drums.applied is False
+    assert drums.settings is humanize
+
+
+def test_the_flag_switch_turns_the_whole_table_off() -> None:
+    settings = Settings.from_cli(stem_policies="off")
+
+    assert settings.stem_policies.enabled is False
+    resolution = settings.stem_policies.resolve("other", settings.humanize)
+    assert resolution.policy is None
+    assert resolution.settings is settings.humanize
+    settings.validate()
+
+
+def test_a_command_line_flag_beats_the_policy_and_is_recorded() -> None:
+    settings = Settings.from_cli(play_speed="1.15", key_filter="off")
+    resolution = settings.stem_policies.resolve("other", settings.humanize)
+
+    assert resolution.settings.play_speed == "1.15"      # the flag, not the 2.0 of the table
+    assert resolution.settings.key_filter == "off"
+    assert "play_speed" not in resolution.fields
+    assert resolution.fields["drop_short"] == "strict"  # untouched knobs still apply
+    assert resolution.overridden is True
+    assert resolution.overridden_fields == ("key_filter", "play_speed")
+    assert sorted(settings.stem_policies.overrides) == ["key_filter", "play_speed"]
+    settings.validate()
+
+
+def test_the_legacy_split_duration_keeps_the_policy_from_dividing() -> None:
+    """``split_basis`` and ``split_duration`` are exclusive: the flag wins, loudly."""
+    settings = Settings.from_cli(split_duration="200")
+
+    resolution = settings.stem_policies.resolve("other", settings.humanize)
+    assert resolution.settings.split_basis == "off"
+    assert resolution.overridden_fields == ("split_basis",)
+    settings.validate()
+
+
+def test_an_unknown_override_or_a_non_policy_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown overridden fields"):
+        StemPolicySettings(overrides=frozenset({"quantize"}))
+    with pytest.raises(ValueError, match="must be a StemPolicy"):
+        StemPolicySettings(policies={"other": "strict"})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="non-empty stem name"):
+        StemPolicySettings(policies={"": StemPolicy("strict")})
+
+
+def test_the_settings_tree_validates_every_policy_against_the_flags() -> None:
+    """A bad table fails when it is built and again when the tree is validated."""
+    with pytest.raises(ValueError, match="unknown overridden fields"):
+        StemPolicySettings(overrides=frozenset({"quantize"}))
+
+    settings = Settings()
+    settings.stem_policies.overrides = frozenset({"quantize"})  # bypass the constructor
+    with pytest.raises(ValueError, match="unknown overridden fields"):
+        settings.validate()

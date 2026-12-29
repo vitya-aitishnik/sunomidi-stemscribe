@@ -31,6 +31,7 @@ from .config import (
     QUANTIZE_MODES,
     QUANTIZE_PERCUSSION_MODES,
     SEPARATION_MODELS,
+    STEM_POLICY_MODES,
     SUPPORTED_EXTENSIONS,
     Settings,
 )
@@ -276,6 +277,19 @@ def build_parser() -> argparse.ArgumentParser:
                      "(длинный слой не верхним голосом), .chords (остальное). "
                      "Несовместим с --split-duration",
             )
+            sub.add_argument(
+                "--stem-policies",
+                choices=STEM_POLICY_MODES,
+                default="on",
+                help="политики пост-процессинга на стем: on (по умолчанию) — у "
+                     "каждого инструмента свои настройки (other/pad — самое "
+                     "строгое: play_speed 2.0, drop-short strict, лад strict, "
+                     "деление по весам; guitar/piano — мягко: normal/safe/safe, "
+                     "мелизмы остаются; bass — slow/safe/strict; drums — без "
+                     "политик), off — одни глобальные настройки на все стемы. "
+                     "Явный флаг (--play-speed, --drop-short, --key-filter, "
+                     "--split-basis) сильнее политики и помечается в humanize.json",
+            )
     return parser
 
 
@@ -308,6 +322,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         play_speed=getattr(args, "play_speed", None),
         split_duration=getattr(args, "split_duration", None),
         split_basis=getattr(args, "split_basis", None),
+        stem_policies=getattr(args, "stem_policies", None),
     )
 
 

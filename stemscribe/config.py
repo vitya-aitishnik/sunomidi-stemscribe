@@ -96,6 +96,24 @@ SPLIT_DURATION_MAX_S: Final[float] = 0.600
 #: are mutually exclusive because they answer the same question differently.
 SPLIT_BASIS_MODES: Final[tuple[str, ...]] = ("off", "weights")
 
+#: Values of ``--stem-policies``.  ``on`` (the default) lets
+#: :data:`DEFAULT_STEM_POLICIES` decide four knobs of the cleanup per stem — the
+#: profile of the hands, the key filter, the short-note sweep and the split base;
+#: ``off`` runs every stem with the one global :class:`HumanizeSettings`, which is
+#: what the stage did before the table existed.
+STEM_POLICY_MODES: Final[tuple[str, ...]] = ("on", "off")
+
+#: The four knobs a stem policy may set.  Every other field of
+#: :class:`HumanizeSettings` stays global: a policy describes an *instrument*, and
+#: an instrument changes how much room the hands need, how strictly a wrong note is
+#: cut and how a dense part is divided — not the motor ceiling of a hand.
+STEM_POLICY_FIELDS: Final[tuple[str, ...]] = (
+    "play_speed",
+    "drop_short",
+    "key_filter",
+    "split_basis",
+)
+
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 
 
@@ -1089,6 +1107,266 @@ class HumanizeSettings:
         )
 
 
+@dataclass(slots=True, frozen=True)
+class StemPolicy:
+    """One policy of the cleanup for one *instrument*, not for the whole song.
+
+    The owner's brief: "настройка по дефолту включена, что к other мы применяем все
+    наши самые строгие фильтрации.  Это пэды.  Чем проще тем лучше" — the pads of
+    ``other`` are a layer, not a part: whatever cannot be heard as a long clean note
+    there is model debris, so ``other`` gets the whole arsenal.  A guitar or a piano
+    plays grace notes and ornaments on purpose and must keep them, a bass is one line
+    at a time and only the wrong pitch is debris, and the kit has no notes to
+    lengthen at all.
+
+    Every field is **optional**: ``None`` means "take the global value of the run",
+    so a policy states only what its instrument needs and the rest of the stage stays
+    one configuration.  Only the four knobs of :data:`STEM_POLICY_FIELDS` exist here;
+    the motor ceiling, the velocity thresholds and the grid are properties of a hand
+    and of a bar, not of an instrument.
+
+    ``label`` names the policy in ``humanize.json`` (``strict``, ``soft``, ``bass``,
+    ``none``): the sidecar says *which* policy a stem was run with, and two stems may
+    share one label without being one key of the table.
+
+    A typo in a mode or a profile fails here, at construction time, naming the
+    accepted values — a silently different policy would rewrite the note text of a
+    whole stem with nobody noticing.
+    """
+
+    #: name of the policy as written into ``humanize.json`` (``strict``, ``soft``...).
+    label: str
+    #: ``--play-speed`` of the hands: ``slow``/``normal``/``fast`` or a multiplier.
+    play_speed: str | float | None = None
+    #: ``--drop-short``: ``off``, ``safe`` or ``strict``.
+    drop_short: str | None = None
+    #: ``--key-filter``: ``off``, ``safe`` or ``strict``.
+    key_filter: str | None = None
+    #: ``--split-basis``: ``off`` or ``weights``.
+    split_basis: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.label, str) or not self.label.strip():
+            raise ValueError(f"stem policy label must be a non-empty string, got {self.label!r}")
+        if self.play_speed is not None:
+            play_speed_multiplier(self.play_speed)  # a typo must fail here
+        if self.drop_short is not None and self.drop_short not in DROP_SHORT_MODES:
+            expected = ", ".join(DROP_SHORT_MODES)
+            raise ValueError(
+                f"stem policy drop_short must be one of {expected}, got {self.drop_short!r}"
+            )
+        if self.key_filter is not None and self.key_filter not in KEY_FILTER_MODES:
+            expected = ", ".join(KEY_FILTER_MODES)
+            raise ValueError(
+                f"stem policy key_filter must be one of {expected}, got {self.key_filter!r}"
+            )
+        if self.split_basis is not None and self.split_basis not in SPLIT_BASIS_MODES:
+            expected = ", ".join(SPLIT_BASIS_MODES)
+            raise ValueError(
+                f"stem policy split_basis must be one of {expected}, got {self.split_basis!r}"
+            )
+
+    def values(self) -> dict[str, Any]:
+        """The knobs this policy actually sets — the ``None`` ones left out."""
+        return {
+            name: getattr(self, name)
+            for name in STEM_POLICY_FIELDS
+            if getattr(self, name) is not None
+        }
+
+    def is_empty(self) -> bool:
+        """Whether the policy sets nothing at all (``drums``: no policy, by design)."""
+        return not self.values()
+
+    def as_dict(self) -> dict[str, Any]:
+        """The policy as written into ``humanize.json``: its label and its knobs."""
+        return {"label": self.label, **self.values()}
+
+
+#: ``other`` and every pad of it: the strictest of everything.  The owner's words —
+#: "это пэды, чем проще тем лучше": a layer has no fast notes and no ornaments worth
+#: keeping, so the hands get the widest clamps (k = 2.0: a 250 ms minimum note, a
+#: wider merge and legato), every note outside the key goes, every note still short
+#: after the cleanup goes, and the stem is divided by the weighted model so that the
+#: pad, the chords and the lead line end up on separate tracks.  The goal is the
+#: fewest notes that still sound like the layer: long, clean, in key.
+STRICT_STEM_POLICY: Final[StemPolicy] = StemPolicy(
+    "strict",
+    play_speed=2.0,
+    drop_short="strict",
+    key_filter="strict",
+    split_basis="weights",
+)
+
+#: ``guitar`` and ``piano``: the soft hand.  Both play ornaments — grace notes, a
+#: rolled chord, a hammer-on — and those are the music, not debris, so nothing is
+#: lengthened (``normal``), only a short *and* quiet out-of-scale note is dropped
+#: (``safe``/``safe``), and the stem keeps every melisma it was played with.
+SOFT_STEM_POLICY: Final[StemPolicy] = StemPolicy(
+    "soft",
+    play_speed="normal",
+    drop_short="safe",
+    key_filter="safe",
+)
+
+#: ``bass``: the slow hand, the strict ear.  One note at a time and no room to play
+#: fast (``slow``, k = 1.25), a wrong pitch is a wrong pitch whatever its length
+#: (``strict`` key filter), but the sweep stays ``safe``: a short bass note is often
+#: a real ghost note under the groove.  No split — ``bass`` is one line by definition.
+BASS_STEM_POLICY: Final[StemPolicy] = StemPolicy(
+    "bass",
+    play_speed="slow",
+    drop_short="safe",
+    key_filter="strict",
+)
+
+#: ``drums``: no policy at all.  A hit is short by nature, has no length to stretch
+#: and no key to be wrong in, so the stage's global settings (and the percussion
+#: quantisation) are already everything the kit needs; an empty policy says that
+#: out loud in the sidecar instead of quietly inheriting a melodic rule.
+NO_STEM_POLICY: Final[StemPolicy] = StemPolicy("none")
+
+#: The owner's table: instrument -> policy.  Looked up by the exact stem name and
+#: then by its base (``other.pad`` -> ``other``, ``guitar.lead`` -> ``guitar``), so a
+#: stem that the split stage divided keeps the policy of the stem it came from.
+DEFAULT_STEM_POLICIES: Final[dict[str, StemPolicy]] = {
+    "other": STRICT_STEM_POLICY,
+    "other.pad": STRICT_STEM_POLICY,
+    "pad": STRICT_STEM_POLICY,
+    "guitar": SOFT_STEM_POLICY,
+    "piano": SOFT_STEM_POLICY,
+    "bass": BASS_STEM_POLICY,
+    "drums": NO_STEM_POLICY,
+}
+
+
+def stem_policies_enabled(value: bool | str) -> bool:
+    """``True`` for ``on``/``True``, ``False`` for ``off``/``False``, else raise."""
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text not in STEM_POLICY_MODES:
+        expected = ", ".join(STEM_POLICY_MODES)
+        raise ValueError(f"stem policies must be one of {expected}, got {value!r}")
+    return text == "on"
+
+
+@dataclass(slots=True, frozen=True)
+class StemResolution:
+    """What one stem ends up running with — the ``stem_policies`` row of a stem.
+
+    ``policy`` is the label of the policy that applied (``None`` when the table has
+    nothing for this stem), ``settings`` the :class:`HumanizeSettings` the stage must
+    use for it, ``fields`` the knobs the policy actually set, and
+    ``overridden_fields`` the knobs a command-line flag had already fixed — those a
+    policy may not touch, and the sidecar says so instead of silently disagreeing
+    with the flag the owner typed.
+    """
+
+    policy: str | None
+    settings: HumanizeSettings
+    fields: dict[str, Any] = field(default_factory=dict)
+    overridden_fields: tuple[str, ...] = ()
+
+    @property
+    def applied(self) -> bool:
+        """Whether the policy changed at least one knob of this stem."""
+        return bool(self.fields)
+
+    @property
+    def overridden(self) -> bool:
+        """Whether a command-line flag kept the policy from setting a knob."""
+        return bool(self.overridden_fields)
+
+
+@dataclass(slots=True)
+class StemPolicySettings:
+    """The per-stem policy table and the switch of the whole feature.
+
+    ``enabled`` is ``--stem-policies on`` (the default); ``policies`` is the table;
+    ``overrides`` names the :class:`HumanizeSettings` fields the owner fixed on the
+    command line.  A flag always beats a policy: if ``--play-speed 1.2`` was typed, no
+    policy changes the profile, and the stem's row in ``humanize.json`` carries
+    ``overridden_fields: ["play_speed"]`` so the run explains itself.
+    """
+
+    #: ``--stem-policies on`` — the default: the table decides, per stem.
+    enabled: bool = True
+    #: instrument -> policy; a copy of :data:`DEFAULT_STEM_POLICIES` unless replaced.
+    policies: dict[str, StemPolicy] = field(
+        default_factory=lambda: dict(DEFAULT_STEM_POLICIES)
+    )
+    #: fields fixed by a command-line flag; a policy must not overrule them.
+    overrides: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Raise :class:`ValueError` for a table that cannot be used."""
+        if not isinstance(self.policies, dict):
+            raise ValueError(
+                f"stem policies must be a mapping of stem -> StemPolicy, got {self.policies!r}"
+            )
+        for stem, policy in self.policies.items():
+            if not isinstance(stem, str) or not stem.strip():
+                raise ValueError(f"stem policy key must be a non-empty stem name, got {stem!r}")
+            if not isinstance(policy, StemPolicy):
+                raise ValueError(
+                    f"stem policy of {stem!r} must be a StemPolicy, got {policy!r}"
+                )
+        unknown = set(self.overrides) - set(STEM_POLICY_FIELDS)
+        if unknown:
+            expected = ", ".join(STEM_POLICY_FIELDS)
+            raise ValueError(
+                f"unknown overridden fields {sorted(unknown)}; expected any of {expected}"
+            )
+
+    def for_stem(self, stem: str) -> StemPolicy | None:
+        """The policy of ``stem``: exact name first, then the stem before its dot."""
+        policy = self.policies.get(stem)
+        if policy is not None:
+            return policy
+        base = stem.split(".", 1)[0]
+        if base != stem:
+            return self.policies.get(base)
+        return None
+
+    def with_overrides(self, *names: str) -> StemPolicySettings:
+        """A copy with ``names`` locked against the policies (the flags that were set)."""
+        return replace(self, overrides=frozenset(names))
+
+    def resolve(self, stem: str, humanize: HumanizeSettings) -> StemResolution:
+        """Effective settings of ``stem``: the global tree, then the policy on top.
+
+        ``None`` fields of the policy inherit the global value, a field named in
+        :attr:`overrides` stays global, and so does ``split_basis`` when the legacy
+        ``--split-duration`` is on — the two bases are mutually exclusive, and a
+        policy may not turn a run the owner configured into an invalid one.
+        """
+        policy = self.for_stem(stem) if self.enabled else None
+        if policy is None:
+            return StemResolution(None, humanize)
+        changes: dict[str, Any] = {}
+        locked: list[str] = []
+        legacy_split = str(humanize.split_duration).strip().lower() != "off"
+        for name, value in policy.values().items():
+            if name in self.overrides:
+                locked.append(name)
+                continue
+            if name == "split_basis" and value != "off" and legacy_split:
+                locked.append(name)
+                continue
+            changes[name] = value
+        settings = replace(humanize, **changes) if changes else humanize
+        return StemResolution(
+            policy.label,
+            settings,
+            changes,
+            tuple(sorted(locked)),
+        )
+
+
 @dataclass(slots=True)
 class Settings:
     """Full configuration of one pipeline run."""
@@ -1101,6 +1379,8 @@ class Settings:
     #: auto-skip of stems with no content (RMS/peak floors), any stem.
     gate: StemGateSettings = field(default_factory=StemGateSettings)
     humanize: HumanizeSettings = field(default_factory=HumanizeSettings)
+    #: per-stem policies of the notation cleanup (``--stem-policies``, on by default).
+    stem_policies: StemPolicySettings = field(default_factory=StemPolicySettings)
 
     #: root folder for results; each song gets ``<out>/<song-slug>/``.
     out_dir: Path = field(default_factory=lambda: Path("out"))
@@ -1160,6 +1440,12 @@ class Settings:
             )
         self.humanize.play_speed_k()  # a typo in the profile name is a usage error
         self.humanize.split_duration_s(DEFAULT_BPM)  # so is a typo in the split mode
+        self.stem_policies.validate()
+        # Every policy must resolve against the global tree: a policy that fights a
+        # flag (``--split-duration`` next to ``split_basis``) is caught here, before a
+        # single stem is transcribed.
+        for stem in self.stem_policies.policies:
+            self.stem_policies.resolve(stem, self.humanize)
 
     # --- paths -----------------------------------------------------------------
 
@@ -1202,8 +1488,14 @@ class Settings:
                  drop_short: str | None = None,
                  play_speed: str | float | None = None,
                  split_duration: str | float | None = None,
-                 split_basis: str | None = None) -> Settings:
-        """Build settings from already-parsed command line options."""
+                 split_basis: str | None = None,
+                 stem_policies: str | None = None) -> Settings:
+        """Build settings from already-parsed command line options.
+
+        A cleanup flag that was typed locks its field against the per-stem policies
+        (``--play-speed`` stays the profile of every stem, whatever the table says),
+        and the sidecar says which fields a flag took away from a policy.
+        """
         settings = cls()
         if out is not None:
             settings.out_dir = Path(out).expanduser()
@@ -1219,14 +1511,24 @@ class Settings:
             settings.humanize = replace(
                 settings.humanize, quantize_percussion=quantize_percussion
             )
+        locked: list[str] = []
         if key_filter is not None:
             settings.humanize = replace(settings.humanize, key_filter=key_filter)
+            locked.append("key_filter")
         if drop_short is not None:
             settings.humanize = replace(settings.humanize, drop_short=drop_short)
+            locked.append("drop_short")
         if play_speed is not None:
             settings.humanize = replace(settings.humanize, play_speed=play_speed)
+            locked.append("play_speed")
         if split_duration is not None:
             settings.humanize = replace(settings.humanize, split_duration=split_duration)
         if split_basis is not None:
             settings.humanize = replace(settings.humanize, split_basis=split_basis)
+            locked.append("split_basis")
+        if stem_policies is not None:
+            settings.stem_policies = replace(
+                settings.stem_policies, enabled=stem_policies_enabled(stem_policies)
+            )
+        settings.stem_policies = settings.stem_policies.with_overrides(*locked)
         return settings
