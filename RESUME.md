@@ -1,55 +1,53 @@
-# Состояние на 29.12.2026, 12:30 — точка возобновления
+# Состояние на 29.12.2026, 17:40 — точка возобновления
 
 ## Где остановились
-M0–M6 + пост-процессинг закрыты. Последний коммит `14885d3`, дерево чистое, **413 тестов** проходят.
-Проверено на двух треках: `testdata/sample.mp3` (88.24 BPM, C major, инструментал) и `testdata/track2.mp3`
-(96.77 BPM, G# minor, с вокалом). Оба в git не попадают.
+Последний коммит `12a9d3e`, дерево чистое, **552 теста** проходят.
+Проверено на `testdata/track2.mp3` (96.77 BPM, G# minor, с вокалом) и `testdata/sample.mp3` (88.24 BPM, C major, инструментал).
+Оба файла в `.gitignore`.
 
 ## Что работает
-- `stemscribe stems FILE` — 4 стема + `instrumental.wav` (минусовка), кэш по sha256, повтор — 1 с.
+- `stemscribe stems FILE` — 4 или 6 стемов (модели `htdemucs` / `htdemucs_ft` / `htdemucs_6s`) + `instrumental.wav`, кэш по sha256.
 - `stemscribe analyze FILE` — BPM (медиана и среднее), размер, тональность Krumhansl, `meta.json`.
-- `stemscribe midi FILE` / `run FILE` — multitrack `.mid`: bass (канал 1, program 33), other (канал 2, program 25),
-  drums (канал 10, GM 36/38/42), **карта темпа** (set_tempo на каждый такт), `--markers` (маркер на такт).
-- Потоки ограничены двумя (`STEMSCRIBE_THREADS`), чтобы ноутбук не грелся.
+- `stemscribe midi FILE` / `run FILE` — multitrack `.mid`, **карта темпа** по тактам (дрейф сетки 5 мс вместо 876), `--markers`.
+- Потоки: по умолчанию все ядра; ограничить — `STEMSCRIBE_THREADS=2`.
 
-## Пост-процессинг (главная ценность, все пороги зависят от BPM)
-Порядок стадий: MERGE → MIN_GAP+MOTOR → KEY FILTER → DEBRIS → LEGATO → MIN_DUR → ALIGN → QUANTIZE → LEGATO-TOUCH.
-- **Потолок моторики 125 мс**: две атаки одной высоты ближе — склейка безусловно (человек так не играет);
-  исключение — тремоло (серия 3+ с шагом ±10 мс).
-- **Склейка по velocity**: |Δvel| ≤ 12 — разрыв модели, склеиваем; ≥ 28 — реальный повтор, оставляем.
-- **Профиль игры** `--play-speed {slow,normal,fast|<число>}`: множитель 1.25 / 1.0 / 0.8 к min_duration,
-  legato и merge. min_gap и motor_floor НЕ масштабируются (физика рук).
-- **Перкуссия** `--quantize-percussion {kick_snare,all,off}` (по умолчанию kick_snare): бочка и снейр к сетке,
-  хэты и тарелки не трогаются — они несут грув (медиана +19.9…30.4 мс от сетки).
-- **Key filter** `--key-filter {off,safe,strict}`: safe убирает только короткие и тихие ноты вне лада
-  (гамма расширена блюзовыми ступенями), при confidence < 0.6 не фильтрует.
-- **Политики на стем** `--stem-policies {on,off}` (по умолчанию on): у каждого инструмента свои
-  play_speed/drop_short/key_filter/split_basis (`config.DEFAULT_STEM_POLICIES`; None = глобальное значение).
-  other/other.pad/pad — 2.0/strict/strict/weights, guitar и piano — normal/safe/safe, bass — slow/safe/strict,
-  drums — без политик. Явный флаг сильнее политики; эффективные настройки каждого стема — блок
-  `stem_policies` в `midi/humanize.json`.
-- **Аккорды НЕ выравниваются** по длительности: разная длина нот внутри аккорда — живая деталь (решение владельца).
+## Пресеты (главное для продолжения)
+- `--preset full` (по умолчанию) — other делится k-means на chords/lead/pad.
+- `--preset simple` — other одной дорожкой, 4 дорожки в файле.
+- `--preset two` — **в работе на момент перезагрузки**: other ровно на две дорожки по медианной длительности (other.long / other.short), обе с максимальной чисткой; гитара строже (play_speed 1.25, drop_short strict). Ожидается 5 дорожек.
+  Если после перезагрузки пресета нет — проверить `git log` и `git status`, доделать по ТЗ: порог = медиана длительности other, имена other.long/.short, обе половины strict (2.0 / strict / strict), гитара 1.25 + strict.
 
-## Результаты на треках (профиль slow)
-| трек | нот | рваных пар | короче 1/16 | дрейф сетки (медиана/макс) |
-|---|---|---|---|---|
-| track2 | 1518 | 0.1 % | 18.5 % | 5 / 25 мс |
-| sample | 1368 | 0.0 % | 8.3 % | 5 / 20 мс |
+## Пост-процессинг
+Порядок: MERGE → MIN_GAP+MOTOR → KEY FILTER → DEBRIS → LEGATO → MIN_DUR → DROP-SHORT → SPLIT → ALIGN → QUANTIZE → LEGATO-TOUCH.
+- Потолок моторики 125 мс (склейка безусловно), защита тремоло (3+ с шагом ±10 мс).
+- Склейка по velocity: |Δvel| ≤ 12 — разрыв модели; ≥ 28 — реальный повтор.
+- Политики на стем (`config.DEFAULT_STEM_POLICIES`): other/pad — 2.0/strict/strict, guitar и piano — normal/safe/safe, bass — slow/safe/strict, drums — без политик.
+- Аккорды НЕ выравниваются по длительности (живая деталь, решение владельца).
+- `--drop-short {off,safe,strict}` (по умолчанию safe): удаление коротких с защитой перкуссии, тремоло и аккордов.
 
-## Что дальше
-- **Разделение other** на guitar/piano через `htdemucs_6s` — чтобы не было «в акустике всё собралось».
-- **M7 GUI** (PySide6, ~200 МБ — нужно согласование владельца).
-- **M8 сборка** PyInstaller + тест на чистой Windows.
-- **M9 тест-набор**: больше песен, метрики.
+## Результаты на track2 (6s, разные режимы)
+| режим | дорожек | нот | что получилось |
+|---|---|---|---|
+| full (weights) | 6 | 1543 | other → chords 314 / lead 130 / pad 200; pad 100% ≥ 250 мс |
+| simple | 4 | 1590 | other одной дорожкой 679, guitar 225, bass 148, drums 538 |
+| two | — | — | в работе |
+
+## Что дальше (после перезагрузки)
+1. Доделать/проверить `--preset two`, прогнать на стемах из `out_track2_6s` (НЕ пересчитывать разделение — CPU-демукс нестабилен).
+2. Отдать файл владельцу на слух.
+3. **M7 GUI** (PySide6, ~200 МБ — нужно согласование).
+4. **M8 сборка** PyInstaller + тест на чистой Windows.
+5. **M9 тест-набор**: больше песен, метрики.
 
 ## Ограничения
-- Вокал не транскрибируется (владелец поёт сам), используется только как «то, что вычитаем».
-- Анализ не кэшируется (45–50 с на прогон).
-- Модуляции тональности не сегментируются — один ответ на трек.
-- Первая сильная доля не на tick 0: сдвиг 45 мс (sample) / 157 мс (track2), в DAW лечится стартовым маркером.
+- Вокал не транскрибируется (владелец поёт сам).
+- Анализ не кэшируется (45–50 с).
+- Модуляции тональности не сегментируются.
+- Первая сильная доля не на tick 0 (45 мс sample / 157 мс track2) — в DAW лечится стартовым маркером.
+- **htdemucs_6s на CPU не бит-репродуцируем**: два одинаковых прогона дают разные стемы (пиано −48.8 против −53.9 дБ). Сравнивать конфигурации только на одних и тех же стемах.
+- Рекурсивное разделение остатка не работает (проверено: второй проход даёт drums −69 дБ, bass −80 дБ, только шум).
 
 ## Среда
-venv: `/opt/data/venvs/stemscribe/bin/python` (Python 3.12.16, torch 2.9.1+cpu, demucs, librosa,
-beat-this, basic-pitch через ONNX, pretty_midi, mido, pytest, onnxruntime, mir_eval, resampy).
-Кэш uv: `/opt/data/cache/uv-cache` (дефолтный принадлежал root — не использовать).
-Тестовое аудио: `testdata/sample.mp3`, `testdata/track2.mp3` (в .gitignore, в репозиторий не попадают).
+venv: `/opt/data/venvs/stemscribe/bin/python` (Python 3.12.16, torch 2.9.1+cpu, demucs 4.1.0, librosa, beat-this,
+basic-pitch через ONNX, transkun 2.0.1, pretty_midi, mido, pytest, onnxruntime, mir_eval, resampy).
+Кэш uv: `/opt/data/cache/uv-cache`. Веса demucs: HF-кэш, `htdemucs_ft` 336 МБ скачан.
