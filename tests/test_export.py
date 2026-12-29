@@ -789,6 +789,52 @@ def test_the_five_tracks_of_the_two_preset_export_on_their_own_channels(
     assert not (project / "midi" / "other.mid").exists()
 
 
+def test_the_vertical_split_suffixes_get_the_same_guitar_voice() -> None:
+    """Both halves of a divided guitar are GM 27 — different roles, one instrument."""
+    assert program_for("guitar.rhythm") == 27
+    assert program_for("guitar.lead") == 27
+    assert base_stem("guitar.rhythm") == "guitar"
+    assert base_stem("guitar.lead") == "guitar"
+    # The two halves sit right behind the guitar and in front of the kit, alphabetically
+    # like every other pair of halves of the project (``other.chords``/``other.lead``).
+    assert ordered_stems(
+        ["drums", "guitar.rhythm", "bass", "guitar.lead"]
+    ) == ["bass", "guitar.lead", "guitar.rhythm", "drums"]
+
+
+def test_the_six_tracks_of_the_two_preset_export_on_their_own_channels(
+    tmp_path: Path,
+) -> None:
+    """bass 1/33, other.long 2/88, other.short 3/0, guitar halves 4 and 5 on 27."""
+    project = make_project(tmp_path)
+    notes = [
+        note(40, 0.5, 1.2, stem="bass", velocity=101),
+        note(60, 0.5, 1.4, stem="other.long", velocity=70),
+        note(64, 0.6, 0.8, stem="other.short", velocity=90),
+        note(55, 0.5, 0.8, stem="guitar.rhythm", velocity=98),
+        note(72, 1.0, 1.5, stem="guitar.lead", velocity=112),
+        note(36, 0.34, 0.44, stem="drums", velocity=118),
+    ]
+
+    result = export(project, notes=notes)
+
+    tracks = read_tracks(result.midi_path)
+    # Within one base stem the halves are alphabetical, as ``other.chords``/``.lead`` are.
+    assert list(tracks) == [
+        "bass", "other.long", "other.short", "guitar.lead", "guitar.rhythm", "drums",
+    ]
+    assert (tracks["guitar.lead"][0], tracks["guitar.lead"][1]) == (3, 27)
+    assert (tracks["guitar.rhythm"][0], tracks["guitar.rhythm"][1]) == (4, 27)
+    info = {track.name: track for track in result.tracks}
+    assert [info[name].channel for name in
+            ("bass", "other.long", "other.short",
+             "guitar.lead", "guitar.rhythm", "drums")] == [1, 2, 3, 4, 5, 10]
+    # The stale whole-stem file of the earlier ``guitar.mid`` run is gone.
+    assert not (project / "midi" / "guitar.mid").exists()
+    assert (project / "midi" / "guitar.rhythm.mid").exists()
+    assert (project / "midi" / "guitar.lead.mid").exists()
+
+
 def test_three_weighted_tracks_export_on_their_own_channels(tmp_path: Path) -> None:
     project = make_project(tmp_path)
     notes = [

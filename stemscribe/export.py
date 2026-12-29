@@ -93,6 +93,10 @@ SPLIT_PROGRAMS: Final[dict[str, int]] = {
     ".chords": 0,
     ".long": 88,
     ".short": 0,
+    # The vertical split of a guitar stem: both halves are the same instrument on the
+    # same program (GM 27, electric guitar clean) and differ only in name and channel —
+    # the rhythm is a comped guitar, the lead a solo guitar, not two different voices.
+    ".rhythm": 27,
 }
 
 

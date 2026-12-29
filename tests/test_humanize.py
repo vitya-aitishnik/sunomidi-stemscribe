@@ -21,6 +21,7 @@ from stemscribe.config import (
     KEY_FILTER_MODES,
     QUANTIZE_MODES,
     QUANTIZE_PERCUSSION_MODES,
+    GuitarSplitSettings,
     HumanizeSettings,
     Settings,
     StemPolicySettings,
@@ -63,9 +64,12 @@ from stemscribe.humanize import (
     pitch_ranges,
     quantize_notes,
     snapshot_percussion,
+    simultaneity_stems,
     split_by_duration,
     split_by_median,
+    split_by_simultaneity,
     split_by_weights,
+    stack_moments,
     stem_plans,
     thresholds_for,
     tremolo_mask,
@@ -3240,6 +3244,254 @@ def test_the_two_preset_rows_of_the_sidecar_are_the_stricter_ones(tmp_path: Path
                 assert two_row["key_filter"] == expected.key_filter
             else:
                 assert two_row["split_basis"] == expected.split_basis
+
+
+# --- the vertical split of a guitar stem (--preset two) --------------------------
+
+
+def stack_mix() -> list[NoteEvent]:
+    """Two chord groups and a solo line of one guitar stem, in C major.
+
+    The chords are four voices held for the same 0.30 s, so every one of them is in
+    its stack by both halves of the rule (they overlap and they last the same).  The
+    solo notes are 0.25 s long with a 0.30 s hole between them: nothing sounds with
+    them, so the vertical has nothing to join them to.
+    """
+    notes: list[NoteEvent] = []
+    for start in (0.0, 1.0):
+        for pitch in (48, 52, 55, 60):
+            notes.append(policy_note(pitch, start, start + 0.30, stem="guitar"))
+    for index, pitch in enumerate((64, 67, 69, 71)):
+        start = 3.0 + index * 0.55
+        notes.append(policy_note(pitch, start, start + 0.25, stem="guitar"))
+    return notes
+
+
+def test_the_vertical_split_sends_chords_to_rhythm_and_single_notes_to_lead() -> None:
+    """Two four-voice chords and a solo line: one source becomes two tracks."""
+    notes = stack_mix()
+
+    report = split_by_simultaneity(notes, stems=["guitar"])
+
+    assert report.mode == "simultaneity"
+    assert report.applied is True
+    assert report.tracks == {"guitar.rhythm": 8, "guitar.lead": 4}
+    assert report.rhythm == 8 and report.lead == 4
+    assert report.simultaneity_ms == pytest.approx(30.0)
+    assert report.duration_tolerance == pytest.approx(0.35)
+    assert report.smooth_ms == pytest.approx(750.0)
+    assert report.top_voice_moved == 0
+    assert {item.stem for item in notes if item.start < 2.0} == {"guitar.rhythm"}
+    assert {item.stem for item in notes if item.start >= 3.0} == {"guitar.lead"}
+    row = report.stems["guitar"]
+    assert row["stacked"] == 8 and row["single"] == 4
+    assert row["rhythm"] == 8 and row["lead"] == 4
+    assert row["applied"] is True
+    payload = report.as_dict()
+    assert payload["enabled"] is True and payload["basis"] == "stacked"
+    assert payload["tracks"] == {"guitar.rhythm": 8, "guitar.lead": 4}
+
+
+def test_an_arpeggio_is_a_chord_although_its_attacks_never_coincide() -> None:
+    """One string after another, all held together: the owner's fourth listening."""
+    notes = [
+        policy_note(pitch, 0.0 + index * 0.10, 0.60 + index * 0.10, stem="guitar")
+        for index, pitch in enumerate((48, 52, 55, 60))
+    ]
+    notes += [
+        policy_note(pitch, 3.0 + index * 0.55, 3.25 + index * 0.55, stem="guitar")
+        for index, pitch in enumerate((64, 67, 69, 71))
+    ]
+
+    moments = stack_moments(sorted(notes, key=lambda item: item.start), 0.030)
+
+    arpeggio = moments[:4]
+    # No attack coincides with another (100 ms apart) — and yet every note is one
+    # voice of the same four-voice chord, by overlap and by equal length.
+    assert [moment.stack for moment in arpeggio] == [4, 4, 4, 4]
+    assert arpeggio[0].attack_lock == 1        # the ±30 ms window sees no second strike
+    assert [moment.voices for moment in arpeggio] == [1, 2, 3, 4]
+
+    report = split_by_simultaneity(notes, stems=["guitar"])
+
+    assert report.tracks == {"guitar.rhythm": 4, "guitar.lead": 4}
+    assert {item.stem for item in notes if item.start < 1.0} == {"guitar.rhythm"}
+
+
+def test_a_long_low_note_over_short_stabs_is_not_one_of_their_voices() -> None:
+    """The second half of the chord rule: lengths must agree within ±35 %."""
+    notes = [
+        policy_note(pitch, 0.0 + index * 0.05, 0.15 + index * 0.05, stem="guitar")
+        for index, pitch in enumerate((52, 55, 57))
+    ]
+    notes.append(policy_note(48, 0.05, 1.25, stem="guitar"))   # a held low pedal
+
+    moments = stack_moments(sorted(notes, key=lambda item: item.start), 0.030)
+    pedal = next(
+        moment
+        for item, moment in zip(sorted(notes, key=lambda item: item.start), moments)
+        if item.pitch == 48
+    )
+
+    assert pedal.stack == 1        # it overlaps the stabs, but 1.25 s is no 0.15 s
+    assert pedal.voices == 3       # a stab and the second stab are sounding under it
+    stabs = [moment for item, moment in zip(sorted(notes, key=lambda item: item.start), moments)
+             if item.pitch != 48]
+    assert [moment.stack for moment in stabs] == [3, 3, 3]
+
+
+def test_the_window_keeps_a_lone_note_inside_a_comped_figure() -> None:
+    """A short scratch between chords is an accompaniment note, not a solo one."""
+    notes: list[NoteEvent] = []
+    for index in range(7):
+        start = index * 0.5
+        for pitch in (48, 52, 55, 60):
+            notes.append(policy_note(pitch, start, start + 0.35, stem="guitar"))
+    # One note in the middle of the figure, alone by the vertical (0.10 s against the
+    # 0.35 s of the chords around it) and short enough not to be a melody either.
+    scratch = policy_note(53, 1.55, 1.65, stem="guitar")
+    notes.append(scratch)
+    notes += [
+        policy_note(pitch, 6.0 + index * 0.55, 6.25 + index * 0.55, stem="guitar")
+        for index, pitch in enumerate((64, 67, 69, 71))
+    ]
+
+    report = split_by_simultaneity(notes, stems=["guitar"])
+
+    row = report.stems["guitar"]
+    assert row["kept_in_rhythm_by_window"] == 1
+    assert scratch.stem == "guitar.rhythm"
+    assert report.tracks["guitar.lead"] == 4      # the solo still went to lead
+
+
+def test_the_long_top_voice_of_a_chord_is_the_melody() -> None:
+    """The one per-note exception: highest voice, half again as long as the stem."""
+    notes = [
+        policy_note(pitch, index * 0.5, index * 0.5 + 0.20, stem="guitar")
+        for index, pitch in enumerate((64, 67, 69, 71, 64, 67))
+    ]
+    for pitch, duration in ((48, 0.26), (52, 0.28), (60, 0.32)):
+        notes.append(policy_note(pitch, 4.0, 4.0 + duration, stem="guitar"))
+    melody = notes[-1]
+
+    report = split_by_simultaneity(notes, stems=["guitar"])
+
+    row = report.stems["guitar"]
+    assert row["median_ms"] == pytest.approx(200.0)       # 0.32 > 0.20 × 1.5
+    assert row["top_voice_min_ms"] == pytest.approx(300.0)
+    assert melody.stem == "guitar.lead"
+    assert report.top_voice_moved == 1
+    assert {notes[-2].stem, notes[-3].stem} == {"guitar.rhythm"}
+
+
+def test_a_guitar_of_one_player_is_left_whole() -> None:
+    """Every note in a chord group: one source, one track, and the block says so."""
+    notes = [
+        policy_note(pitch, index * 0.5, index * 0.5 + 0.30, stem="guitar")
+        for index in range(6)
+        for pitch in (48, 52, 55, 60)
+    ]
+
+    report = split_by_simultaneity(notes, stems=["guitar"])
+
+    assert report.applied is False
+    assert report.tracks == {}
+    assert report.stems["guitar"]["applied"] is False
+    assert report.warnings and "по вертикали" in report.warnings[0]
+    assert {item.stem for item in notes} == {"guitar"}
+
+
+def test_the_vertical_split_honours_the_stems_it_is_given_and_the_window() -> None:
+    notes = stack_mix()
+    notes += [policy_note(52, 0.0, 0.30, stem="other")]
+
+    report = split_by_simultaneity(
+        notes, settings=GuitarSplitSettings(simultaneity_s=0.010, smooth_s=0.5)
+    )
+
+    assert report.tracks == {"guitar.rhythm": 8, "guitar.lead": 4}
+    assert report.simultaneity_ms == pytest.approx(10.0)
+    assert report.smooth_ms == pytest.approx(500.0)
+    assert {item.stem for item in notes if item.stem.startswith("other")} == {"other"}
+
+
+def test_the_policy_row_decides_which_stem_is_divided_by_the_vertical() -> None:
+    """``guitar`` under ``two``; no other row, no table, no second division."""
+    two = Settings.from_cli(preset="two")
+    assert simultaneity_stems(two.stem_policies, ["guitar", "other", "bass"]) == ["guitar"]
+
+    plain = Settings()
+    assert simultaneity_stems(plain.stem_policies, ["guitar", "other", "piano"]) == []
+
+    off = Settings.from_cli(stem_policies="off")
+    assert simultaneity_stems(off.stem_policies, ["guitar"]) == []
+
+    assert simultaneity_stems(None, ["guitar"]) == []
+    # A track that is already a half of a split stem is not divided a second time.
+    assert simultaneity_stems(two.stem_policies, ["guitar.rhythm", "guitar.lead"]) == []
+
+
+def test_the_two_preset_gives_six_tracks_with_the_guitar_split_in_two(
+    tmp_path: Path,
+) -> None:
+    """``other`` in two halves by length, ``guitar`` in two by the vertical."""
+    notes = two_mix()
+    for index, start in enumerate((20.0, 21.0)):
+        for pitch in (52, 55, 60):
+            notes.append(policy_note(pitch, start, start + 0.30, stem="guitar"))
+    for index, pitch in enumerate((64, 67, 69, 71)):
+        start = 24.0 + index * 0.6
+        notes.append(policy_note(pitch, start, start + 0.25, stem="guitar"))
+    settings = Settings.from_cli(out=tmp_path, preset="two")
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+    payload = json.loads(write_stats(stats, tmp_path / "humanize.json").read_text("utf-8"))
+
+    assert {item.stem for item in accepted(notes)} == {
+        "bass",
+        "other.long",
+        "other.short",
+        "guitar.rhythm",
+        "guitar.lead",
+        "drums",
+    }
+    block = payload["guitar_split"]
+    assert block["mode"] == "simultaneity" and block["enabled"] is True
+    assert block["applied"] is True
+    assert block["simultaneity_ms"] == pytest.approx(30.0)
+    assert block["duration_tolerance"] == pytest.approx(0.35)
+    assert block["smooth_ms"] == pytest.approx(750.0)
+    assert block["rhythmic_share"] == pytest.approx(0.7)
+    assert block["top_voice_factor"] == pytest.approx(1.5)
+    row = block["stems"]["guitar"]
+    assert row["rhythm"] > 0 and row["lead"] > 0
+    assert row["rhythm"] + row["lead"] == row["notes"]
+    assert block["tracks"] == {
+        "guitar.rhythm": row["rhythm"],
+        "guitar.lead": row["lead"],
+    }
+    assert "по вертикали" in stats.summary_line()
+    # The two halves keep the row of the stem they came from: no piano program, one
+    # guitar voice, the same register.
+    assert payload["stem_policies"]["stems"]["guitar"]["split_simultaneity"] is True
+
+
+def test_full_and_simple_never_divide_the_guitar_by_the_vertical(
+    tmp_path: Path,
+) -> None:
+    """The split is a row of ``two``: the other presets keep the guitar whole."""
+    for preset in ("full", "simple"):
+        notes = stack_mix()
+        settings = Settings.from_cli(out=tmp_path / preset, preset=preset)
+
+        stats = humanize(notes, bpm=BPM, analysis=analysis(), settings=settings)
+
+        assert stats.guitar_split["mode"] == "off"
+        assert stats.guitar_split["applied"] is False
+        assert {item.stem for item in accepted(notes) if item.stem.startswith("guitar")} == {
+            "guitar"
+        }
+        assert "по вертикали" not in stats.summary_line()
 
 
 

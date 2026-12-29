@@ -292,11 +292,13 @@ def build_parser() -> argparse.ArgumentParser:
                      "деление выключено у всех стемов (как --split-basis off), а "
                      "политики на стем остаются включёнными (other одной дорожкой со "
                      "строгим профилем, guitar мягко, bass средне, drums без "
-                     "политик); two — пять дорожек: other ровно двумя по медианной "
+                     "политик); two — шесть дорожек: other ровно двумя по медианной "
                      "длине (other.long/other.short, обе — самый строгий фильтр: "
                      "play_speed 2.0, drop-short strict, лад strict), guitar строже "
-                     "(play_speed 1.5, drop-short strict, лад strict), bass и drums "
-                     "как в таблице. --play-speed, --drop-short и --key-filter "
+                     "(play_speed 1.5, drop-short strict, лад strict) и двумя "
+                     "источниками по вертикали (guitar.rhythm/guitar.lead: ноты, "
+                     "звучащие вместе и схожие по длине, против одиночных), bass и "
+                     "drums как в таблице. --play-speed, --drop-short и --key-filter "
                      "сильнее пресета. simple и two несовместимы с --split-basis "
                      "и --split-duration",
             )

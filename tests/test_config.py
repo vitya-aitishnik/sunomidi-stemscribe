@@ -17,6 +17,7 @@ from stemscribe.config import (
     PRESET_DESCRIPTIONS,
     PRESET_MODES,
     STEM_POLICY_FIELDS,
+    GuitarSplitSettings,
     HumanizeSettings,
     Settings,
     SplitWeights,
@@ -557,13 +558,17 @@ def test_preset_two_is_the_owner_s_five_track_combination() -> None:
     )
     assert other.settings.split_basis == "median"     # two tracks, no k-means
 
-    # A guitar two steps stricter than the soft row of the table, key filter included.
+    # A guitar two steps stricter than the soft row of the table, key filter included,
+    # and the only row that asks for the vertical split into its two sources.
     guitar = two.stem_policies.resolve("guitar", two.humanize)
     assert guitar.policy == "strict-guitar"
     assert guitar.settings.play_speed == 1.5
     assert guitar.settings.drop_short == "strict"
     assert guitar.settings.key_filter == "strict"
-    assert guitar.settings.split_basis == "off"      # the guitar is not divided
+    assert guitar.settings.split_basis == "off"      # not divided by length or weights
+    # ...divided by the vertical instead: a row of the policy table, not a knob of the
+    # cleanup, so it lives on the policy and not on ``settings``.
+    assert two.stem_policies.for_stem("guitar").split_simultaneity is True
     # The register is physics, not strictness: it is the same E2..E6 in every preset.
     assert two.stem_policies.for_stem("guitar").pitch_range == (40, 88)
 
@@ -660,7 +665,50 @@ def test_the_preset_block_names_the_median_base_of_two() -> None:
         "split_basis": "median",
         "splits_stems": True,
     }
-    assert "five-track" in block["description"]
+    assert "six-track" in block["description"]
+
+
+def test_the_vertical_split_is_a_row_of_the_two_preset_only() -> None:
+    """``split_simultaneity`` is a statement about the material, not a cleanup knob."""
+    two = preset_stem_policies("two")
+    assert two["guitar"].split_simultaneity is True
+    for preset in ("full", "simple"):
+        table = preset_stem_policies(preset)
+        assert table["guitar"].split_simultaneity is False
+        assert table["other"].split_simultaneity is False
+    # The four knobs a policy may set are unchanged: the split is not one of them.
+    assert "split_simultaneity" not in STEM_POLICY_FIELDS
+    assert "split_simultaneity" not in two["guitar"].values()
+    assert two["guitar"].is_empty() is False
+
+    with pytest.raises(ValueError, match="split_simultaneity"):
+        StemPolicy("x", split_simultaneity="yes")     # type: ignore[arg-type]
+
+
+def test_the_guitar_split_numbers_are_the_owner_s() -> None:
+    """±30 ms of strike, ±35 % of length, ±0.75 s of smoothing, 70 %, ×1.5."""
+    split = GuitarSplitSettings()
+
+    assert split.simultaneity_s == pytest.approx(0.030)
+    assert split.duration_tolerance == pytest.approx(0.35)
+    assert split.smooth_s == pytest.approx(0.750)
+    assert split.rhythmic_share == pytest.approx(0.70)
+    assert split.top_voice_factor == pytest.approx(1.50)
+    # The settings tree carries them so a run can be retuned without a code edit.
+    assert Settings().guitar_split == split
+
+    with pytest.raises(ValueError, match="simultaneity_s"):
+        GuitarSplitSettings(simultaneity_s=0.0)
+    with pytest.raises(ValueError, match="duration_tolerance"):
+        GuitarSplitSettings(duration_tolerance=0.0)
+    with pytest.raises(ValueError, match="duration_tolerance"):
+        GuitarSplitSettings(duration_tolerance=1.5)
+    with pytest.raises(ValueError, match="smooth_s"):
+        GuitarSplitSettings(smooth_s=-0.1)
+    with pytest.raises(ValueError, match="rhythmic_share"):
+        GuitarSplitSettings(rhythmic_share=0.2)
+    with pytest.raises(ValueError, match="top_voice_factor"):
+        GuitarSplitSettings(top_voice_factor=0.0)
 
 
 def test_the_short_half_minimum_is_twenty_percent_higher_capped_at_250_ms() -> None:

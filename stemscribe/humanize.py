@@ -70,6 +70,16 @@ rules are, in order (this order is the contract — see below):
    *median* duration of its notes in the legacy base, otherwise a strum with a held
    top voice would come back as two attacks in two tracks; the weighted base needs no
    such rule because overlap polyphony already reads the chord as a body.
+12. **SPLIT BY THE VERTICAL** (one policy row: the guitar of ``--preset two``) — the
+   two players of one source are told apart by *simultaneity*, not by length: a note
+   that sounds together with another note of the stem and lasts about as long (an
+   overlap of the sounding intervals plus lengths within ±35 %) is a chord tone of the
+   rhythm guitar (``.rhythm``), a note that sounds alone is a melody note of the lead
+   (``.lead``).  The decision is smoothed over ±0.75 s by how many attacks of the window
+   sound *together* with another note, so a passing tone between two chords stays with
+   the accompaniment, and the one per-note exception is the long top voice of a stack.
+   Nothing is deleted or moved; a stem that turns out to hold one player is left whole
+   and the ``guitar_split`` block says which half is missing.
 
 The motor ceiling is the one rule the owner stated as absolute: an amateur cannot
 "jump like a grasshopper" on one key, so two attacks of one pitch less than 125 ms
@@ -132,6 +142,7 @@ from .config import (
     DEFAULT_BPM,
     DROP_SHORT_MODES,
     QUANTIZE_PERCUSSION_MODES,
+    GuitarSplitSettings,
     HumanizeSettings,
     Settings,
     StemPolicySettings,
@@ -186,6 +197,11 @@ SPLIT_SUFFIX_LONG: Final[str] = ".long"
 
 #: Suffix of the **short** half of the same split: every note under the median.
 SPLIT_SUFFIX_SHORT: Final[str] = ".short"
+
+#: Suffix of the **rhythm** half of the vertical split of a guitar stem: every note
+#: that sounds together with another note of the same stem — a chord tone, a strum,
+#: a muted scratch (:func:`split_by_simultaneity`, ``--preset two``).
+SPLIT_SUFFIX_RHYTHM: Final[str] = ".rhythm"
 
 #: Intervals of a major scale plus the blue notes (b3, b5, b7).  The owner plays
 #: blues and passing tones on purpose; a filter that calls them mistakes would
@@ -1014,6 +1030,30 @@ def pitch_ranges(
         policy = policies.for_stem(stem) if policies is not None else None
         ranges[stem] = None if policy is None else policy.pitch_range
     return ranges
+
+
+def simultaneity_stems(
+    policies: StemPolicySettings | None, stems: Sequence[str]
+) -> list[str]:
+    """Stems whose policy row divides them by the vertical (the guitar of ``two``).
+
+    A table switched off (``--stem-policies off``) is no table at all: no stem is
+    divided, because the split is a row of that table and not a global setting.  The
+    kit and a stem another base already divided (``.rhythm``, ``.lead``) are skipped,
+    so a second run over the output of the first cannot divide a track twice.  The
+    lookup is :meth:`StemPolicySettings.for_stem`, so the halves of a divided stem
+    keep the row of the stem they came from.
+    """
+    if policies is None or not policies.enabled:
+        return []
+    result: list[str] = []
+    for stem in sorted(set(stems)):
+        if not stem or stem in PERCUSSION_STEMS or _is_split_track(stem):
+            continue
+        policy = policies.for_stem(stem)
+        if policy is not None and policy.split_simultaneity:
+            result.append(stem)
+    return result
 
 
 def filter_by_pitch_range(
@@ -2272,6 +2312,363 @@ def split_by_median(
     return report
 
 
+# --- split a stem by the vertical ------------------------------------------------
+
+#: What the vertical split measured on, written into ``humanize.json``: the notes as
+#: they stand at the end of the stage — every other rule has run, the short-note sweep
+#: included — because the question the block answers is how many sources the track
+#: the owner is about to hear actually holds.
+SPLIT_BASIS_STACKED: Final[str] = "stacked"
+
+
+@dataclass(slots=True, frozen=True)
+class StackMoment:
+    """How one attack stands in the vertical — what the stack split reads per note.
+
+    ``stack`` is the number of notes of the same stem that belong to this note's
+    chord group: the notes whose sounding intervals overlap this one **and** whose
+    lengths are comparable to it (within ``duration_tolerance`` of the shorter).  An
+    arpeggio is a stack — its notes start one after another and sound together — while
+    a long melody note over short chord stabs is not, because its length is not one of
+    theirs.
+
+    ``voices`` is how many notes of the stem were *already sounding* at this attack,
+    whatever their length.  With overlapping intervals nearly every attack belongs to
+    some stack, so this is the number the smoothing window votes on: it says whether the
+    material at this attack is a chord under a moving line or a note on its own.
+
+    ``attack_lock`` is the number of group members that also start within
+    ``simultaneity_s`` (±30 ms) — the strength of the link, reported in the sidecar and
+    decisive nowhere: a strum's own order (bottom string first) must not turn the first
+    note of a chord into a melody.
+
+    ``top`` says whether this note is the highest of its group, which is what the
+    long-melody exception asks.
+    """
+
+    #: notes of the stem in this note's chord group, itself included.
+    stack: int
+    #: notes of the stem sounding at this attack, itself included, lengths ignored.
+    voices: int
+    #: group members that start within ``simultaneity_s`` of this attack, itself included.
+    attack_lock: int
+    #: whether this note is the highest of its group.
+    top: bool
+
+
+@dataclass(slots=True)
+class SimultaneitySplitReport:
+    """What the vertical split of a guitar stem did — the ``guitar_split`` block.
+
+    Two sources of one stem are told apart by the **vertical**, not by length: a note
+    that sounds together with another note of the stem is a chord tone of the rhythm
+    guitar (a strum, a mute, a comped figure), a note that sounds alone is a melody
+    note of the lead (a solo line, a melisma).  Length cannot make that call — a
+    strummed chord is short, a held solo note is long, and both happen in either part —
+    which is exactly why ``--preset two`` needs this block next to the median one.
+
+    The block carries the two windows the decision was taken with, the note count of
+    both tracks, and the one rule that overrides the vertical: the highest note of a
+    stack that outlasts the stem's median note ×1.5 is the melody over the
+    accompaniment (:attr:`top_voice_moved`).
+    """
+
+    #: ``simultaneity`` when the split was asked for, ``off`` when no stem asked.
+    mode: str = "off"
+    #: whether a stem was actually divided.
+    applied: bool = False
+    #: half-width of the "these two attacks are one strike" window, milliseconds: the
+    #: *strength* of a link between two notes, reported and not decisive.
+    simultaneity_ms: float | None = None
+    #: how far two notes of one stack may differ in length, as a share of the shorter.
+    duration_tolerance: float | None = None
+    #: half-width of the smoothing window, milliseconds.
+    smooth_ms: float | None = None
+    #: share of stacked notes that sends a whole window to the rhythm track.
+    rhythmic_share: float | None = None
+    #: a top voice longer than this multiple of the stem's median note is a melody.
+    top_voice_factor: float | None = None
+    #: ``.rhythm``/``<stem>.lead`` -> notes in that track.
+    tracks: dict[str, int] = field(default_factory=dict)
+    #: notes that went to the rhythm and to the lead track, over every stem.
+    rhythm: int = 0
+    lead: int = 0
+    #: notes the top-voice rule moved from the rhythm track to the lead one.
+    top_voice_moved: int = 0
+    #: stem -> its numbers; see :meth:`as_dict`.
+    stems: dict[str, dict[str, Any]] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def enabled(self) -> bool:
+        """Whether a stem asked for the vertical split at all."""
+        return self.mode != "off"
+
+    def as_dict(self) -> dict[str, Any]:
+        """Payload of the ``guitar_split`` block of ``humanize.json``."""
+        return {
+            "mode": self.mode,
+            "enabled": self.enabled,
+            "applied": self.applied,
+            "basis": SPLIT_BASIS_STACKED,
+            "simultaneity_ms": self.simultaneity_ms,
+            "duration_tolerance": self.duration_tolerance,
+            "smooth_ms": self.smooth_ms,
+            "rhythmic_share": self.rhythmic_share,
+            "top_voice_factor": self.top_voice_factor,
+            "tracks": self.tracks,
+            "rhythm": self.rhythm,
+            "lead": self.lead,
+            "top_voice_moved": self.top_voice_moved,
+            "stems": self.stems,
+            "warnings": list(self.warnings),
+        }
+
+
+def stack_moments(
+    ordered: Sequence[NoteEvent],
+    window_s: float,
+    *,
+    duration_tolerance: float = 0.35,
+) -> list[StackMoment]:
+    """The vertical standing of every attack of one stem, in start order.
+
+    ``ordered`` must be sorted by start (the caller sorts); every note is compared with
+    every other note of the same stem, which is a few hundred comparisons for a guitar
+    and needs no index.
+
+    Two notes are one chord group member pair when their sounding intervals overlap by
+    more than :data:`TOUCH_EPS_S` — a note that merely touches the next one is a line,
+    not a chord — **and** their durations agree within ``duration_tolerance`` of the
+    shorter one.  The window ``window_s`` only counts the attacks that also coincide,
+    which the report shows as the strength of the link.
+    """
+    moments: list[StackMoment] = []
+    for index, note in enumerate(ordered):
+        members = [
+            other
+            for position, other in enumerate(ordered)
+            if position != index
+            and _overlaps(note, other)
+            and _comparable_durations(
+                note.duration, other.duration, duration_tolerance
+            )
+        ]
+        # How many notes sound at this attack, whatever they last: the count the
+        # smoothing window votes on.  Length is not filtered here — a long melody note
+        # over short stabs *is* heard together with them, and the window must know it;
+        # it is the per-note *stack* that refuses to call the melody one of their voices.
+        voices = sum(
+            1
+            for position, other in enumerate(ordered)
+            if position != index
+            and other.start <= note.start + DURATION_EPS_S
+            and other.end > note.start + DURATION_EPS_S
+        )
+        locked = sum(
+            1
+            for other in members
+            if abs(other.start - note.start) <= window_s + DURATION_EPS_S
+        )
+        top = note.pitch >= max(
+            (other.pitch for other in members), default=note.pitch - 1
+        )
+        moments.append(
+            StackMoment(
+                stack=len(members) + 1,
+                voices=voices + 1,
+                attack_lock=locked + 1,
+                top=top,
+            )
+        )
+    return moments
+
+
+def _overlaps(left: NoteEvent, right: NoteEvent) -> bool:
+    """Whether the sounding intervals of two notes share a real stretch of time."""
+    return min(left.end, right.end) - max(left.start, right.start) > TOUCH_EPS_S
+
+
+def _comparable_durations(first: float, second: float, tolerance: float) -> bool:
+    """Whether two notes last about as long — the second half of the stack test.
+
+    The shorter note is the yardstick: ``longer <= shorter × (1 + tolerance)``, so
+    ±35 % means the pair is within 1 : 1.35.  A pair of zero-length notes (debris the
+    cleanup has not seen yet) counts as comparable only with each other.
+    """
+    shorter, longer = (first, second) if first <= second else (second, first)
+    if shorter <= DURATION_EPS_S:
+        return longer <= DURATION_EPS_S
+    return longer <= shorter * (1.0 + tolerance) + DURATION_EPS_S
+
+
+def stack_share(
+    starts: Sequence[float], votes: Sequence[bool], index: int, window_s: float
+) -> float:
+    """Share of ``votes`` among the notes within ±``window_s`` of one attack.
+
+    ``starts`` is the sorted start list of the same stem and ``votes`` the flag of
+    every attack in that order — for this stage, "another note of the stem is sounding
+    at this attack" (:attr:`StackMoment.voices` ≥ 2).  The window is found by two
+    bisections and a slice; the attack itself is part of its own window, because a note
+    is not an exception to the material around it.
+    """
+    start = starts[index]
+    low = bisect_left(starts, start - window_s - DURATION_EPS_S)
+    high = bisect_right(starts, start + window_s + DURATION_EPS_S)
+    span = votes[low:high]
+    if not span:
+        return 0.0
+    return sum(span) / len(span)
+
+
+def split_by_simultaneity(
+    notes: Sequence[NoteEvent],
+    *,
+    settings: GuitarSplitSettings | None = None,
+    stems: Sequence[str] | None = None,
+) -> SimultaneitySplitReport:
+    """Divide a guitar stem into its two sources by the vertical.
+
+    The owner's third listening of ``track2``: the ``guitar`` stem of the 6-source
+    model holds a rhythm guitar and a solo, and "всё ещё просится разделить на 2
+    гитары".  A note that belongs to a chord group — another note of the same stem
+    sounds *with* it and lasts about as long (:func:`stack_moments`, overlap plus
+    ±35 % of length) — is a chord tone and goes to ``<stem>.rhythm``; a note that
+    sounds alone goes to ``<stem>.lead``.
+
+    The decision is smoothed over time (:func:`stack_share`, ±0.75 s): when 70 % of
+    the notes of the window around an attack are sounded together with another note at
+    their own start, the whole window is rhythm, so one passing tone between two chords
+    does not jump out into the solo track.  The one per-note exception is the top voice
+    — the highest note of its stack that also lasts longer than the stem's median note
+    ×1.5 is the melody played over the accompaniment and goes to lead even inside a
+    chord.
+
+    Only :attr:`~stemscribe.transcription.NoteEvent.stem` is rewritten: no note is
+    deleted, moved or stretched, and a run that finds only one of the two sources
+    changes nothing at all (the stem stays whole and the report says which half is
+    missing) — an empty track would lie about the material.
+    """
+    config = settings or GuitarSplitSettings()
+    report = SimultaneitySplitReport(
+        mode="simultaneity",
+        simultaneity_ms=_ms(config.simultaneity_s),
+        duration_tolerance=config.duration_tolerance,
+        smooth_ms=_ms(config.smooth_s),
+        rhythmic_share=config.rhythmic_share,
+        top_voice_factor=config.top_voice_factor,
+    )
+    grouped: dict[str, list[NoteEvent]] = {}
+    for note in notes:
+        if note.rejected:
+            continue
+        if stems is not None and note.stem not in stems:
+            continue
+        grouped.setdefault(note.stem, []).append(note)
+
+    for stem, group in sorted(grouped.items()):
+        ordered = sorted(group, key=lambda item: (item.start, item.pitch))
+        starts = [item.start for item in ordered]
+        moments = stack_moments(
+            ordered,
+            config.simultaneity_s,
+            duration_tolerance=config.duration_tolerance,
+        )
+        stacked = [moment.stack >= 2 for moment in moments]
+        # What the window votes on: another note of its own stack already sounding at
+        # this attack.  Counting stacked notes instead would vote yes almost always —
+        # that is the whole reason the owner asked for this measure.
+        together = [moment.voices >= 2 for moment in moments]
+        median_s = float(median(item.duration for item in ordered))
+        top_min_s = median_s * config.top_voice_factor
+        rhythm_indices: list[int] = []
+        lead_indices: list[int] = []
+        moved = from_window = by_vertical = 0
+        for index, note in enumerate(ordered):
+            share = stack_share(starts, together, index, config.smooth_s)
+            rhythmic = stacked[index] or share >= config.rhythmic_share - 1e-12
+            if rhythmic and not stacked[index]:
+                from_window += 1        # saved from the solo by the window, not by its stack
+            # The highest note of its stack, held longer than the stem's median note
+            # by half: the melody over the accompaniment, whatever the vertical says.
+            top_voice = (
+                moments[index].top
+                and note.duration > top_min_s + DURATION_EPS_S
+            )
+            if top_voice and rhythmic:
+                moved += 1
+            if rhythmic and not top_voice:
+                rhythm_indices.append(index)
+            else:
+                lead_indices.append(index)
+                if not rhythmic and not top_voice:
+                    by_vertical += 1    # the vertical itself, not the melody exception
+        rhythm_name = f"{stem}{SPLIT_SUFFIX_RHYTHM}"
+        lead_name = f"{stem}{SPLIT_SUFFIX_LEAD}"
+        row: dict[str, Any] = {
+            "notes": len(ordered),
+            "median_ms": _ms(median_s),
+            "top_voice_min_ms": _ms(top_min_s),
+            "stacked": sum(stacked),
+            "single": len(ordered) - sum(stacked),
+            #: notes with another note of the stem sounding at their attack — the number
+            #: the smoothing window votes on.
+            "sounded_together": sum(together),
+            #: notes the smoothing window kept in the rhythm track although they stand
+            #: alone — the reason the window exists.
+            "kept_in_rhythm_by_window": from_window,
+            "mean_stack": round(sum(item.stack for item in moments) / len(moments), 2),
+            "mean_voices": round(sum(item.voices for item in moments) / len(moments), 2),
+            #: how often the stack members also struck together (±30 ms) — the strength
+            #: of the link, the one number the attack window still answers.
+            "mean_attack_lock": round(
+                sum(item.attack_lock for item in moments) / len(moments), 2
+            ),
+            "rhythm": len(rhythm_indices),
+            "lead": len(lead_indices),
+            "lead_by_vertical": by_vertical,
+            "top_voice_moved": moved,
+            "rhythm_track": rhythm_name,
+            "lead_track": lead_name,
+        }
+        if not rhythm_indices or not lead_indices:
+            # All of it sounds together (a comped figure, a synth pad) or none of it
+            # does (a solo): one source, one track, and the block says which half is
+            # missing instead of inventing an empty track.
+            missing = "стеков нет (всё одиночные ноты)" if not rhythm_indices else (
+                "соло-нот нет (всё звучит стеками)"
+            )
+            report.stems[stem] = {**row, "applied": False}
+            report.warnings.append(
+                f"делить {stem} по вертикали нечем: {missing} — стем остался одной "
+                f"дорожкой ({len(ordered)} нот)"
+            )
+            continue
+        for index in rhythm_indices:
+            ordered[index].stem = rhythm_name
+        for index in lead_indices:
+            ordered[index].stem = lead_name
+        report.stems[stem] = {**row, "applied": True}
+        report.tracks[rhythm_name] = len(rhythm_indices)
+        report.tracks[lead_name] = len(lead_indices)
+        report.rhythm += len(rhythm_indices)
+        report.lead += len(lead_indices)
+        report.top_voice_moved += moved
+        report.applied = True
+        if not by_vertical:
+            # The vertical found nothing to give the solo: a stem that is stacked
+            # from end to end is one player (a comped figure, a synth layer), and its
+            # lead track is the melody exception alone.  Worth a line, because the
+            # owner cannot hear where the two tracks came from.
+            report.warnings.append(
+                f"{stem}: одиночных нот по вертикали нет, дорожка {lead_name} собрана "
+                f"только правилом верхнего голоса ({len(lead_indices)} нот) — "
+                f"стеков {sum(stacked)} из {len(ordered)}"
+            )
+    return report
+
+
 # --- split by a weighted score --------------------------------------------------
 
 #: Pitch intervals of a chord heard as harmony rather than as a line: minor third,
@@ -3264,6 +3661,7 @@ def _is_split_track(name: str) -> bool:
         SPLIT_KIND_CHORDS,
         SPLIT_SUFFIX_LONG,
         SPLIT_SUFFIX_SHORT,
+        SPLIT_SUFFIX_RHYTHM,
     )
 
 
@@ -3496,6 +3894,9 @@ class HumanizeStats:
     #: what ``--split-duration`` did: mode, threshold and the two note counts; see
     #: :class:`SplitReport`.
     split: dict[str, Any] = field(default_factory=dict)
+    #: what the vertical split of a guitar stem did: the windows, the two tracks and
+    #: the notes the long top voice moved; see :class:`SimultaneitySplitReport`.
+    guitar_split: dict[str, Any] = field(default_factory=dict)
     #: stems that never reached this stage — vocals by design, an empty stem the
     #: gate caught — as ``{stem: {reason, rms_db?, peak?}}``.  Written here so the
     #: stage's own sidecar explains why a track the owner expected is missing.
@@ -3525,6 +3926,7 @@ class HumanizeStats:
             "drop_short": self.drop_short,
             "percussion_quantize": self.percussion_quantize,
             "split": self.split,
+            "guitar_split": self.guitar_split,
             "skipped_stems": self.skipped,
             "warnings": self.warnings,
         }
@@ -3587,8 +3989,24 @@ class HumanizeStats:
             + self._drop_short_line()
             + self._percussion_line()
             + self._split_line()
+            + self._guitar_split_line()
             + self._preset_line()
             + self._stem_policy_line()
+        )
+
+    def _guitar_split_line(self) -> str:
+        """The vertical-split part of the summary: nothing when no guitar asked for it."""
+        block = self.guitar_split
+        if not block or not block.get("enabled"):
+            return ""
+        if not block.get("applied"):
+            return "; гитара по вертикали не делилась: стем остался одной дорожкой"
+        return (
+            f"; гитара двумя дорожками по вертикали (перекрытие + длины ±"
+            f"{float(block.get('duration_tolerance') or 0.0) * 100.0:.0f} %, сглаживание ±"
+            f"{float(block.get('smooth_ms') or 0.0):.0f} мс): ритм "
+            f"{int(block.get('rhythm') or 0)}, соло {int(block.get('lead') or 0)}, "
+            f"верхний голос перенесён {int(block.get('top_voice_moved') or 0)}"
         )
 
     def _preset_line(self) -> str:
@@ -3600,7 +4018,8 @@ class HumanizeStats:
         if name == "two":
             return (
                 "; пресет two: other двумя дорожками по медианной длине "
-                "(long/short), обе — самый строгий фильтр; guitar строже"
+                "(long/short), обе — самый строгий фильтр; guitar строже и двумя "
+                "источниками по вертикали (rhythm/lead)"
             )
         return (
             f"; пресет {name}: деление выключено у всех стемов "
@@ -3803,9 +4222,11 @@ def humanize(
     in the ``preset`` block of the sidecar: ``simple`` pins the split base to ``off``
     for every stem (four tracks, the policies still on), ``two`` rebuilds two rows of
     the table — ``other`` divided into ``other.long``/``other.short`` by its median
-    length, ``guitar`` one step stricter — for five tracks, and ``full`` leaves the
-    base to the table.  The stage itself never reads the preset: the settings it was
-    handed already carry its effect, and the block only records the name.
+    length and ``guitar`` one step stricter **and** divided into
+    ``guitar.rhythm``/``guitar.lead`` by the vertical — for six tracks, and ``full``
+    leaves the base to the table.  The stage itself never reads the preset: the
+    settings it was handed already carry its effect, and the block only records the
+    name.
     """
     config = _humanize_settings(settings)
     drop_mode = config.drop_short if drop_short is None else drop_short
@@ -4320,6 +4741,42 @@ def humanize(
                 f"мелодия {split_report.lead}; аккордов целиком "
                 f"{split_report.would_tear} из {split_report.chords}",
             )
+    # 12. SPLIT BY THE VERTICAL — the guitar stem of a real record holds two players:
+    #     a rhythm guitar whose notes sound together and a solo whose notes sound
+    #     alone.  "Together" is an overlap of the sounding intervals *and* comparable
+    #     lengths — an arpeggio is a chord, a long melody note over short stabs is not.
+    #     The row of the policy table decides *which* stem (``guitar`` under ``--preset
+    #     two``; no other row asks), and the numbers come from
+    #     :class:`~stemscribe.config.GuitarSplitSettings`.  Length never decides here —
+    #     the median base above already divides by length and ``track2`` showed why it
+    #     cannot tell a comped chord from a solo line.  Nothing is deleted, moved or
+    #     stretched: the stem is only renamed, so a run that finds one source keeps the
+    #     stem whole and says so.
+    stack_stems = simultaneity_stems(policies, melodic)
+    stack_report = (
+        split_by_simultaneity(
+            notes,
+            settings=settings.guitar_split if isinstance(settings, Settings) else None,
+            stems=stack_stems,
+        )
+        if stack_stems
+        else SimultaneitySplitReport()
+    )
+    stats.guitar_split = stack_report.as_dict()
+    for warning in stack_report.warnings:
+        stats.warnings.append(warning)
+        _emit(progress, f"нормализация: {warning}")
+    if stack_report.applied:
+        tracks = ", ".join(
+            f"{name} {count}" for name, count in sorted(stack_report.tracks.items())
+        )
+        _emit(
+            progress,
+            "нормализация: деление по вертикали (перекрытие + длины ±"
+            f"{(stack_report.duration_tolerance or 0.0) * 100.0:.0f} %, сглаживание ±"
+            f"{stack_report.smooth_ms or 0.0:.0f} мс) — {tracks}, верхний голос "
+            f"перенесён {stack_report.top_voice_moved}",
+        )
     _emit(progress, stats.summary_line())
     return stats
 
@@ -4420,6 +4877,11 @@ def stem_policy_block(
             "drop_short": resolution.settings.drop_short,
             "key_filter": resolution.settings.key_filter,
             "split_basis": resolution.settings.split_basis,
+            # The two statements about the *material* of the stem rather than about the
+            # cleanup: the register (physics of the instrument) and the vertical split
+            # (two players in one source).  Both are read by the stage itself, so a row
+            # with ``split_simultaneity`` is the row that produced ``.rhythm``/``.lead``.
+            "split_simultaneity": bool(policy is not None and policy.split_simultaneity),
             # The register is not a knob of the stage but physics of the instrument:
             # it is written here so a row says why the guitar of this run has no note
             # above E6, ``None`` meaning "unbounded" (``other``, the kit).

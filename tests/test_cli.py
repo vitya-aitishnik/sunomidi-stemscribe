@@ -329,7 +329,7 @@ def test_preset_flag_is_in_the_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--preset" in out
     assert "full" in out and "simple" in out and "two" in out
     assert "four-track" in out or "четыре дорожки" in out
-    assert "five-track" in out or "пять дорожек" in out
+    assert "six-track" in out or "шесть дорожек" in out
 
 
 def test_two_preset_is_parsed_and_reaches_the_settings(

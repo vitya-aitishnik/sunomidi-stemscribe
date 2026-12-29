@@ -121,12 +121,15 @@ STEM_POLICY_MODES: Final[tuple[str, ...]] = ("on", "off")
 #: kit keeps no policy at all.  Nothing else changes: ``play_speed``, ``drop_short``,
 #: ``key_filter`` and the quantization stay exactly as the flags and the table say.
 #:
-#: ``two`` is the five-track mode of the owner's second listening: ``other`` is
-#: divided into **exactly two** tracks by its own median note length
+#: ``two`` is the six-track mode of the owner's second and third listening:
+#: ``other`` is divided into **exactly two** tracks by its own median note length
 #: (``other.long``/``other.short``, no k-means, both with the strictest filter of the
 #: table), ``guitar`` is played two steps stricter than the soft default
-#: (1.5/``strict``/``strict``), ``bass`` and ``drums`` keep the policies they had.
-#: Five tracks: ``bass``, ``other.long``, ``other.short``, ``guitar``, ``drums``.
+#: (1.5/``strict``/``strict``) **and** divided into its two sources by the vertical
+#: (``guitar.rhythm``/``guitar.lead``, :class:`GuitarSplitSettings`), ``bass`` and
+#: ``drums`` keep the policies they had.  Six tracks: ``bass``, ``other.long``,
+#: ``other.short``, ``guitar.rhythm``, ``guitar.lead``, ``drums`` — five when the
+#: guitar turned out to be one player after all and its row left it whole.
 PRESET_MODES: Final[tuple[str, ...]] = ("full", "simple", "two")
 
 #: The preset a run gets when the owner did not name one.
@@ -139,7 +142,8 @@ PRESET_DESCRIPTIONS: Final[dict[str, str]] = {
     "simple": "other одной дорожкой: деление выключено у всех стемов; "
               "политики на стем включены (four-track)",
     "two": "other ровно двумя дорожками по медианной длине (long/short), обе — "
-           "самый строгий фильтр; guitar строже; bass и drums как прежде (five-track)",
+           "самый строгий фильтр; guitar строже и двумя источниками по вертикали "
+           "(rhythm/lead); bass и drums как прежде (six-track)",
 }
 
 #: The four knobs a stem policy may set.  Every other field of
@@ -391,6 +395,83 @@ class DrumSettings:
             )
         if not 0.0 < self.decay_ratio < 1.0:
             raise ValueError(f"decay_ratio must be in (0, 1), got {self.decay_ratio}")
+
+
+@dataclass(slots=True, frozen=True)
+class GuitarSplitSettings:
+    """Tunables of the vertical split of a guitar stem into rhythm and lead.
+
+    The owner's third listening of ``track2``: the ``guitar`` stem of the 6-source
+    model holds **two players** — a rhythm guitar (chords, strums, mutes: its notes
+    stand in a *stack*) and a lead guitar (single notes, melismas).  Length cannot
+    tell them apart — a strummed chord is short, a held solo note is long, and both
+    happen in either part — so the line is drawn **vertically**: a note that sounds
+    together with another note of the same stem is a chord tone, a note that sounds
+    alone is a melody note.
+
+    "Sounds together" is two conditions, and both must hold (the owner's fourth
+    listening corrected an attack-window rule into this one):
+
+    * **overlap** — the sounding intervals of the two notes intersect at all.  A
+      strummed or arpeggiated chord starts its notes one after another and holds them
+      together; that is a chord, not a melody, and an attack-window rule misses it;
+    * **comparable length** — the two durations agree within ``duration_tolerance``
+      (±35 % of the shorter note).  This is what keeps a long melody note over short
+      chord stabs out of the accompaniment: it overlaps them in time, but it is not
+      one of their voices.
+
+    ``simultaneity_s`` (±30 ms) is now only the *strength* of a link: two notes that
+    also start together are one hand striking one chord, and the sidecar reports how
+    often that happens.  It no longer decides anything.
+
+    ``smooth_s`` and ``rhythmic_share`` keep the rule from firing on a single note:
+    the decision is not taken per note but per **window** of ±0.75 s.  The share is
+    measured by *simultaneity at the attacks* — how many notes of the window are
+    covered by another sounding note at their own start (``StackMoment.voices``) —
+    and not by the number of attacks inside the window: with overlapping notes almost
+    every attack is in some stack, so counting stacks would make the window vote
+    always yes.  When ``rhythmic_share`` (70 %) of the window sounds together, the
+    whole window is rhythm; otherwise a lone note between two chords — a passing tone
+    of the accompaniment, a muted scratch — would be torn out into the solo track.
+
+    ``top_voice_factor`` is the one exception decided per note: the highest note of
+    its stack that also lasts longer than ``top_voice_factor`` × the median note of
+    the stem is a melody played over the accompaniment, and it goes to the lead
+    track even inside a chord.  1.5 is deliberately high: the notes of a strummed
+    chord are within a few percent of each other and the top one is not a melody just
+    for being on top.
+    """
+
+    #: half-width of the "these two attacks are one strike" window, seconds.  Secondary
+    #: evidence of a chord (the sidecar reports it); the stack itself is decided by
+    #: overlap and comparable length, not by this window.
+    simultaneity_s: float = 0.030
+    #: two notes of one stack agree in length within this share of the shorter one.
+    duration_tolerance: float = 0.35
+    #: half-width of the smoothing window, seconds.
+    smooth_s: float = 0.750
+    #: share of simultaneously sounding attacks that sends a whole window to rhythm.
+    rhythmic_share: float = 0.70
+    #: a top voice longer than this multiple of the stem's median note is a melody.
+    top_voice_factor: float = 1.50
+
+    def __post_init__(self) -> None:
+        if self.simultaneity_s <= 0.0:
+            raise ValueError(f"simultaneity_s must be positive, got {self.simultaneity_s}")
+        if not 0.0 < self.duration_tolerance < 1.0:
+            raise ValueError(
+                f"duration_tolerance must be in (0, 1), got {self.duration_tolerance}"
+            )
+        if self.smooth_s < 0.0:
+            raise ValueError(f"smooth_s must be >= 0, got {self.smooth_s}")
+        if not 0.5 <= self.rhythmic_share <= 1.0:
+            raise ValueError(
+                f"rhythmic_share must be in 0.5..1.0, got {self.rhythmic_share}"
+            )
+        if self.top_voice_factor <= 0.0:
+            raise ValueError(
+                f"top_voice_factor must be positive, got {self.top_voice_factor}"
+            )
 
 
 @dataclass(slots=True, frozen=True)
@@ -1232,6 +1313,17 @@ class StemPolicy:
     #: :meth:`StemPolicySettings.resolve`, while the register is physics of the
     #: instrument and is applied by the stage itself, stem by stem.
     pitch_range: tuple[int, int] | None = None
+    #: divide this stem into two **source** tracks by vertical stacking —
+    #: ``<stem>.rhythm`` (the notes that sound together: chords, strums, mutes) and
+    #: ``<stem>.lead`` (the notes that sound alone) — with the numbers of
+    #: :class:`GuitarSplitSettings`.  ``False`` (every row but the guitar of
+    #: ``--preset two``) never divides a stem this way.
+    #:
+    #: Like :attr:`pitch_range` this is *not* one of :data:`STEM_POLICY_FIELDS`: it
+    #: is not a knob of the notation cleanup but a statement about the *material* of
+    #: the stem — two players were mixed into one source — and the stage reads it
+    #: per stem, after every other step has run.
+    split_simultaneity: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.label, str) or not self.label.strip():
@@ -1275,6 +1367,11 @@ class StemPolicy:
             raise ValueError(
                 f"stem policy split_basis must be one of {expected}, got {self.split_basis!r}"
             )
+        if not isinstance(self.split_simultaneity, bool):
+            raise ValueError(
+                "stem policy split_simultaneity must be a bool, "
+                f"got {self.split_simultaneity!r}"
+            )
 
     def values(self) -> dict[str, Any]:
         """The knobs this policy actually sets — the ``None`` ones left out."""
@@ -1286,7 +1383,11 @@ class StemPolicy:
 
     def is_empty(self) -> bool:
         """Whether the policy sets nothing at all (``drums``: no policy, by design)."""
-        return not self.values() and self.pitch_range is None
+        return (
+            not self.values()
+            and self.pitch_range is None
+            and not self.split_simultaneity
+        )
 
     def as_dict(self) -> dict[str, Any]:
         """The policy as written into ``humanize.json``: its label and its knobs."""
@@ -1368,19 +1469,27 @@ TWO_OTHER_POLICY: Final[StemPolicy] = StemPolicy(
     split_basis="median",
 )
 
-#: ``guitar`` under ``--preset two``: the soft hand of the table, two steps stricter.
+#: ``guitar`` under ``--preset two``: the soft hand of the table, two steps stricter,
+#: and divided by **vertical stacking** into ``guitar.rhythm``/``guitar.lead``.
 #: The owner's "можем чуть строже гитару парсить", measured against the first ``two``
 #: run: the hands are slower (k = 1.5, so the minimum note and the merge window widen)
 #: and the key filter goes ``strict`` — on a guitar solo a note outside the scale is
 #: more often a harmonic the model read as a pitch than a blue note meant by the
 #: player.  The sweep stays ``strict`` as before, and the register is the guitar's
 #: E2..E6, which is what actually removes the impossible high notes of the stem.
+#:
+#: ``split_simultaneity`` is the owner's third listening: the guitar stem of a real
+#: record holds a rhythm guitar *and* a solo, and the two are told apart by the
+#: **vertical** — a chord sounds together, a solo note sounds alone — not by length
+#: (:class:`GuitarSplitSettings`).  The row is the only one in the project that asks
+#: for it, so ``full`` and ``simple`` never divide a guitar.
 TWO_GUITAR_POLICY: Final[StemPolicy] = StemPolicy(
     "strict-guitar",
     play_speed=1.5,
     drop_short="strict",
     key_filter="strict",
     pitch_range=GUITAR_PITCH_RANGE,
+    split_simultaneity=True,
 )
 
 #: ``drums``: no policy at all.  A hit is short by nature, has no length to stretch
@@ -1430,9 +1539,10 @@ def preset_stem_policies(preset: str) -> dict[str, StemPolicy]:
     unchanged — those two presets only move the global split base.  ``two`` is the
     exception: its whole point is a *different* row for ``other`` (the strictest
     profile, divided by the median instead of by the weighted model) and a stricter
-    row for ``guitar``, so the table is rebuilt around those two instruments.
-    ``bass``, ``drums``, ``piano`` and the ``pad`` aliases keep their rows from the
-    default table.
+    row for ``guitar`` that also asks for the vertical split into its two sources
+    (:attr:`StemPolicy.split_simultaneity`), so the table is rebuilt around those two
+    instruments.  ``bass``, ``drums``, ``piano`` and the ``pad`` aliases keep their
+    rows from the default table.
 
     A fresh ``dict`` is returned every time: a policy table is mutable and shared
     modules must not edit the module-level one behind each other's back.
@@ -1597,12 +1707,19 @@ class Settings:
     #: per-stem policies of the notation cleanup (``--stem-policies``, on by default).
     stem_policies: StemPolicySettings = field(default_factory=StemPolicySettings)
     #: ``--preset``: ``full`` (the default) divides a dense melodic stem by the
-    #: weighted model, ``simple`` runs the four-track mode and ``two`` the five-track
+    #: weighted model, ``simple`` runs the four-track mode and ``two`` the six-track
     #: one — ``other`` split into ``other.long``/``other.short`` at its median length
+    #: and ``guitar`` split into ``guitar.rhythm``/``guitar.lead`` by the vertical, both
     #: by the table, the policies on (see :data:`PRESET_MODES`).  The preset only
     #: touches the split base and, for ``two``, two rows of the policy table
     #: (:func:`preset_stem_policies`); every other knob is the flag's or the table's.
     preset: str = DEFAULT_PRESET
+
+    #: tunables of the vertical split of a guitar stem into its two sources
+    #: (:func:`stemscribe.humanize.split_by_simultaneity`).  Only a policy row that
+    #: asks for the split (:attr:`StemPolicy.split_simultaneity` — the guitar of
+    #: ``--preset two``) reads them; the numbers land in the ``guitar_split`` block.
+    guitar_split: GuitarSplitSettings = field(default_factory=GuitarSplitSettings)
 
     #: root folder for results; each song gets ``<out>/<song-slug>/``.
     out_dir: Path = field(default_factory=lambda: Path("out"))
@@ -1649,9 +1766,10 @@ class Settings:
                 f"got {self.humanize.split_basis!r}"
             )
         if self.preset == "two":
-            # ``two`` promises five tracks, and its division lives on the ``other`` row
-            # of the table, not in the global tree: a global base would divide every
-            # dense stem (a guitar too) and the promise would be broken twice over.
+            # ``two`` promises six tracks, and its divisions live on the table rows
+            # (``other`` by the median, ``guitar`` by the vertical), not in the global
+            # tree: a global base would divide every dense stem and the promise would
+            # be broken twice over.
             if self.humanize.split_basis != "off":
                 raise ValueError(
                     "preset 'two' divides only 'other', on its table row: the global "
