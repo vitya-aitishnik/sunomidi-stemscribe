@@ -7,6 +7,7 @@ this module must load on a bare interpreter.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -47,6 +48,21 @@ QUANTIZE_PERCUSSION_MODES: Final[tuple[str, ...]] = ("kick_snare", "all", "off")
 #: Modes of the key filter (``--key-filter``): ``off`` keeps every note, ``safe``
 #: drops only short quiet notes outside the scale, ``strict`` drops all of them.
 KEY_FILTER_MODES: Final[tuple[str, ...]] = ("off", "safe", "strict")
+
+#: Profiles of ``--play-speed`` — who the hands belong to, as a multiplier ``k`` of
+#: every tempo-dependent window of the notation cleanup.  ``slow`` is the player who
+#: needs more room (k = 1.25: a longer minimum note, a longer legato tail, a wider
+#: merge), ``normal`` is the reference (k = 1.0), ``fast`` is the player whose hands
+#: move quicker than the sixteenth (k = 0.8).  The physical constants of the stage —
+#: the 125 ms motor ceiling and ``min_gap`` — are *not* scaled by ``k``: a hand is a
+#: hand whatever the tempo and the profile.
+PLAY_SPEED_PROFILES: Final[dict[str, float]] = {"slow": 1.25, "normal": 1.0, "fast": 0.8}
+
+#: Widest multiplier a raw ``--play-speed`` number may carry: outside it the profile
+#: is not a fine tuning any more but a different stage (a 0.2 k would delete the
+#: notation, a 5.0 k would glue the whole song into one chord).
+PLAY_SPEED_K_MIN: Final[float] = 0.5
+PLAY_SPEED_K_MAX: Final[float] = 2.5
 
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 
@@ -335,6 +351,52 @@ class MelodicSettings:
         return (self.bass_low_pitch, self.bass_high_pitch) if stem == "bass" else None
 
 
+def play_speed_multiplier(value: str | float) -> float:
+    """Multiplier ``k`` of one ``--play-speed`` value: a profile name or a number.
+
+    ``slow`` is 1.25, ``normal`` 1.0 and ``fast`` 0.8 (see
+    :data:`PLAY_SPEED_PROFILES`); a raw number such as ``1.15`` is accepted for fine
+    tuning and must be finite and inside ``PLAY_SPEED_K_MIN..PLAY_SPEED_K_MAX``.
+    Everything else raises :class:`ValueError` naming the accepted values: a typo
+    must fail loudly instead of quietly changing the note text.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"play_speed must be a profile name or a number, got {value!r}")
+    if isinstance(value, (int, float)):
+        k = float(value)
+    else:
+        text = str(value).strip().lower().replace(",", ".")
+        if text in PLAY_SPEED_PROFILES:
+            return PLAY_SPEED_PROFILES[text]
+        try:
+            k = float(text)
+        except (TypeError, ValueError):
+            accepted = ", ".join(PLAY_SPEED_PROFILES)
+            raise ValueError(
+                f"play_speed must be one of {accepted} or a number, got {value!r}"
+            ) from None
+    if not math.isfinite(k) or not PLAY_SPEED_K_MIN <= k <= PLAY_SPEED_K_MAX:
+        raise ValueError(
+            "play_speed multiplier must be finite and in "
+            f"[{PLAY_SPEED_K_MIN}, {PLAY_SPEED_K_MAX}], got {value!r}"
+        )
+    return k
+
+
+def play_speed_profile(value: str | float) -> str:
+    """Name of the profile ``value`` stands for — ``slow``/``normal``/``fast`` or ``custom``.
+
+    A raw number that happens to equal a profile multiplier is reported as that
+    profile (``--play-speed 1.0`` *is* ``normal``); any other number is ``custom``,
+    so the sidecar never claims a named profile the owner did not choose.
+    """
+    k = play_speed_multiplier(value)
+    for name, known in PLAY_SPEED_PROFILES.items():
+        if abs(k - known) < 1e-9:
+            return name
+    return "custom"
+
+
 @dataclass(slots=True, frozen=True)
 class HumanizeSettings:
     """Tunables of the notation cleanup before export (see :mod:`stemscribe.humanize`).
@@ -359,6 +421,14 @@ class HumanizeSettings:
     * ``legato tail  = 0.75 unit`` — how far a clipped tail is carried when nothing
       follows it in the stem (127 ms at 88 BPM).
 
+    **The hand behind the number is a profile, not a step.**  ``play_speed``
+    multiplies every one of those tempo-dependent windows by ``k``: ``fast`` (0.8)
+    shrinks them, ``slow`` (1.25) grows them, and a raw number such as ``1.15``
+    moves the profile between the two.  Nothing is switched on a step, so the
+    difference between two neighbouring values of ``k`` is a few milliseconds and
+    never a different rule.  The multiplier is applied *inside* the clamps, so a
+    slow profile cannot push the minimum note past the playable 250 ms ceiling.
+
     Three rules do *not* scale with tempo, because they describe a body and not a
     bar:
 
@@ -372,6 +442,12 @@ class HumanizeSettings:
       and in between the gap decides;
     * **the chord** — notes starting together are decided as a body.
     """
+
+    #: PLAY SPEED: profile of the player's hands.  ``slow``/``normal``/``fast`` or a
+    #: raw multiplier; it scales ``merge_gap``, ``min_duration``, the legato trigger
+    #: and the legato tail by ``k`` (1.25 / 1.0 / 0.8) and leaves the motor ceiling and
+    #: ``min_gap`` alone, because those two are the body, not the tempo.
+    play_speed: str | float = "normal"
 
     #: MERGE: share of a unit within which two fragments of one pitch are one press.
     merge_share: float = 0.5
@@ -423,6 +499,21 @@ class HumanizeSettings:
     #: this percentile of the song — a quiet blip is model debris, a loud one is a
     #: real grace note and gets lengthened.
     quiet_percentile: float = 20.0
+    #: DENSITY: a stem that fires more often than this many attacks a second is a
+    #: dense part (a run, a strummed chord, a pad under arpeggios), and there a quiet
+    #: short note is only deleted when it is *buried* in a louder note next to it —
+    #: see :attr:`dense_neighbour_window_s`.  8 attacks a second is the same order of
+    #: magnitude as the motor ceiling: past it a single voice cannot speak alone.
+    dense_attack_rate: float = 8.0
+    #: DENSITY: the rate is measured around the note, in this half-width window, not
+    #: over the whole stem — a stem is dense in the chorus and sparse in the intro,
+    #: and a blip in the intro is not "buried in a chord" just because the part gets
+    #: busy two bars later.
+    dense_window_s: float = 0.5
+    #: DENSITY: half-width of the neighbourhood searched for the louder note that
+    #: buries a quiet one.  ±30 ms is one frame of a strum — long enough to catch a
+    #: chord spread by a hand, short enough not to catch the next eighth.
+    dense_neighbour_window_s: float = 0.030
 
     #: ALIGN: compensate the per-stem latency measured against the 1/16 grid.
     align: bool = True
@@ -505,6 +596,19 @@ class HumanizeSettings:
             raise ValueError(
                 f"quiet_percentile must be in [0, 100], got {self.quiet_percentile}"
             )
+        # A typo in the profile name must fail here, not silently produce a normal run.
+        play_speed_multiplier(self.play_speed)
+        if self.dense_attack_rate <= 0.0:
+            raise ValueError(
+                f"dense_attack_rate must be positive, got {self.dense_attack_rate}"
+            )
+        if self.dense_neighbour_window_s < 0.0:
+            raise ValueError(
+                "dense_neighbour_window_s must be >= 0, got "
+                f"{self.dense_neighbour_window_s}"
+            )
+        if self.dense_window_s <= 0.0:
+            raise ValueError(f"dense_window_s must be positive, got {self.dense_window_s}")
         if self.align and self.align_grid < 1:
             raise ValueError(f"align_grid must be >= 1, got {self.align_grid}")
         if self.align_max_shift_s <= 0.0:
@@ -548,33 +652,55 @@ class HumanizeSettings:
     #: the unit of the whole stage is a sixteenth of a beat.
     unit_s = sixteenth_s
 
+    def play_speed_k(self) -> float:
+        """Multiplier ``k`` of the chosen :attr:`play_speed` profile."""
+        return play_speed_multiplier(self.play_speed)
+
+    def play_speed_name(self) -> str:
+        """``slow``/``normal``/``fast`` for a named profile, ``custom`` for a number."""
+        return play_speed_profile(self.play_speed)
+
+    def scaled_unit_s(self, bpm: float) -> float:
+        """The unit as this profile hears it: ``k`` sixteenths at ``bpm``.
+
+        Only the note-length windows use this; the grid (``unit_s`` itself) stays the
+        sixteenth of the song, because a profile changes the hands, not the bar.
+        """
+        return self.play_speed_k() * self.unit_s(bpm)
+
     def merge_gap_s(self, bpm: float) -> float:
         """Gap under which two same-pitch fragments are one press."""
-        return _clamp(self.merge_share * self.unit_s(bpm), self.merge_min_s, self.merge_max_s)
+        return _clamp(
+            self.merge_share * self.scaled_unit_s(bpm), self.merge_min_s, self.merge_max_s
+        )
 
     def min_duration_s(self, bpm: float) -> float:
         """Shortest note worth keeping, or the length a shorter one is stretched to."""
         return _clamp(
-            self.min_duration_share * self.unit_s(bpm),
+            self.min_duration_share * self.scaled_unit_s(bpm),
             self.min_duration_min_s,
             self.min_duration_max_s,
         )
 
     def min_gap_s(self, bpm: float) -> float:
-        """Distance under which two attacks of one pitch are one attack."""
+        """Distance under which two attacks of one pitch are one attack.
+
+        Deliberately *not* scaled by :attr:`play_speed`: two attacks 45 ms apart are
+        one attack for every pair of hands, it is the ear's limit and not a profile.
+        """
         return _clamp(self.min_gap_share * self.unit_s(bpm), self.min_gap_min_s, self.min_gap_max_s)
 
     def legato_tail_s(self, bpm: float) -> float:
         """How far a clipped tail is carried when nothing follows it in the stem."""
         return _clamp(
-            self.legato_tail_share * self.unit_s(bpm),
+            self.legato_tail_share * self.scaled_unit_s(bpm),
             self.min_duration_min_s,
             self.min_duration_max_s,
         )
 
     def legato_trigger_s(self, bpm: float) -> float:
         """Silence before the next attack under which a tail counts as clipped."""
-        return self.legato_trigger_share * self.unit_s(bpm)
+        return self.legato_trigger_share * self.scaled_unit_s(bpm)
 
     def quantize_step_s(self, bpm: float, mode: str | None = None) -> float | None:
         """Grid step of the requested quantisation, or ``None`` when it is off."""
@@ -648,6 +774,7 @@ class Settings:
                 f"unknown key filter mode {self.humanize.key_filter!r}; "
                 f"expected one of {expected}"
             )
+        self.humanize.play_speed_k()  # a typo in the profile name is a usage error
 
     # --- paths -----------------------------------------------------------------
 
@@ -686,7 +813,8 @@ class Settings:
                  force: bool = False, model: str | None = None,
                  segment: int | None = None, quantize: str | None = None,
                  key_filter: str | None = None,
-                 quantize_percussion: str | None = None) -> Settings:
+                 quantize_percussion: str | None = None,
+                 play_speed: str | float | None = None) -> Settings:
         """Build settings from already-parsed command line options."""
         settings = cls()
         if out is not None:
@@ -705,4 +833,6 @@ class Settings:
             )
         if key_filter is not None:
             settings.humanize = replace(settings.humanize, key_filter=key_filter)
+        if play_speed is not None:
+            settings.humanize = replace(settings.humanize, play_speed=play_speed)
         return settings

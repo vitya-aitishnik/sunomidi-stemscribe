@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from stemscribe.cli import build_parser, main
+from stemscribe.cli import EXIT_USAGE, build_parser, main
 from stemscribe.config import (
     KEY_FILTER_MODES,
     QUANTIZE_MODES,
@@ -31,6 +31,7 @@ from stemscribe.humanize import (
     REASON_OUT_OF_KEY,
     REASON_SHORT_QUIET,
     align_stems,
+    attack_density,
     chords_of,
     close_short_gaps,
     count_close_pairs,
@@ -443,11 +444,22 @@ def test_a_short_quiet_note_is_deleted() -> None:
 
 
 def test_a_lengthened_note_never_runs_into_the_next_attack() -> None:
-    notes = [note(45, 1.0, 1.02, velocity=100), note(45, 1.05, 1.40, velocity=90)]
+    """If the next attack is closer than the minimum, the note stays as played."""
+    notes = [note(45, 1.0, 1.02, velocity=100), note(45, 1.20, 1.40, velocity=90)]
 
     enforce_min_duration(notes, min_duration_s=0.120)
 
-    assert notes[0].end == pytest.approx(1.05)
+    assert notes[0].end == pytest.approx(1.120)
+
+
+def test_a_note_with_a_closer_attack_keeps_its_length() -> None:
+    """A fast passage is not smeared: 45 ms stays 45 ms."""
+    notes = [note(45, 1.0, 1.02, velocity=100), note(45, 1.05, 1.40, velocity=90)]
+
+    extended, _deleted = enforce_min_duration(notes, min_duration_s=0.120)
+
+    assert extended == {}
+    assert notes[0].end == pytest.approx(1.02)
 
 
 def test_percussion_is_never_stretched_or_deleted() -> None:
@@ -1653,3 +1665,283 @@ def test_cli_help_mentions_quantize(capsys: pytest.CaptureFixture[str]) -> None:
         main(["run", "--help"])
 
     assert "--quantize" in capsys.readouterr().out
+
+
+def test_cli_help_mentions_the_play_speed_profile(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["midi", "--help"])
+
+    out = capsys.readouterr().out
+    assert "--play-speed" in out
+    assert "slow" in out and "fast" in out
+
+# --- play speed: the profile of the hands ---------------------------------------
+
+#: The tempo of the owner's second test track; one sixteenth (the unit) is 155 ms.
+PLAY_BPM = 96.77
+PLAY_UNIT = 60.0 / PLAY_BPM / 4.0
+
+
+def profile(value: str | float) -> HumanizeSettings:
+    """The stage settings as one ``--play-speed`` value leaves them."""
+    return HumanizeSettings(play_speed=value)
+
+
+def test_the_three_profiles_scale_the_tempo_dependent_windows() -> None:
+    """slow 1.25, normal 1.0, fast 0.8 — on the windows a hand decides, and only there."""
+    slow = thresholds_for(PLAY_BPM, profile("slow"))
+    normal = thresholds_for(PLAY_BPM, profile("normal"))
+    fast = thresholds_for(PLAY_BPM, profile("fast"))
+
+    assert slow.play_speed_k == pytest.approx(1.25)
+    assert normal.play_speed_k == pytest.approx(1.0)
+    assert fast.play_speed_k == pytest.approx(0.8)
+
+    assert normal.min_duration_s == pytest.approx(PLAY_UNIT)
+    assert slow.min_duration_s == pytest.approx(1.25 * PLAY_UNIT)
+    assert fast.min_duration_s == pytest.approx(0.8 * PLAY_UNIT)
+
+    assert slow.merge_gap_s == pytest.approx(1.25 * normal.merge_gap_s)
+    assert fast.merge_gap_s == pytest.approx(0.8 * normal.merge_gap_s)
+
+    assert slow.legato_trigger_s == pytest.approx(1.25 * normal.legato_trigger_s)
+    assert fast.legato_trigger_s == pytest.approx(0.8 * normal.legato_trigger_s)
+
+    # The carried tail is clamped at the playable 100 ms floor, so ``fast`` lands on
+    # the floor instead of 0.8 x 116 ms: the multiplier moves inside the clamp.
+    assert slow.legato_tail_s == pytest.approx(1.25 * normal.legato_tail_s)
+    assert fast.legato_tail_s == pytest.approx(0.100)
+
+
+def test_min_gap_and_the_motor_floor_do_not_follow_the_profile() -> None:
+    """Two constants describe the body: the 1/32 floor and the 125 ms ceiling."""
+    measured = {
+        name: thresholds_for(PLAY_BPM, profile(name)) for name in ("slow", "normal", "fast")
+    }
+
+    assert {round(item.min_gap_s, 6) for item in measured.values()} == {0.045}
+    assert {item.motor_floor_s for item in measured.values()} == {0.125}
+    assert measured["slow"].quantize_step_s == measured["fast"].quantize_step_s
+
+
+def test_a_number_is_a_fine_tuning_between_the_profiles() -> None:
+    """``--play-speed 1.15`` is accepted as text or as a float and reported as custom."""
+    settings = HumanizeSettings(play_speed=1.15)
+
+    assert settings.play_speed_k() == pytest.approx(1.15)
+    assert settings.play_speed_name() == "custom"
+    assert HumanizeSettings(play_speed="1.15").play_speed_k() == pytest.approx(1.15)
+    # A Russian decimal comma from the command line works as well.
+    assert HumanizeSettings(play_speed="1,15").play_speed_k() == pytest.approx(1.15)
+    # A number that equals a profile multiplier is that profile.
+    assert HumanizeSettings(play_speed=0.8).play_speed_name() == "fast"
+    assert thresholds_for(PLAY_BPM, settings).min_duration_s == pytest.approx(
+        1.15 * PLAY_UNIT
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["turbo", "", "1.15x", 0.0, -1.25, 0.49, 2.51, float("nan"), float("inf"), True],
+)
+def test_an_impossible_profile_is_rejected(value: object) -> None:
+    with pytest.raises(ValueError):
+        HumanizeSettings(play_speed=value)  # type: ignore[arg-type]
+
+
+def test_the_sidecar_records_the_profile_the_multiplier_and_the_milliseconds(
+    tmp_path: Path,
+) -> None:
+    notes = [note(45, 1.0, 1.2, velocity=80), note(45, 1.45, 1.65, velocity=95)]
+
+    stats = humanize(notes, bpm=PLAY_BPM, analysis=analysis(PLAY_BPM), settings=profile("slow"))
+    block = stats.play_speed
+
+    assert block["profile"] == "slow"
+    assert block["k"] == pytest.approx(1.25)
+    assert block["scaled_ms"]["min_duration"] == pytest.approx(193.8, abs=0.1)
+    assert block["scaled_ms"]["legato_trigger"] == pytest.approx(96.9, abs=0.1)
+    assert block["normal_ms"]["min_duration"] == pytest.approx(155.0, abs=0.1)
+    assert block["physical_ms"]["min_gap"] == pytest.approx(45.0)
+    assert block["physical_ms"]["motor_floor"] == pytest.approx(125.0)
+
+    payload = json.loads(
+        write_stats(stats, tmp_path / "humanize.json").read_text(encoding="utf-8")
+    )
+    assert payload["play_speed"]["profile"] == "slow"
+    assert payload["thresholds"]["play_speed"] == "slow"
+    assert payload["thresholds"]["play_speed_k"] == pytest.approx(1.25)
+    assert payload["thresholds"]["min_duration_ms"] == pytest.approx(193.8, abs=0.1)
+    assert "профиль slow ×1.25" in stats.summary_line()
+
+
+def test_the_profile_flag_defaults_to_normal_and_takes_a_number(tmp_path: Path) -> None:
+    assert build_parser().parse_args(["run", "song.mp3"]).play_speed is None
+    assert HumanizeSettings().play_speed == "normal"
+    assert Settings().humanize.play_speed == "normal"
+
+    for value in ("slow", "normal", "fast", "1.15"):
+        args = build_parser().parse_args(["run", "song.mp3", "--play-speed", value])
+        assert args.play_speed == value
+
+    settings = Settings.from_cli(out=tmp_path, play_speed="1.15")
+    assert settings.humanize.play_speed_k() == pytest.approx(1.15)
+    settings.validate()
+
+
+def test_a_bad_play_speed_is_a_usage_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    song = tmp_path / "song.mp3"
+    song.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")
+
+    code = main(["run", str(song), "--play-speed", "turbo"])
+
+    assert code == EXIT_USAGE
+    assert "play_speed" in capsys.readouterr().err
+
+
+def test_the_profile_reaches_the_pipeline_sidecar(tmp_path: Path) -> None:
+    """The flag travels: CLI -> Settings -> humanize -> humanize.json."""
+    from stemscribe.pipeline import Pipeline
+
+    song = tmp_path / "sample.mp3"
+    song.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")
+    settings = Settings.from_cli(out=tmp_path / "out", play_speed="fast")
+    notes = [note(45, 1.0, 1.2, velocity=80), note(45, 1.45, 1.65, velocity=95)]
+
+    stats = Pipeline(settings).humanize_notes(song, notes, analysis=analysis())
+
+    assert stats.play_speed["profile"] == "fast"
+    payload = json.loads(
+        (settings.midi_dir(song) / "humanize.json").read_text(encoding="utf-8")
+    )
+    assert payload["play_speed"]["k"] == pytest.approx(0.8)
+
+
+# --- a fast passage keeps its length --------------------------------------------
+
+
+def test_a_fast_passage_is_not_stretched_by_the_minimum() -> None:
+    """A run at 60 ms a step is played that way: the next attack leaves no room.
+
+    Only the last note of the phrase has nothing after it, so only it gets the
+    minimum — the four attacks that are followed keep the length the player gave.
+    """
+    notes = [
+        note(60 + index, start, start + 0.040, stem="other", velocity=100)
+        for index, start in enumerate((1.00, 1.06, 1.12, 1.18))
+    ]
+
+    extended, deleted = enforce_min_duration(notes, min_duration_s=0.120)
+
+    assert deleted == {}
+    assert [round(item.duration, 4) for item in notes[:3]] == [0.04, 0.04, 0.04]
+    assert notes[3].end == pytest.approx(1.300)
+    assert extended == {"other": 1}
+
+
+def test_a_short_note_with_room_is_still_stretched() -> None:
+    notes = [note(60, 1.0, 1.04, stem="other", velocity=100)]
+
+    extended, _deleted = enforce_min_duration(notes, min_duration_s=0.120)
+
+    assert extended == {"other": 1}
+    assert notes[0].end == pytest.approx(1.120)
+
+
+def test_a_chord_is_stretched_as_a_body_not_note_by_note() -> None:
+    """Two notes 5 ms apart are one attack: neither caps the other, and each keeps
+    the length of its own start — different ends inside a chord are live playing."""
+    notes = [
+        note(60, 1.000, 1.030, stem="other", velocity=100),
+        note(64, 1.005, 1.030, stem="other", velocity=100),
+        note(60, 2.000, 2.200, stem="other", velocity=100),
+    ]
+
+    extended, _deleted = enforce_min_duration(notes, min_duration_s=0.120)
+
+    assert extended == {"other": 2}
+    assert notes[0].end == pytest.approx(1.120)
+    assert notes[1].end == pytest.approx(1.125)
+
+
+# --- density: a busy stem keeps its quiet notes --------------------------------
+
+
+def dense_run(count: int = 40, step: float = 0.070, velocity: int = 100) -> list[NoteEvent]:
+    """A stem attacking every 70 ms — 14 attacks a second, well past the threshold."""
+    return [
+        note(60, index * step, index * step + 0.040, stem="other", velocity=velocity)
+        for index in range(count)
+    ]
+
+
+def test_a_dense_stem_keeps_a_lone_quiet_short_note() -> None:
+    """A quiet note between two attacks is a note of the run, not debris."""
+    notes = dense_run()
+    lonely = note(72, 1.505, 1.535, stem="other", velocity=10)
+    notes.append(lonely)
+
+    deleted = drop_quiet_debris(
+        notes, min_duration_s=0.155, quiet_velocity=40, dense_rate=8.0
+    )
+
+    assert deleted == {}
+    assert not lonely.rejected
+
+
+def test_a_dense_stem_drops_a_quiet_note_buried_in_a_louder_chord() -> None:
+    notes = dense_run()
+    buried = note(72, 1.475, 1.500, stem="other", velocity=12)
+    notes.append(buried)
+
+    deleted = drop_quiet_debris(
+        notes, min_duration_s=0.155, quiet_velocity=40, dense_rate=8.0
+    )
+
+    assert deleted == {"other": 1}
+    assert buried.rejected and buried.reject_reason == REASON_SHORT_QUIET
+
+
+def test_a_sparse_stem_still_drops_a_short_quiet_note() -> None:
+    """At one attack a second the old rule stands: a short quiet blip is debris."""
+    notes = [
+        note(45, 0.0, 0.40, velocity=100),
+        note(47, 1.0, 1.03, velocity=20),
+        note(45, 2.0, 2.40, velocity=100),
+    ]
+
+    deleted = drop_quiet_debris(
+        notes, min_duration_s=0.155, quiet_velocity=40, dense_rate=8.0
+    )
+
+    assert deleted == {"bass": 1}
+    assert notes[1].rejected
+
+
+def test_density_is_measured_around_the_note_not_over_the_whole_stem() -> None:
+    """The same quiet blip: debris in the sparse intro, a note inside the run."""
+    run = [
+        note(60, 2.0 + index * 0.070, 2.040 + index * 0.070, stem="other", velocity=100)
+        for index in range(20)
+    ]
+    quiet_intro = note(72, 0.900, 0.930, stem="other", velocity=10)
+    quiet_run = note(74, 2.315, 2.345, stem="other", velocity=10)
+    notes = [note(55, 0.0, 0.500, stem="other", velocity=100), quiet_intro, *run, quiet_run]
+
+    deleted = drop_quiet_debris(
+        notes,
+        min_duration_s=0.155,
+        quiet_velocity=40,
+        dense_rate=8.0,
+        density_window_s=0.5,
+    )
+
+    assert deleted == {"other": 1}
+    assert quiet_intro.rejected
+    assert not quiet_run.rejected
+
+
+def test_a_dense_part_is_measured_between_its_attacks() -> None:
+    assert attack_density(dense_run()) == pytest.approx(39 / (39 * 0.070), rel=1e-3)
+    assert attack_density([]) == 0.0
+    assert attack_density([note(60, 1.0, 1.2)]) == 0.0

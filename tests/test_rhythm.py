@@ -136,6 +136,24 @@ def test_bpm_is_the_median_beat_interval(fake_tracker, song: Path, tmp_path: Pat
     assert len(result.downbeats) == 8
 
 
+def test_bpm_mean_spans_the_grid_instead_of_picking_one_interval(
+    fake_tracker, song: Path, tmp_path: Path
+) -> None:
+    """The mean is what a DAW needs: the median of a quantised grid is biased."""
+    beats, downbeats = _grid(per_bar=4)
+    # One dropped detection near the end: the median cannot see it, the mean can.
+    beats = [*beats[:25], *(value + BEAT_PERIOD for value in beats[25:])]
+    fake_tracker(beats, downbeats)
+
+    result = rhythm.analyze(song, out_dir=tmp_path / "out")
+
+    span = (beats[-1] - beats[0]) / (len(beats) - 1)
+    assert result.bpm == pytest.approx(88.24, abs=0.005)  # median: unchanged
+    assert result.bpm_mean == pytest.approx(60.0 / span, rel=1e-9)
+    assert result.beat_period_mean == pytest.approx(span, rel=1e-9)
+    assert result.bpm_mean < result.bpm - 0.5  # the gap reaches the mean
+
+
 def test_bpm_ignores_a_single_skipped_beat(fake_tracker, song: Path,
                                             tmp_path: Path) -> None:
     beats, downbeats = _grid(per_bar=4)
@@ -327,6 +345,8 @@ def test_meta_json_records_hash_duration_and_grid(fake_tracker, song: Path,
     assert payload["source"]["duration"] == pytest.approx(result.duration)
     assert payload["source"]["file"] == song.name
     assert payload["tempo"]["bpm"] == 88.24
+    assert payload["tempo"]["bpm_mean"] == pytest.approx(88.24, abs=0.01)
+    assert payload["tempo"]["beat_period_mean"] == pytest.approx(BEAT_PERIOD, abs=1e-4)
     assert payload["tempo"]["meter"] == 4
     assert payload["tempo"]["time_signature"] == [4, 4]
     assert payload["tempo"]["beats"] == [round(value, 4) for value in beats]

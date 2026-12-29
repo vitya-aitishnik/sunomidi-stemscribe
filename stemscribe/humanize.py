@@ -55,6 +55,21 @@ shares of it, clamped so a very slow or very fast song still gets playable numbe
 The velocity thresholds and the motor ceiling are not tempo-scaled — a strike is a
 strike at any tempo and a hand is a hand.
 
+On top of the tempo there is the **profile of the hands** (``--play-speed``): a
+multiplier ``k`` of 1.25 (``slow``), 1.0 (``normal``) or 0.8 (``fast``), or a raw
+number such as 1.15 for fine tuning.  It scales the four windows a hand decides —
+the merge gap, the minimum note, the legato trigger and the legato tail — and leaves
+``min_gap`` and the motor ceiling alone, because those two are the body and not the
+tempo.  The multiplier is applied inside the clamps, so a profile moves the numbers
+by a few milliseconds and never switches a rule on or off.
+
+Two of the rules also have a **soft** form, so that they never cut by a step:
+MIN_DUR leaves a short note as played when the next attack of its stem is closer
+than the minimum (a fast passage has no room to be held, and smearing it is exactly
+what the owner hears as "не живая игра"), and DEBRIS in a part that attacks faster
+than 8 times a second deletes only a quiet note that a louder one buries within
+±30 ms — a note swallowed by a chord, not the quiet end of a run.
+
 Deletion comes after the merges on purpose: a 40 ms fragment that merges with its
 neighbour becomes a 240 ms note and must not be thrown away before it gets the
 chance.  ALIGN measures the attacks that are actually exported, and QUANTIZE is the
@@ -73,9 +88,9 @@ keeps the evidence and the owner can put a single note back by hand.
 from __future__ import annotations
 
 import json
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from statistics import median
 from typing import Any, Final
@@ -154,7 +169,13 @@ GM_HIHAT_CYMBAL_NOTES: Final[frozenset[int]] = frozenset(
 
 @dataclass(slots=True, frozen=True)
 class Thresholds:
-    """The tempo-derived numbers of one run; written into ``humanize.json``."""
+    """The tempo-derived numbers of one run; written into ``humanize.json``.
+
+    The durations are already multiplied by the profile of the hands
+    (``play_speed_k``): what is stored here is the number the stage actually uses,
+    and the two physical constants (``motor_floor_s``, ``min_gap_s``) stay as they
+    are whatever the profile.
+    """
 
     bpm: float
     beat_s: float
@@ -173,10 +194,16 @@ class Thresholds:
     legato_trigger_s: float
     quantize_step_s: float | None
     quantize_shift_s: float
+    #: name of the ``--play-speed`` profile the run used (``custom`` for a number).
+    play_speed: str = "normal"
+    #: multiplier that profile applied to the tempo-dependent windows.
+    play_speed_k: float = 1.0
 
     def as_dict(self) -> dict[str, Any]:
         """Plain dictionary in milliseconds, for the sidecar."""
         return {
+            "play_speed": self.play_speed,
+            "play_speed_k": round(self.play_speed_k, 3),
             "bpm": round(self.bpm, 3),
             "beat_ms": round(self.beat_s * 1000.0, 1),
             "unit_ms": round(self.unit_s * 1000.0, 1),
@@ -213,6 +240,12 @@ def thresholds_for(
     swallowing real repeated notes.  The velocity thresholds and the motor ceiling
     are *not* tempo-scaled — a strike is a strike and a hand is a hand.
 
+    The four windows that describe a hand rather than a bar (merge gap, minimum
+    note, legato trigger, legato tail) are then multiplied by the profile of the
+    hands, ``play_speed_k``: 1.25 for ``slow``, 1.0 for ``normal``, 0.8 for ``fast``.
+    ``min_gap`` and the motor ceiling stay put, and so does the quantisation grid:
+    a profile changes the fingers, not the beat.
+
     A missing tempo falls back to :data:`stemscribe.config.DEFAULT_BPM` instead of
     failing: a run without analysis still gets a usable note text.
     """
@@ -237,6 +270,8 @@ def thresholds_for(
         legato_trigger_s=config.legato_trigger_s(tempo),
         quantize_step_s=step,
         quantize_shift_s=config.quantize_max_share * step if step is not None else 0.0,
+        play_speed=config.play_speed_name(),
+        play_speed_k=config.play_speed_k(),
     )
 
 
@@ -837,12 +872,95 @@ def filter_by_key(
 # --- debris and length ----------------------------------------------------------
 
 
+def count_short_without_room(
+    notes: Sequence[NoteEvent], min_duration_s: float, *, chord_window_s: float = 0.015
+) -> int:
+    """Notes still shorter than the minimum although the stem left room to hold them.
+
+    This is the *defect* count of MIN_DUR, as opposed to the raw "shorter than a
+    sixteenth" count: :func:`enforce_min_duration` deliberately leaves a short note
+    alone when the next attack of its stem is closer than the minimum, so on a part
+    that plays faster than the sixteenth most notes are short by nature and none of
+    them is a mistake.  What is a mistake is a short note with nothing in front of it
+    for a whole minimum — there the stage had room and did not use it.
+    """
+    grouped: dict[str, list[NoteEvent]] = {}
+    for note in notes:
+        if not note.rejected:
+            grouped.setdefault(note.stem, []).append(note)
+    starved = 0
+    for group in grouped.values():
+        ordered = sorted(group, key=lambda item: item.start)
+        starts = [item.start for item in ordered]
+        for note in ordered:
+            if note.duration >= min_duration_s - DURATION_EPS_S:
+                continue
+            index = bisect_left(starts, note.start + chord_window_s)
+            if index >= len(starts) or starts[index] >= note.start + min_duration_s - DURATION_EPS_S:
+                starved += 1
+    return starved
+
+
+def attack_density(notes: Sequence[NoteEvent], window_s: float | None = None) -> float:
+    """Attacks per second of a group of notes — how busy that part is.
+
+    Measured between the first and the last *attack*, not over the length of the
+    song: a guitar that enters only in the chorus is dense where it plays, and
+    averaging its silence in would hide the chord that buries a note.  Fewer than
+    two attacks have no rate and return ``0.0``.
+
+    With ``window_s`` the rate is measured **around** each note instead (see
+    :func:`_local_density`): a part is dense in the chorus and sparse in the intro,
+    and the density rule of :func:`drop_quiet_debris` has to look where the note is.
+    """
+    starts = sorted(note.start for note in notes if not note.rejected)
+    if len(starts) < 2:
+        return 0.0
+    span = starts[-1] - starts[0]
+    return float(len(starts) - 1) / span if span > 0.0 else 0.0
+
+
+def _local_density(starts: Sequence[float], position: float, window_s: float) -> float:
+    """Attacks per second inside ``position ± window_s``, given sorted ``starts``.
+
+    ``window_s`` is the half-width, so the measured stretch is ``2 * window_s`` and
+    8 attacks a second means eight attacks in half a second of music.
+    """
+    low = bisect_left(starts, position - window_s)
+    high = bisect_right(starts, position + window_s)
+    count = high - low
+    if count < 2:
+        return 0.0
+    return float(count - 1) / (2.0 * window_s)
+
+
+def _buried(
+    note: NoteEvent, group: Sequence[NoteEvent], window_s: float
+) -> bool:
+    """Whether a louder note attacks within ``window_s`` of ``note``, either side.
+
+    That is what "забита аккордом" means: the note is not a voice of its own but a
+    quiet string inside a louder attack, and removing it takes nothing away.  One
+    louder neighbour is enough — the bottom note of a strum has nothing before it,
+    and it is still part of the chord.
+    """
+    for other in group:
+        if other is note or other.rejected or other.velocity <= note.velocity:
+            continue
+        if abs(other.start - note.start) <= window_s:
+            return True
+    return False
+
+
 def drop_quiet_debris(
     notes: Sequence[NoteEvent],
     *,
     min_duration_s: float,
     quiet_velocity: float,
     stems: Sequence[str] | None = None,
+    dense_rate: float = 0.0,
+    neighbour_window_s: float = 0.030,
+    density_window_s: float = 0.5,
 ) -> dict[str, int]:
     """Reject notes that are short *and* quiet before the tails are carried.
 
@@ -853,22 +971,42 @@ def drop_quiet_debris(
     merges — a fragment that became part of a normal note is long by now and is not
     debris any more.
 
+    **A dense part keeps its notes.**  When ``dense_rate`` is positive and the stem
+    attacks faster than that many times a second *around the note* (within
+    ``density_window_s``), being short and quiet is not enough: the note is dropped
+    only when a louder note attacks within ``neighbour_window_s`` of it
+    (:func:`_buried`), i.e. the quiet note is plainly part of a louder chord.  A
+    quiet short note in a fast run is a real note of the run; the owner hears it, and
+    mass-deleting the quiet end of a crescendo is the one thing this stage must not
+    do.
+
     Returns ``{stem: deleted}``.
     """
-    grouped: dict[str, list[NoteEvent]] = {}
+    by_stem: dict[str, list[NoteEvent]] = {}
     for note in notes:
         if note.rejected:
             continue
-        if stems is not None and note.stem not in stems:
-            continue
-        if note.duration >= min_duration_s or note.velocity >= quiet_velocity:
-            continue
-        grouped.setdefault(note.stem, []).append(note)
+        by_stem.setdefault(note.stem, []).append(note)
+
     deleted: dict[str, int] = {}
-    for stem, group in grouped.items():
+    for stem, group in sorted(by_stem.items()):
+        if stems is not None and stem not in stems:
+            continue
+        starts = sorted(note.start for note in group)
+        doomed = []
         for note in group:
+            if note.duration >= min_duration_s or note.velocity >= quiet_velocity:
+                continue
+            if dense_rate > 0.0:
+                dense = _local_density(starts, note.start, density_window_s) > dense_rate
+                if dense and not _buried(note, group, neighbour_window_s):
+                    continue
+            doomed.append(note)
+        if not doomed:
+            continue
+        for note in doomed:
             _drop(note, REASON_SHORT_QUIET)
-        deleted[stem] = len(group)
+        deleted[stem] = len(doomed)
     return deleted
 
 
@@ -878,6 +1016,7 @@ def enforce_min_duration(
     min_duration_s: float,
     quiet_velocity: float | None = None,
     stems: Sequence[str] | None = None,
+    chord_window_s: float = 0.015,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Lengthen notes shorter than ``min_duration_s``; optionally drop the quiet ones.
 
@@ -886,31 +1025,38 @@ def enforce_min_duration(
     deleted before it gets the chance to exist.
 
     A short note is two different things.  A loud one near the top of the stem is a
-    grace note or a pick attack whose tail the model clipped: it is stretched to the
-    unit.  A quiet one is debris in a gap of the arrangement, and stretching it would
-    invent a note the owner then deletes by hand — :func:`humanize` removes those in
-    :func:`drop_quiet_debris` *before* the legato pass, so ``quiet_velocity`` is left
-    at ``None`` there and the pass only stretches.  The parameter stays for callers
-    that want the one-stop behaviour.
+    grace note or a pick attack whose tail the model clipped: it is stretched to
+    the unit.  A quiet one is debris in a gap of the arrangement, and stretching it
+    would invent a note the owner then deletes by hand — :func:`humanize` removes
+    those in :func:`drop_quiet_debris` *before* the legato pass, so ``quiet_velocity``
+    is left at ``None`` there and the pass only stretches.  The parameter stays for
+    callers that want the one-stop behaviour.
 
-    The stretched tail never runs into the next attack of the same pitch, so the
-    rule cannot create an overlap the next stage would have to undo.
+    **A fast passage keeps its length.**  The stretch never reaches the next attack
+    of the *stem* (any pitch, not just the same one): if the player is already on
+    the next note before ``min_duration_s`` has passed, there is no room to hold the
+    short one, and the note is left exactly as played instead of smearing a run the
+    owner deliberately played fast.  The same guard covers the next attack of the
+    same pitch, where an overlap is the one thing the export cannot represent.
+    Attacks within ``chord_window_s`` of the note's own start are the same attack (a
+    strummed chord) and do not cap it.
 
     Returns ``({stem: extended}, {stem: deleted})``.
     """
-    grouped: dict[tuple[str, int], list[NoteEvent]] = {}
+    grouped: dict[str, list[NoteEvent]] = {}
     for note in notes:
         if note.rejected:
             continue
         if stems is not None and note.stem not in stems:
             continue
-        grouped.setdefault((note.stem, note.pitch), []).append(note)
+        grouped.setdefault(note.stem, []).append(note)
 
     extended: dict[str, int] = {}
     deleted: dict[str, int] = {}
-    for (stem, _pitch), group in grouped.items():
-        group.sort(key=lambda item: item.start)
-        for index, note in enumerate(group):
+    for stem, group in grouped.items():
+        ordered = sorted(group, key=lambda item: item.start)
+        starts = [item.start for item in ordered]
+        for note in ordered:
             if note.duration >= min_duration_s - DURATION_EPS_S:
                 continue
             if quiet_velocity is not None and note.velocity < quiet_velocity:
@@ -918,9 +1064,16 @@ def enforce_min_duration(
                 deleted[stem] = deleted.get(stem, 0) + 1
                 continue
             target = note.start + min_duration_s
-            if index + 1 < len(group):
-                target = min(target, group[index + 1].start)
-            note.end = max(target, note.start + 0.001)
+            index = bisect_left(starts, note.start + chord_window_s)
+            if index < len(starts) and starts[index] < target - DURATION_EPS_S:
+                # A fast passage: the next attack of the stem is closer than the
+                # minimum, so there is no room to hold this note — leave it the
+                # length the player gave it instead of smearing the run.
+                continue
+            reach = max(target, note.start + 0.001)
+            if reach <= note.end + DURATION_EPS_S:
+                continue
+            note.end = reach
             extended[stem] = extended.get(stem, 0) + 1
     return extended, deleted
 
@@ -1508,6 +1661,9 @@ class HumanizeStats:
     key_filter: dict[str, Any] = field(default_factory=dict)
     #: what the percussion mode did; see :class:`PercussionQuantizeReport`.
     percussion_quantize: dict[str, Any] = field(default_factory=dict)
+    #: the profile of the hands and the milliseconds it produced; see
+    #: :func:`_play_speed_block`.
+    play_speed: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -1515,6 +1671,7 @@ class HumanizeStats:
         return {
             "milestone": "M5.5",
             "profile": "amateur+",
+            "play_speed": self.play_speed,
             "bpm": round(self.bpm, 3),
             "thresholds": self.thresholds,
             "reference_stem": self.reference_stem,
@@ -1532,13 +1689,31 @@ class HumanizeStats:
         Both are computed over the **melodic** stems: a hi-hat is 40 ms long by
         nature and a drum pattern has no "notes to hold", so judging percussion by
         a sixteenth-note floor would always fail.  Their numbers stay in ``stems``.
+
+        "Short" is counted twice, because the two numbers answer different questions.
+        ``short_notes_share`` is the raw share below the run's short-note line (the
+        sixteenth, or a ``fast`` profile's own minimum) — the number the owner reads
+        as "нот короче 1/16".  ``short_notes_without_room_share`` is the share of
+        notes that are short although the stem left a whole minimum of room: that is
+        the only short note the stage failed to fix, because a note whose next attack
+        is closer than the minimum is a fast passage and is kept on purpose.  The
+        gate uses the second number; the raw sixteenth share of the song is reported
+        as ``short_notes_share_of_sixteenth`` so profiles and tracks can be compared
+        by one yardstick.
         """
         torn = float(self.totals.get("torn_share_after", 0.0))
-        short = float(self.totals.get("short_share_after", 0.0))
+        short = float(self.totals.get("short_without_room_share", 0.0))
         return {
             "torn_pairs_share": round(torn, 4),
             "torn_pairs_limit": 0.05,
-            "short_notes_share": round(short, 4),
+            "short_notes_share": round(float(self.totals.get("short_share_after", 0.0)), 4),
+            "short_notes_threshold_ms": self.totals.get("short_threshold_ms"),
+            "short_notes_share_of_sixteenth": round(
+                float(self.totals.get("short_share_of_sixteenth", 0.0)), 4
+            ),
+            "short_notes_without_room": self.totals.get("short_without_room", 0),
+            "short_notes_without_room_share": round(short, 4),
+            "short_notes_judged_by": "short_notes_without_room_share",
             "short_notes_limit": 0.10,
             "passed": torn < 0.05 and short < 0.10,
         }
@@ -1547,7 +1722,8 @@ class HumanizeStats:
         """One Russian line for the CLI."""
         totals = self.totals
         return (
-            f"нормализация (любитель+): склеено {totals.get('merged', 0)} "
+            f"нормализация (любитель+{self._play_speed_suffix()}): склеено "
+            f"{totals.get('merged', 0)} "
             f"(velocity {totals.get('merged_velocity', 0)}, "
             f"зазор {totals.get('merged_gap', 0)}, "
             f"моторика {totals.get('merged_motor', 0)}), "
@@ -1556,12 +1732,24 @@ class HumanizeStats:
             f"удалено {totals.get('deleted', 0)}, к сетке {totals.get('quantized', 0)}; "
             f"рваных пар {totals.get('torn_share_before', 0.0) * 100.0:.1f}% → "
             f"{totals.get('torn_share_after', 0.0) * 100.0:.1f}%, "
-            f"короче 1/16 {totals.get('short_share_before', 0.0) * 100.0:.1f}% → "
-            f"{totals.get('short_share_after', 0.0) * 100.0:.1f}%; "
+            f"короче нормы {totals.get('short_share_before', 0.0) * 100.0:.1f}% → "
+            f"{totals.get('short_share_after', 0.0) * 100.0:.1f}% "
+            f"(короче 1/16 — {totals.get('short_share_of_sixteenth', 0.0) * 100.0:.1f}%); "
             f"нот {totals.get('notes_before', 0)} → {totals.get('notes_after', 0)}"
             + self._key_line()
             + self._percussion_line()
         )
+
+    def _play_speed_suffix(self) -> str:
+        """``", профиль slow ×1.25"`` when a profile is set, nothing otherwise."""
+        block = self.play_speed
+        if not block:
+            return ""
+        name = block.get("profile")
+        k = block.get("k")
+        if name is None or k is None:
+            return ""
+        return f", профиль {name} ×{float(k):.2f}"
 
     def _percussion_line(self) -> str:
         """The percussion part of the summary: nothing when there is no kit."""
@@ -1643,10 +1831,15 @@ def humanize(
         beat_period=thresholds.beat_s,
     )
     stats = HumanizeStats(bpm=thresholds.bpm, thresholds=thresholds.as_dict())
+    stats.play_speed = _play_speed_block(thresholds, config)
 
     melodic = sorted({note.stem for note in notes if note.stem not in PERCUSSION_STEMS})
     floor = velocity_floor(notes, config.quiet_percentile, config)
-    before = _stem_snapshot(notes, grid, thresholds.unit_s)
+    # "Short" is the song's sixteenth, unless the profile deliberately allows shorter
+    # notes (``fast``): then its own minimum is the line, and the gate cannot fail the
+    # profile by definition.  A slow profile never loosens it.
+    short_threshold = min(thresholds.unit_s, thresholds.min_duration_s)
+    before = _stem_snapshot(notes, grid, thresholds.unit_s, short_threshold)
 
     # 1. MERGE — velocity first, gap second, a chord decided as a body.
     _emit(
@@ -1713,17 +1906,24 @@ def humanize(
         )
 
     # 4. DEBRIS — a short and quiet blip is not a note to carry; delete it before
-    #    the legato pass would hold it until the next real attack.
+    #    the legato pass would hold it until the next real attack.  In a dense part
+    #    (>8 attacks/s) it must also be buried in a louder note within ±30 ms, so a
+    #    quiet note of a real run survives.
     _emit(
         progress,
         f"нормализация: MIN_DUR {thresholds.min_duration_s * 1000.0:.0f} мс, "
-        f"тише velocity {floor:.0f} — удаление",
+        f"тише velocity {floor:.0f} — удаление "
+        f"(плотнее {config.dense_attack_rate:.0f} атак/с — только забитые "
+        f"в ±{config.dense_neighbour_window_s * 1000.0:.0f} мс)",
     )
     deleted = drop_quiet_debris(
         notes,
         min_duration_s=thresholds.min_duration_s,
         quiet_velocity=floor,
         stems=melodic,
+        dense_rate=config.dense_attack_rate,
+        neighbour_window_s=config.dense_neighbour_window_s,
+        density_window_s=config.dense_window_s,
     )
 
     # 5. LEGATO — carry a clipped tail to the next attack of its stem.
@@ -1742,11 +1942,14 @@ def humanize(
         stems=melodic,
     )
 
-    # 6. MIN_DUR — what is still short after the merges and the legato is short.
+    # 6. MIN_DUR — what is still short after the merges and the legato is short,
+    #    unless the next attack of the stem is already closer than the minimum: a
+    #    fast run keeps the length the player gave it.
     extended, later_deleted = enforce_min_duration(
         notes,
         min_duration_s=thresholds.min_duration_s,
         stems=melodic,
+        chord_window_s=thresholds.chord_window_s,
     )
     deleted = _add_counts(deleted, later_deleted)
 
@@ -1809,7 +2012,7 @@ def humanize(
         stems=melodic,
     )
 
-    after = _stem_snapshot(notes, grid, thresholds.unit_s)
+    after = _stem_snapshot(notes, grid, thresholds.unit_s, short_threshold)
     stats.key_filter = key_report.as_dict()
     stats.percussion_quantize = percussion_report.as_dict()
     stats.reference_stem = align.reference
@@ -1829,6 +2032,21 @@ def humanize(
         align=align,
     )
     stats.totals = _totals(stats.stems)
+    # What the owner sees as "notes shorter than 1/16": the song's sixteenth, not the
+    # profile's minimum, so that two profiles can be compared by one yardstick.
+    short_unit, total_unit = count_short_notes(
+        [note for note in notes if not note.rejected and note.stem in melodic],
+        thresholds.unit_s,
+    )
+    stats.totals["short_share_of_sixteenth"] = _share(short_unit, total_unit)
+    stats.totals["short_threshold_ms"] = _ms(short_threshold)
+    starved = count_short_without_room(
+        [note for note in notes if not note.rejected and note.stem in melodic],
+        thresholds.min_duration_s,
+        chord_window_s=thresholds.chord_window_s,
+    )
+    stats.totals["short_without_room"] = starved
+    stats.totals["short_without_room_share"] = _share(starved, total_unit)
     _emit(progress, stats.summary_line())
     return stats
 
@@ -1846,23 +2064,68 @@ def write_stats(stats: HumanizeStats, path: Path | str) -> Path:
 # --- internals ------------------------------------------------------------------
 
 
+def _play_speed_block(thresholds: Thresholds, config: HumanizeSettings) -> dict[str, Any]:
+    """The chosen profile, its multiplier and the milliseconds it produced.
+
+    Written into ``humanize.json`` so the owner can see *what* a profile changed
+    without diffing two runs by ear: the four windows it scales, the ``normal``
+    reference next to each of them, and the two physical constants it must leave
+    alone.  ``profile`` is ``custom`` when the value was a raw number.
+    """
+    normal = replace(config, play_speed="normal")
+    scaled = {
+        "merge_gap": thresholds.merge_gap_s,
+        "min_duration": thresholds.min_duration_s,
+        "legato_trigger": thresholds.legato_trigger_s,
+        "legato_tail": thresholds.legato_tail_s,
+    }
+    reference = {
+        "merge_gap": normal.merge_gap_s(thresholds.bpm),
+        "min_duration": normal.min_duration_s(thresholds.bpm),
+        "legato_trigger": normal.legato_trigger_s(thresholds.bpm),
+        "legato_tail": normal.legato_tail_s(thresholds.bpm),
+    }
+    return {
+        "profile": thresholds.play_speed,
+        "k": round(thresholds.play_speed_k, 3),
+        "scaled_ms": {name: _ms(value) for name, value in scaled.items()},
+        "normal_ms": {name: _ms(value) for name, value in reference.items()},
+        "physical_ms": {
+            "min_gap": _ms(thresholds.min_gap_s),
+            "motor_floor": _ms(thresholds.motor_floor_s),
+        },
+    }
+
+
 def _stem_snapshot(
-    notes: Sequence[NoteEvent], grid: Sequence[float], unit_s: float
+    notes: Sequence[NoteEvent],
+    grid: Sequence[float],
+    unit_s: float,
+    short_s: float | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Per-stem note count, close pairs, short notes and grid offset before/after."""
+    """Per-stem note count, close pairs, short notes and grid offset before/after.
+
+    ``short_s`` is the duration a note must reach to stop counting as short — the
+    short-note line of the run (:func:`humanize` passes the sixteenth, or the
+    profile's own minimum when a ``fast`` profile allows shorter notes).  It
+    defaults to the unit, which is what a stage without a profile promises.
+    """
+    short_ref = unit_s if short_s is None else short_s
     grouped: dict[str, list[NoteEvent]] = {}
     for note in notes:
         if not note.rejected:
             grouped.setdefault(note.stem or "track", []).append(note)
     snapshot: dict[str, dict[str, Any]] = {}
     for stem, group in grouped.items():
-        short, total = count_short_notes(group, unit_s)
+        short, total = count_short_notes(group, short_ref)
         snapshot[stem] = {
             "notes": len(group),
             "pairs": count_close_pairs(group),
             "short": short,
             "total": total,
             "offset_s": median_offset(group, grid),
+            "density": attack_density(group),
+            "short_ref": short_ref,
         }
     return snapshot
 
@@ -1881,7 +2144,15 @@ def _stem_rows(
     align: AlignReport,
 ) -> dict[str, dict[str, Any]]:
     """Join the snapshots and the per-stem counters into one block per stem."""
-    empty = {"notes": 0, "pairs": 0, "short": 0, "total": 0, "offset_s": None}
+    empty = {
+        "notes": 0,
+        "pairs": 0,
+        "short": 0,
+        "total": 0,
+        "offset_s": None,
+        "density": 0.0,
+        "short_ref": 0.0,
+    }
     rows: dict[str, dict[str, Any]] = {}
     for stem in sorted(set(before) | set(after)):
         old = before.get(stem, empty)
@@ -1911,6 +2182,10 @@ def _stem_rows(
             "pairs_after": int(new["pairs"]),
             "short_before": int(old["short"]),
             "short_after": int(new["short"]),
+            "attack_rate_before": round(float(old["density"]), 2),
+            "attack_rate_after": round(float(new["density"]), 2),
+            #: what "short" meant for this row: the effective min_duration of the run.
+            "short_ref_ms": _ms(new["short_ref"]),
             "torn_share_before": _share(int(old["pairs"]), int(old["total"])),
             "torn_share_after": _share(int(new["pairs"]), int(new["total"])),
             "short_share_before": _share(int(old["short"]), int(old["total"])),
@@ -1928,7 +2203,10 @@ def _totals(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
     The two acceptance shares are aggregated over the **melodic** rows only: the
     owner's criterion is about notes that are held and repeated, and a drum hit is
-    neither.  Percussion keeps its own numbers in ``stems``.
+    neither.  Percussion keeps its own numbers in ``stems``.  ``short_share_*`` is
+    measured against the short-note line of the run (the sixteenth, or the profile's
+    minimum when it is shorter); the sixteenth share of the song is added by
+    :func:`humanize` as ``short_share_of_sixteenth``.
     """
 
     def total(key: str) -> int:

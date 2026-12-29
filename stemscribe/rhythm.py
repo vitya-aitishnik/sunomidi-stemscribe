@@ -13,9 +13,16 @@ Two models do the work:
   correlate ourselves over the 12 transpositions — librosa ships a chroma
   extractor but no key detector, and madmom's is NC-licensed.
 
-Tempo is the median inter-beat interval, the metre is the median number of
-beats between downbeats, and the key confidence is the Pearson correlation of
-the best profile (0..1).
+Tempo is reported twice.  ``bpm`` is the median inter-beat interval: it is the
+number a musician recognises and the one a single skipped beat cannot move.
+``bpm_mean`` is ``(last beat - first beat) / (beats - 1)``: the median of a grid
+quantised to milliseconds lands on a neighbouring value (88.24 against 89.07 on
+the reference song), and a grid built from it falls behind the real beats by
+1.5 s at the end of a three-minute track.  The mean is the tempo a DAW needs
+for a constant-tempo edit; the export still prefers its per-bar tempo map.
+
+The metre is the median number of beats between downbeats, and the key
+confidence is the Pearson correlation of the best profile (0..1).
 
 Nothing heavy is imported at module level: ``librosa`` and ``beat_this`` are
 imported inside the functions that call them, so ``stemscribe --help`` and the
@@ -100,11 +107,14 @@ class KeyEstimate:
 class RhythmResult:
     """What the analysis stage measured on the mix.
 
-    ``bpm`` is the median inter-beat tempo, ``meter`` the number of beats in a
-    bar (3, 4 or 6 for real music), ``downbeats`` a subset of ``beats``.
-    ``key_confidence`` is the Pearson correlation of the winning Krumhansl
-    profile with the chroma, clamped to ``0..1``; ``meter_confidence`` is the
-    share of downbeat intervals that agree with ``meter``.
+    ``bpm`` is the median inter-beat tempo, ``bpm_mean`` the mean one (see the
+    module docstring: the two disagree by a few hundredths of a BPM, which is
+    enough to lose a second and a half over a three-minute song), ``meter`` the
+    number of beats in a bar (3, 4 or 6 for real music), ``downbeats`` a subset
+    of ``beats``.  ``key_confidence`` is the Pearson correlation of the winning
+    Krumhansl profile with the chroma, clamped to ``0..1``;
+    ``meter_confidence`` is the share of downbeat intervals that agree with
+    ``meter``.
     """
 
     bpm: float = 0.0
@@ -116,11 +126,18 @@ class RhythmResult:
     key_confidence: float = 0.0
     duration: float = 0.0
     meter_confidence: float = 0.0
+    #: mean inter-beat tempo, full precision; ``0.0`` when it cannot be measured
+    bpm_mean: float = 0.0
 
     @property
     def beat_period(self) -> float:
         """Seconds per beat, derived from ``bpm`` (``0.0`` when unknown)."""
         return 60.0 / self.bpm if self.bpm > 0 else 0.0
+
+    @property
+    def beat_period_mean(self) -> float:
+        """Seconds per beat, derived from ``bpm_mean`` (``0.0`` when unknown)."""
+        return 60.0 / self.bpm_mean if self.bpm_mean > 0 else 0.0
 
     @property
     def time_signature(self) -> tuple[int, int]:
@@ -149,11 +166,18 @@ class AnalysisResult:
     duration: float = 0.0
     #: ``meta.json`` written by the analysis stage, if any.
     meta_path: Path | None = None
+    #: mean inter-beat tempo (``bpm`` keeps the median); ``0.0`` when unknown.
+    bpm_mean: float = 0.0
 
     @property
     def beat_period(self) -> float:
         """Seconds per beat, derived from ``bpm`` (``0.0`` when unknown)."""
         return 60.0 / self.bpm if self.bpm > 0 else 0.0
+
+    @property
+    def beat_period_mean(self) -> float:
+        """Seconds per beat, derived from ``bpm_mean`` (``0.0`` when unknown)."""
+        return 60.0 / self.bpm_mean if self.bpm_mean > 0 else 0.0
 
     @classmethod
     def from_rhythm(cls, result: RhythmResult, *, meta_path: Path | None = None) -> AnalysisResult:
@@ -171,6 +195,7 @@ class AnalysisResult:
             modulations=(),
             duration=result.duration,
             meta_path=meta_path,
+            bpm_mean=result.bpm_mean,
         )
 
 
@@ -239,6 +264,7 @@ def analyze(
     )
     beats, downbeats = _track_beats(song, resolved)
     bpm = _bpm_from_beats(beats)
+    bpm_mean = _bpm_mean_from_beats(beats)
     meter, meter_confidence = _estimate_meter(beats, downbeats)
 
     _emit(progress, "анализ: тональность (chroma_cens + профили Крумхансля)")
@@ -254,6 +280,7 @@ def analyze(
         key_confidence=key_confidence,
         duration=duration,
         meter_confidence=meter_confidence,
+        bpm_mean=bpm_mean,
     )
 
     meta_path = settings.meta_path(song)
@@ -333,9 +360,11 @@ def analysis_payload(
         },
         "tempo": {
             "bpm": result.bpm,
+            "bpm_mean": round(result.bpm_mean, 3),
             "meter": result.meter,
             "time_signature": [numerator, denominator],
             "beat_period": round(result.beat_period, 4),
+            "beat_period_mean": round(result.beat_period_mean, 6),
             "meter_confidence": round(result.meter_confidence, 4),
             "beats": [round(time_s, 4) for time_s in result.beats],
             "downbeats": [round(time_s, 4) for time_s in result.downbeats],
@@ -498,6 +527,25 @@ def _bpm_from_beats(beats: list[float]) -> float:
         )
     period = statistics.median(intervals)
     return round(60.0 / period, 2)
+
+
+def _bpm_mean_from_beats(beats: list[float]) -> float:
+    """Mean inter-beat tempo: ``60 / ((last - first) / (beats - 1))``.
+
+    The median above is robust against a single missed beat but is biased when
+    the tracker's grid is quantised: on the reference song its intervals are
+    0.66/0.68 s and the median lands on 0.68 (88.24 BPM) while the song really
+    runs at 89.07.  The mean spans the whole grid instead of picking one
+    interval, so it carries no such bias — that is why the DAW export builds
+    its tempo map on it.  Reported at full precision on purpose: rounding to
+    0.01 BPM already costs milliseconds per minute.
+    """
+    if len(beats) < 2:
+        return 0.0
+    span = beats[-1] - beats[0]
+    if span <= 0.0:
+        return 0.0
+    return 60.0 * (len(beats) - 1) / span
 
 
 def _estimate_meter(beats: list[float], downbeats: list[float]) -> tuple[int, float]:

@@ -7,6 +7,11 @@ Ableton or FL with one track per stem, GM programs on the right channels, the
 tempo and the metre of the song baked in, and the note velocities exactly as M5
 left them.
 
+The tempo is written as a **map**, not as one number: every bar gets a
+``set_tempo`` event at its downbeat, so the bar lines of the DAW stay on the
+beats the analysis found (:func:`tempo_map` explains why a single tempo cannot
+do that).  ``meta.json`` records the map next to the tempo it was built from.
+
 Layout of the multitrack file:
 
 * ``bass`` on channel 1 (wire channel 0) with program 33 — GM "Electric Bass
@@ -83,6 +88,22 @@ MIN_NOTE_S: Final[float] = 0.01
 DEFAULT_BPM: Final[float] = 120.0
 DEFAULT_TIME_SIGNATURE: Final[tuple[int, int]] = (4, 4)
 
+#: A bar whose beat intervals differ by more than this factor is not evenly
+#: played: one tempo for the whole bar would then put the inner beats far from
+#: where they were played (a dropped beat, a fermata), so it gets one event per
+#: beat instead.
+EVEN_BAR_RATIO: Final[float] = 1.25
+
+#: Shortest span that can carry a tempo event, in seconds; anything shorter is
+#: a doubled beat and would produce a meaningless tempo.
+MIN_TEMPO_SPAN_S: Final[float] = 0.05
+
+#: Two tempi closer than this are the same tempo: no second event is written.
+TEMPO_EPSILON_BPM: Final[float] = 1e-3
+
+#: Tolerance for "this time is inside that bar", in seconds.
+TIME_EPSILON_S: Final[float] = 1e-6
+
 #: Name of the sidecar and of the folder holding the per-stem MIDI files.
 META_NAME: Final[str] = "meta.json"
 MIDI_DIR_NAME: Final[str] = "midi"
@@ -142,11 +163,58 @@ class ExportResult:
     time_signature: tuple[int, int] = DEFAULT_TIME_SIGNATURE
     #: bytes of the multitrack file.
     size: int = 0
+    #: how many ``set_tempo`` events the map wrote (1 when it fell back).
+    tempo_events: int = 0
+    #: anything the export wants the user to know, e.g. a missing tempo map.
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def total_notes(self) -> int:
         """Notes over every track of the multitrack file."""
         return sum(self.note_counts.values())
+
+
+@dataclass(slots=True, frozen=True)
+class TempoMark:
+    """One ``set_tempo`` event of the exported map."""
+
+    #: absolute MIDI tick the tempo starts at.
+    tick: int
+    #: song time of that tick, in seconds.
+    time: float
+    #: tempo from this mark to the next one, BPM.
+    bpm: float
+    #: bar this mark starts; 1 is the first bar (the first downbeat).
+    bar: int
+
+    def as_dict(self) -> dict[str, Any]:
+        """Plain dictionary for ``meta.json``."""
+        return {
+            "bar": self.bar,
+            "tick": self.tick,
+            "time": round(self.time, 4),
+            "bpm": round(self.bpm, 3),
+        }
+
+
+@dataclass(slots=True, frozen=True)
+class DriftReport:
+    """How far the exported tempo map drifts away from the analysed beats."""
+
+    #: beats the map was measured against.
+    beats: int = 0
+    #: median absolute drift, milliseconds.
+    median_ms: float = 0.0
+    #: worst absolute drift, milliseconds.
+    max_ms: float = 0.0
+
+    def as_dict(self) -> dict[str, Any]:
+        """Plain dictionary, for a report or ``meta.json``."""
+        return {
+            "beats": self.beats,
+            "median_ms": round(self.median_ms, 2),
+            "max_ms": round(self.max_ms, 2),
+        }
 
 
 # --- public API ---------------------------------------------------------------
@@ -208,8 +276,10 @@ def export(
 
     payload = _load_meta(project, analysis)
     bpm = _payload_bpm(payload)
+    bpm_mean = _payload_bpm_mean(payload)
     time_signature = _payload_time_signature(payload)
     downbeats = _payload_downbeats(payload)
+    beats = _payload_beats(payload)
 
     target = (
         Path(out_path).expanduser()
@@ -230,7 +300,15 @@ def export(
     if notes is not None and per_stem:
         _write_stem_files(project, grouped, bpm)
 
-    midi, tracks, marker_ticks = _build_midi(grouped, order, bpm, time_signature, downbeats)
+    midi, tracks, marker_ticks, marks, warnings = _build_midi(
+        grouped,
+        order,
+        bpm,
+        time_signature,
+        downbeats,
+        beats=beats,
+        bpm_mean=bpm_mean,
+    )
     target.parent.mkdir(parents=True, exist_ok=True)
     midi.write(str(target))
     marker_count = _add_bar_markers(target, marker_ticks) if markers else 0
@@ -252,6 +330,14 @@ def export(
         },
         "per_stem": [_relative(path, project) for path in midi_files[:-1]],
         "markers": marker_count,
+        "tempo_map": {
+            "source": "bars" if marks else "mean",
+            "events": len(marks),
+            "start_tick": marks[0].tick if marks else 0,
+            "start_time": round(marks[0].time, 4) if marks else 0.0,
+            "marks": [mark.as_dict() for mark in marks],
+        },
+        "warnings": list(warnings),
     }
     meta_path = write_meta(project / META_NAME, payload)
 
@@ -267,7 +353,163 @@ def export(
         bpm=bpm,
         time_signature=time_signature,
         size=target.stat().st_size,
+        tempo_events=len(marks) or 1,
+        warnings=warnings,
     )
+
+
+def tempo_map(
+    downbeats: Sequence[float],
+    *,
+    beats: Sequence[float] = (),
+    meter: int = DEFAULT_TIME_SIGNATURE[0],
+    denominator: int = DEFAULT_TIME_SIGNATURE[1],
+    resolution: int = MIDI_TICKS_PER_BEAT,
+) -> list[TempoMark]:
+    """One ``set_tempo`` per bar, measured on the downbeats (M6).
+
+    A bar runs from one downbeat to the next, so its tempo is
+    ``60 * meter / (next downbeat - this downbeat)``: a 2.68 s bar in 4/4 is
+    89.55 BPM whatever the median of the whole song says.  Writing these events
+    instead of one global tempo is what keeps the bar lines of the DAW on the
+    beats the analysis found — a single tempo accumulates its error all the way
+    to the end of the track (1.5 s over three minutes on the reference song),
+    while every bar of this map re-anchors the grid on its own downbeat.
+
+    Three cases the map has to survive:
+
+    * **A bar with even beats** gets one event, ``60 * meter / span``.
+    * **A bar with uneven beats** — a dropped beat, a fermata, the drummer's
+      ritardando — gets one event per beat, its tempo taken from that single
+      interval.  One tempo for the whole bar would put those beats up to half a
+      second away from where they were played; per-beat events keep every beat
+      one grid beat from its own position and still end on the next downbeat.
+    * **The tail after the last downbeat** has no next downbeat to measure
+      against, so it keeps the previous bar's tempo; if the tracker found beats
+      in the tail, they are used one by one, which is strictly better than
+      guessing.
+
+    The tick of the first mark is the first downbeat, so bar lines fall on the
+    downbeats by construction; an up-beat before it is a partial bar whose
+    length is that tick.
+
+    Parameters
+    ----------
+    downbeats:
+        Downbeat times in seconds, ascending.
+    beats:
+        Beat times in seconds; only used to follow the beats inside a bar.
+    meter:
+        Beats per bar (the numerator of the time signature).
+    denominator:
+        Note value the beat is counted in (the denominator).  Ticks per beat
+        and the tempo are both derived from it, so a 6/8 bar of 2.5 s is three
+        quarter notes of 72 BPM and not six of 144.
+    resolution:
+        MIDI ticks per quarter note.
+
+    Returns
+    -------
+    list[TempoMark]
+        Ascending marks, or an empty list when fewer than two downbeats make a
+        bar — the caller then falls back to a single tempo.
+    """
+    grid = _ascending_times(downbeats)
+    beat_times = _ascending_times(beats)
+    per_bar = max(1, int(meter))
+    unit = 4.0 / max(1, int(denominator))
+    # Quarters in a bar (3.0 for 6/8, 4.0 for 4/4) and ticks in one beat slot.
+    quarters = per_bar * unit
+    slot_ticks = max(1, int(round(resolution * unit)))
+    bars = [
+        (start, grid[index + 1])
+        for index, start in enumerate(grid[:-1])
+        if grid[index + 1] - start >= MIN_TEMPO_SPAN_S
+    ]
+    if not bars:
+        return []
+
+    first_bpm = 60.0 * quarters / (bars[0][1] - bars[0][0])
+    tick = _time_to_tick(bars[0][0], first_bpm, resolution)
+    cursor = bars[0][0]
+    marks: list[TempoMark] = []
+    for number, (start, end) in enumerate(bars, start=1):
+        for bpm, slots in _bar_tempi(start, end, beat_times, per_bar, quarters):
+            marks.append(TempoMark(tick=tick, time=cursor, bpm=bpm, bar=number))
+            cursor += slots * 60.0 / bpm
+            tick += slots * slot_ticks
+
+    tail = [value for value in beat_times if value > cursor + TIME_EPSILON_S]
+    if not tail:
+        # The last bar keeps the previous tempo: there is nothing to measure it
+        # against, and the notes end with the track anyway.
+        marks.append(TempoMark(tick=tick, time=cursor, bpm=marks[-1].bpm, bar=len(bars) + 1))
+        return _merge_same_tempo(marks)
+    for value in tail:
+        span = value - cursor
+        if span < MIN_TEMPO_SPAN_S:
+            continue
+        bpm = 60.0 * unit / span
+        marks.append(TempoMark(tick=tick, time=cursor, bpm=bpm, bar=len(bars) + 1))
+        cursor = value
+        tick += slot_ticks
+    return _merge_same_tempo(marks)
+
+
+def measure_drift(
+    midi_path: Path | str,
+    beats: Sequence[float],
+    *,
+    start: float | None = None,
+) -> DriftReport:
+    """Measure how far the grid of an exported file drifts from ``beats``.
+
+    Reads the ``set_tempo`` events back out of the file, accumulates them into
+    a time axis (exactly what a DAW plays with) and asks where each grid beat
+    lands.  The k-th beat of the grid is ``k`` beats away from ``start``, so the
+    comparison is a relative one: it measures drift, not the offset of the
+    file's tick 0.
+
+    Parameters
+    ----------
+    midi_path:
+        The exported ``.mid``.
+    beats:
+        Beat times in seconds, e.g. ``meta.json`` -> ``tempo.beats``.
+    start:
+        Song time the grid starts on, normally the first downbeat.  Beats before
+        it (an up-beat) are skipped, because the map does not describe them.
+        Defaults to the first beat.
+
+    Returns
+    -------
+    DriftReport
+        Number of beats compared, median and worst absolute drift in ms.
+    """
+    import mido  # noqa: PLC0415 - heavy import, kept out of module scope
+
+    midi = mido.MidiFile(str(midi_path))
+    marks = _file_tempo_marks(midi)
+    origin = float(start) if start is not None else float(beats[0])
+    origin_tick = _tick_at(marks, midi.ticks_per_beat, origin)
+    origin_time = _time_at(marks, midi.ticks_per_beat, origin_tick)
+    grid = [float(value) for value in beats if float(value) >= origin - TIME_EPSILON_S]
+
+    errors = [
+        (_time_at(marks, midi.ticks_per_beat, origin_tick + index * midi.ticks_per_beat)
+         - origin_time - (value - origin)) * 1000.0
+        for index, value in enumerate(grid)
+    ]
+    if not errors:
+        return DriftReport()
+    magnitude = sorted(abs(error) for error in errors)
+    middle = len(magnitude) // 2
+    median = (
+        magnitude[middle]
+        if len(magnitude) % 2
+        else 0.5 * (magnitude[middle - 1] + magnitude[middle])
+    )
+    return DriftReport(beats=len(errors), median_ms=median, max_ms=magnitude[-1])
 
 
 def ordered_stems(names: Iterable[str]) -> list[str]:
@@ -433,6 +675,129 @@ def _stem_files(project: Path, target: Path) -> list[Path]:
     return [path for path in sorted(midi_dir.glob("*.mid")) if path.resolve() != resolved]
 
 
+# --- tempo map ----------------------------------------------------------------
+
+
+def _ascending_times(values: Iterable[float] | Sequence[float]) -> list[float]:
+    """Ascending, de-duplicated, non-negative times in seconds."""
+    return sorted({round(float(value), 6) for value in values if float(value) >= 0.0})
+
+
+def _time_to_tick(seconds: float, bpm: float, resolution: int) -> int:
+    """Tick of ``seconds`` when the tempo is ``bpm`` from tick 0."""
+    return int(round(seconds * bpm * resolution / 60.0))
+
+
+def _bar_tempi(
+    start: float, end: float, beats: Sequence[float], meter: int, quarters: float
+) -> list[tuple[float, int]]:
+    """Tempo segments of one bar as ``[(bpm, beats_in_segment), ...]``.
+
+    The segments of a bar always add up to ``meter`` beats, so the next bar
+    starts exactly ``meter`` beats later and its downbeat stays on the bar line.
+    """
+    inner = [value for value in beats if start + TIME_EPSILON_S < value < end - TIME_EPSILON_S]
+    edges = [start, *inner, end]
+    intervals = [
+        later - earlier
+        for earlier, later in zip(edges, edges[1:])
+        if later - earlier >= MIN_TEMPO_SPAN_S
+    ]
+    bar_bpm = 60.0 * quarters / (end - start)
+    if len(intervals) != meter:
+        # The bar does not hold one beat per grid slot (a merged or an extra
+        # beat): only the bar tempo keeps the bar lines together.
+        return [(bar_bpm, meter)]
+    if max(intervals) <= EVEN_BAR_RATIO * min(intervals):
+        return [(bar_bpm, meter)]
+    per_slot = quarters / meter
+    return [(60.0 * per_slot / interval, 1) for interval in intervals]
+
+
+def _merge_same_tempo(marks: list[TempoMark]) -> list[TempoMark]:
+    """Drop marks that repeat the previous tempo or sit on the same tick."""
+    merged: list[TempoMark] = []
+    for mark in marks:
+        if not merged:
+            merged.append(mark)
+            continue
+        if mark.tick <= merged[-1].tick:
+            continue
+        if abs(mark.bpm - merged[-1].bpm) <= TEMPO_EPSILON_BPM:
+            continue
+        merged.append(mark)
+    return merged
+
+
+def _install_tempo_map(
+    midi: Any,
+    marks: Sequence[TempoMark],
+    *,
+    horizon_s: float,
+    resolution: int = MIDI_TICKS_PER_BEAT,
+) -> None:
+    """Put ``marks`` into a fresh ``PrettyMIDI`` before it is written.
+
+    ``pretty_midi`` has no public setter for a tempo map: it keeps the map as
+    ``_tick_scales`` (``(tick, seconds per tick)``), writes one ``set_tempo`` per
+    entry, and converts note seconds to ticks through the same list.  Both
+    halves are what this stage needs, so the list is installed here and the
+    tick-to-time table is rebuilt to cover ``horizon_s`` — without that second
+    step the conversion would use the last segment for every note.
+    """
+    scales = [(0, 60.0 / (marks[0].bpm * resolution))]
+    for mark in marks[1:]:
+        if mark.tick <= scales[-1][0]:
+            continue
+        scale = 60.0 / (mark.bpm * resolution)
+        if scale == scales[-1][1]:
+            continue
+        scales.append((int(mark.tick), scale))
+    midi._tick_scales = scales  # noqa: SLF001 - the only way pretty_midi exposes it
+    fastest = min(scale for _, scale in scales)
+    midi._update_tick_to_time(int(horizon_s / fastest) + resolution)  # noqa: SLF001
+
+
+def _file_tempo_marks(midi: Any) -> list[tuple[int, int]]:
+    """``(tick, microseconds per quarter)`` read back out of a MIDI file."""
+    marks: list[tuple[int, int]] = []
+    for track in midi.tracks:
+        tick = 0
+        for message in track:
+            tick += message.time
+            if message.type == "set_tempo":
+                marks.append((int(tick), int(message.tempo)))
+    marks.sort()
+    if not marks or marks[0][0] != 0:
+        marks.insert(0, (0, 500_000))  # MIDI default, 120 BPM
+    return marks
+
+
+def _time_at(marks: Sequence[tuple[int, int]], resolution: int, tick: int) -> float:
+    """Seconds at ``tick``, accumulated segment by segment from the map."""
+    seconds = 0.0
+    for index, (start, tempo) in enumerate(marks):
+        if index + 1 == len(marks) or tick <= marks[index + 1][0]:
+            return seconds + (tick - start) * tempo / (1e6 * resolution)
+        end = marks[index + 1][0]
+        seconds += (end - start) * tempo / (1e6 * resolution)
+    return seconds
+
+
+def _tick_at(marks: Sequence[tuple[int, int]], resolution: int, seconds: float) -> int:
+    """Inverse of :func:`_time_at`: the tick at ``seconds``."""
+    elapsed = 0.0
+    for index, (start, tempo) in enumerate(marks):
+        if index + 1 == len(marks):
+            return int(round(start + (seconds - elapsed) * 1e6 * resolution / tempo))
+        end = marks[index + 1][0]
+        span = (end - start) * tempo / (1e6 * resolution)
+        if seconds <= elapsed + span:
+            return int(round(start + (seconds - elapsed) * 1e6 * resolution / tempo))
+        elapsed += span
+    return marks[-1][0]
+
+
 # --- MIDI ---------------------------------------------------------------------
 
 
@@ -442,20 +807,38 @@ def _build_midi(
     bpm: float,
     time_signature: tuple[int, int],
     downbeats: Sequence[float],
-) -> tuple[Any, list[TrackInfo], list[tuple[int, str]]]:
-    """Build the multitrack file: tempo, metre, one named track per stem.
+    *,
+    beats: Sequence[float] = (),
+    bpm_mean: float | None = None,
+) -> tuple[Any, list[TrackInfo], list[tuple[int, str]], list[TempoMark], list[str]]:
+    """Build the multitrack file: tempo map, metre, one named track per stem.
 
-    Returns the ``pretty_midi.PrettyMIDI`` object, the per-track numbers and the
-    bar marker ticks (empty when the song has no downbeats).
+    Returns the ``pretty_midi.PrettyMIDI`` object, the per-track numbers, the
+    bar marker ticks (empty when the song has no downbeats), the tempo marks
+    that went in and any warning the export wants to report.
     """
     pretty_midi = _pretty_midi()
     melodic = [name for name in order if name not in PERCUSSION_STEMS]
     channels = free_channels(len(melodic))
     numerator, denominator = time_signature
 
+    marks = tempo_map(
+        downbeats, beats=beats, meter=int(numerator), denominator=int(denominator)
+    )
+    warnings: list[str] = []
+    fallback = bpm_mean if bpm_mean is not None and bpm_mean > 0 else bpm
+    if marks:
+        initial_tempo = marks[0].bpm
+    else:
+        initial_tempo = fallback if fallback > 0 else DEFAULT_BPM
+        warnings.append(
+            "карта темпа не построена (нет downbeats): записан один темп "
+            f"{initial_tempo:.3f} BPM — к концу трека сетка уйдёт от долей"
+        )
+
     midi = pretty_midi.PrettyMIDI(
         resolution=MIDI_TICKS_PER_BEAT,
-        initial_tempo=bpm if bpm > 0 else DEFAULT_BPM,
+        initial_tempo=initial_tempo,
     )
     midi.time_signature_changes.append(
         pretty_midi.TimeSignature(int(numerator), int(denominator), 0.0)
@@ -486,11 +869,16 @@ def _build_midi(
         wire = DRUM_CHANNEL if is_drum else channel_of[name]
         tracks.append(_track_info(name, wire, program, is_drum, group))
 
+    if marks:
+        ends = [float(note.end) for group in grouped.values() for note in group]
+        horizon = max([*ends, marks[-1].time, float(downbeats[-1])])
+        _install_tempo_map(midi, marks, horizon_s=horizon)
+
     marker_ticks = [
         (int(midi.time_to_tick(float(time_s))), str(bar))
         for bar, time_s in enumerate(downbeats, start=1)
     ]
-    return midi, tracks, marker_ticks
+    return midi, tracks, marker_ticks, marks, warnings
 
 
 def _track_info(
@@ -610,6 +998,7 @@ def _base_payload(analysis: AnalysisResult, *, song: Path) -> dict[str, Any]:
     numerator, denominator = analysis.time_signature
     result = RhythmResult(
         bpm=analysis.bpm,
+        bpm_mean=analysis.bpm_mean,
         meter=numerator,
         downbeats=list(analysis.downbeats),
         beats=list(analysis.beats),
@@ -639,6 +1028,23 @@ def _payload_bpm(payload: Mapping[str, Any]) -> float:
     except (KeyError, TypeError, ValueError):
         return DEFAULT_BPM
     return bpm if bpm > 0 else DEFAULT_BPM
+
+
+def _payload_bpm_mean(payload: Mapping[str, Any]) -> float | None:
+    """Mean tempo from a meta payload; ``None`` when the sidecar predates it."""
+    try:
+        value = float(payload["tempo"]["bpm_mean"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _payload_beats(payload: Mapping[str, Any]) -> list[float]:
+    """Beat times from a meta payload; empty when the analysis found none."""
+    try:
+        return [float(value) for value in payload["tempo"]["beats"]]
+    except (KeyError, TypeError, ValueError):
+        return []
 
 
 def _payload_time_signature(payload: Mapping[str, Any]) -> tuple[int, int]:
@@ -689,13 +1095,17 @@ __all__ = [
     "APP_NAME",
     "APP_VERSION",
     "DRUM_CHANNEL",
+    "DriftReport",
     "ExportResult",
     "GM_PROGRAMS",
+    "TempoMark",
     "TrackInfo",
     "dumps_meta",
     "export",
     "free_channels",
+    "measure_drift",
     "meta_payload",
     "ordered_stems",
+    "tempo_map",
     "write_meta",
 ]

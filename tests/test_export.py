@@ -15,6 +15,7 @@ and never invents a second schema.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,9 @@ from stemscribe.export import (
     GM_PROGRAMS,
     export,
     free_channels,
+    measure_drift,
     ordered_stems,
+    tempo_map,
 )
 from stemscribe.melodic import write_melodic_midi
 from stemscribe.pipeline import Pipeline
@@ -83,19 +86,27 @@ def make_project(
     tmp_path: Path,
     *,
     bpm: float = BPM,
+    bpm_mean: float | None = None,
     meter: int = 4,
     beats: int = 16,
     downbeats: int = 4,
+    grid: Sequence[float] | None = None,
+    downbeat_times: Sequence[float] | None = None,
 ) -> Path:
     """A song folder with the ``meta.json`` the analysis stage would have written."""
     project = tmp_path / "song"
     project.mkdir(parents=True, exist_ok=True)
-    grid = [round(0.34 + index * BEAT, 6) for index in range(beats)]
+    if grid is None:
+        grid = [round(0.34 + index * BEAT, 6) for index in range(beats)]
+    if downbeat_times is None:
+        # One downbeat per bar: the metre decides how far apart they are.
+        downbeat_times = grid[::meter][:downbeats] if downbeats else []
     result = RhythmResult(
         bpm=bpm,
+        bpm_mean=bpm if bpm_mean is None else bpm_mean,
         meter=meter,
-        beats=grid,
-        downbeats=grid[::4][:downbeats],
+        beats=list(grid),
+        downbeats=list(downbeat_times),
         key_root="C",
         key_mode="major",
         key_confidence=0.86,
@@ -190,15 +201,119 @@ def test_export_builds_one_track_per_stem(tmp_path: Path) -> None:
 
 def test_export_writes_tempo_and_time_signature(tmp_path: Path) -> None:
     """Tempo and metre come from the analysis, not from a 120 BPM default."""
-    project = make_project(tmp_path, bpm=BPM, meter=3)
+    # Ten beats are three bars of three plus their last downbeat: no up-beat
+    # tail, so a steady tempo really is one event.
+    project = make_project(tmp_path, bpm=BPM, meter=3, beats=10)
     result = export(project, notes=[note(40, 0.2, 0.8)])
 
     midi = _pretty_midi().PrettyMIDI(str(result.midi_path))
     tempi = midi.get_tempo_changes()[1]
+    # A grid that runs at one tempo is one event: repeated bars are merged.
     assert len(tempi) == 1 and tempi[0] == pytest.approx(BPM, abs=0.01)
     assert [(ts.numerator, ts.denominator) for ts in midi.time_signature_changes] == [(3, 4)]
     assert result.time_signature == (3, 4)
+    assert result.tempo_events == 1
     assert midi.resolution == 480  # MIDI_TICKS_PER_BEAT, so bar markers land exactly
+
+
+# --- the tempo map -------------------------------------------------------------
+
+
+def test_tempo_map_puts_one_mark_on_every_bar() -> None:
+    """A 2.8 s bar in 4/4 is 85.71 BPM, whatever the median of the song is."""
+    downbeats = [0.5, 3.3, 6.0]
+    beats = [0.5 + index * 0.7 for index in range(8)]
+
+    marks = tempo_map(downbeats, beats=beats, meter=4)
+
+    assert [round(mark.bpm, 2) for mark in marks] == [85.71, 88.89]
+    assert [mark.bar for mark in marks] == [1, 2]
+    # Bar two starts exactly four beats of ticks after bar one: that is what
+    # keeps the bar lines of the DAW on the downbeats.
+    assert marks[1].tick - marks[0].tick == 4 * 480
+    assert marks[1].time - marks[0].time == pytest.approx(4 * 60.0 / marks[0].bpm)
+
+
+def test_tempo_map_splits_a_bar_whose_beats_are_uneven() -> None:
+    """A dropped beat inside a bar gets its own event, not a half-second error."""
+    downbeats = [0.0, 3.32]
+    beats = [0.0, 0.66, 1.38, 2.04, 3.32]  # the last interval is 1.28 s, the rest 0.7
+
+    marks = tempo_map(downbeats, beats=beats, meter=4)
+
+    assert [mark.tick for mark in marks] == [0, 480, 960, 1440]
+    assert [round(mark.bpm, 1) for mark in marks] == [90.9, 83.3, 90.9, 46.9]
+
+
+def test_tempo_map_needs_two_downbeats() -> None:
+    """One downbeat is not a bar: the caller has to fall back to one tempo."""
+    assert tempo_map([], beats=[0.0, 0.7], meter=4) == []
+    assert tempo_map([1.0], beats=[1.0, 1.7], meter=4) == []
+
+
+def test_export_without_downbeats_writes_one_tempo_from_the_mean(
+    tmp_path: Path,
+) -> None:
+    """No downbeats: one set_tempo on the mean tempo, and the file says so."""
+    project = make_project(tmp_path, bpm=BPM, bpm_mean=89.07, downbeats=0)
+
+    result = export(project, notes=[note(40, 0.2, 0.8)])
+
+    tempi = _pretty_midi().PrettyMIDI(str(result.midi_path)).get_tempo_changes()[1]
+    assert len(tempi) == 1 and tempi[0] == pytest.approx(89.07, abs=0.01)
+    assert result.tempo_events == 1
+    assert result.warnings and "карта темпа" in result.warnings[0]
+    payload = json.loads((project / "meta.json").read_text(encoding="utf-8"))
+    assert payload["export"]["tempo_map"]["source"] == "mean"
+    assert payload["export"]["warnings"] == result.warnings
+
+
+def test_export_tempo_map_holds_the_grid_on_the_beats(tmp_path: Path) -> None:
+    """A tempo change mid-song stays inside the tolerance instead of smearing."""
+    beats: list[float] = []
+    moment = 0.0
+    for index in range(64):
+        beats.append(round(moment, 6))
+        moment += 60.0 / (BPM if index < 32 else 96.0)
+    downbeats = beats[::4]
+    project = make_project(tmp_path, grid=beats, downbeat_times=downbeats, bpm=BPM)
+
+    result = export(project, notes=[note(40, 0.2, 0.8)])
+
+    payload = json.loads((project / "meta.json").read_text(encoding="utf-8"))
+    report = measure_drift(
+        result.midi_path, payload["tempo"]["beats"], start=downbeats[0]
+    )
+    assert result.tempo_events >= 2  # both tempi made it into the file
+    assert report.beats == len(beats)
+    assert report.median_ms < 10.0 and report.max_ms < 50.0
+
+
+def test_measure_drift_sees_one_tempo_running_late(tmp_path: Path) -> None:
+    """The acceptance measure itself: a single slower tempo must show up."""
+    path = tmp_path / "slow.mid"
+    _pretty_midi().PrettyMIDI(resolution=480, initial_tempo=88.24).write(str(path))
+    beats = [round(index * 0.6736, 6) for index in range(41)]  # 89.07 BPM
+
+    report = measure_drift(path, beats)
+
+    assert report.beats == 41
+    assert report.median_ms > 100.0 and report.max_ms > 200.0
+
+
+def test_meta_json_records_the_tempo_map(tmp_path: Path) -> None:
+    """The sidecar keeps the map next to the tempo it was built from."""
+    project = make_project(tmp_path)
+    result = export(project, notes=[note(40, 0.2, 0.8)])
+
+    block = json.loads((project / "meta.json").read_text(encoding="utf-8"))["export"][
+        "tempo_map"
+    ]
+    assert block["source"] == "bars"
+    assert block["events"] == result.tempo_events == len(block["marks"])
+    assert block["start_time"] == pytest.approx(0.34)
+    bars = [mark["bar"] for mark in block["marks"]]
+    assert bars[0] == 1 and bars == sorted(bars)  # bar 1 first, never backwards
 
 
 def test_export_keeps_note_durations(tmp_path: Path) -> None:

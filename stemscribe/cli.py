@@ -223,6 +223,16 @@ def build_parser() -> argparse.ArgumentParser:
                      "safe (только короткие тихие ноты вне лада), "
                      "strict (все ноты вне лада)",
             )
+            sub.add_argument(
+                "--play-speed",
+                metavar="{slow,normal,fast|ЧИСЛО}",
+                default=None,
+                help="профиль игры: slow (×1.25 — рукам нужно больше места), "
+                     "normal (×1.0, по умолчанию), fast (×0.8) или число, "
+                     "например 1.15. Множитель применяется к min_duration, "
+                     "legato-триггеру, legato-хвосту и склейке; моторика 125 мс "
+                     "и min_gap — константы тела и не масштабируются",
+            )
     return parser
 
 
@@ -251,6 +261,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         quantize=getattr(args, "quantize", None),
         quantize_percussion=getattr(args, "quantize_percussion", None),
         key_filter=getattr(args, "key_filter", None),
+        play_speed=getattr(args, "play_speed", None),
     )
 
 
