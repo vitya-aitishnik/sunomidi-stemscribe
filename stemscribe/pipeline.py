@@ -25,6 +25,7 @@ from .config import SUPPORTED_EXTENSIONS, Settings
 from .drums import DRUM_MIDI_NAME, drum_counts, write_drum_midi
 from .errors import NotImplementedStep, UsageError
 from .export import ExportResult, export
+from .humanize import HumanizeStats, humanize as humanize_notes_stage, write_stats
 from .melodic import MelodicSummary, summarize, write_melodic_midi, write_melodic_notes_json
 from .rhythm import AnalysisResult, estimate_rhythm
 from .separation import SeparationResult, separate_drums, separate_stems
@@ -61,6 +62,8 @@ class RunReport:
     analysis: AnalysisResult | None = None
     separation: SeparationResult | None = None
     transcription: TranscriptionResult | None = None
+    #: what the notation cleanup (M5.5) did; ``None`` when it did not run.
+    humanize: HumanizeStats | None = None
     exported: ExportResult | None = None
     elapsed_s: float = 0.0
     #: stage -> seconds, filled in as the run progresses.
@@ -462,6 +465,37 @@ class Pipeline:
         )
         return report
 
+    def humanize_notes(
+        self,
+        song: Path,
+        notes: list[NoteEvent],
+        *,
+        analysis: AnalysisResult | None = None,
+        quantize: str | None = None,
+    ) -> HumanizeStats:
+        """Make the note text playable: merge, min length, min gap, align (M5.5).
+
+        Runs between the velocity stage and the export, because the export is the
+        first place where the note text is heard as a whole.  The tempo decides
+        every threshold, so it comes from the analysis when available and from
+        ``meta.json`` otherwise.  ``humanize.json`` is written next to the per-stem
+        files with the counts and the measured offsets.
+        """
+        path = Path(song).expanduser()
+        bpm = analysis.bpm if analysis is not None and analysis.bpm > 0 else self.cached_bpm(path)
+        self._notify("нормализация нотного текста: MERGE, MIN_DUR, MIN_GAP, ALIGN")
+        stats = humanize_notes_stage(
+            notes,
+            bpm=bpm,
+            analysis=analysis,
+            settings=self.settings,
+            quantize=quantize,
+            progress=self._progress,
+        )
+        target = write_stats(stats, self.settings.midi_dir(path) / "humanize.json")
+        self._notify(f"счёт нормализации: {target}")
+        return stats
+
     def export(
         self,
         song: Path,
@@ -544,6 +578,12 @@ class Pipeline:
             )
             if refined is not None:
                 report.transcription.notes = refined
+                report.humanize = stage(
+                    "humanize",
+                    lambda: self.humanize_notes(
+                        path, report.transcription.notes, analysis=report.analysis
+                    ),
+                )
 
         if report.analysis is not None and report.transcription is not None:
             report.exported = stage(

@@ -25,6 +25,7 @@ from .config import (
     APP_NAME,
     APP_VERSION,
     DEVICES,
+    QUANTIZE_MODES,
     SEPARATION_MODELS,
     SUPPORTED_EXTENSIONS,
     Settings,
@@ -110,7 +111,8 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     "run": (
         "полный пайплайн: анализ, стемы, MIDI, meta.json",
         "Весь пайплайн одной командой: анализ микса, разделение, транскрипция, "
-        "разрешение конфликтов, velocity, экспорт.",
+        "разрешение конфликтов, velocity, нормализация нотного текста (склейка "
+        "фрагментов, минимальная длительность, выравнивание стемов) и экспорт.",
     ),
 }
 
@@ -195,6 +197,13 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="маркер на первую долю каждого такта в multitrack .mid",
             )
+            sub.add_argument(
+                "--quantize",
+                choices=QUANTIZE_MODES,
+                default=None,
+                help="привязка атак к сетке: off, 1/16 или 1/8 "
+                     "(по умолчанию off; сдвиг не больше 30%% шага)",
+            )
     return parser
 
 
@@ -220,6 +229,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         force=args.force,
         model=args.model,
         segment=args.segment,
+        quantize=getattr(args, "quantize", None),
     )
 
 
@@ -287,6 +297,8 @@ def _print_report(report: RunReport) -> None:
     if report.transcription is not None:
         print(f"Ноты: {len(report.kept_notes)} принято, "
               f"{len(report.notes) - len(report.kept_notes)} отброшено")
+    if report.humanize is not None:
+        print(report.humanize.summary_line())
     if report.exported is not None:
         _print_export(report.exported)
     elif report.analysis is not None and report.analysis.meta_path is not None:

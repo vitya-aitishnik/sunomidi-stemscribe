@@ -1,0 +1,776 @@
+"""Tests for M5.5 — the notation cleanup that makes the MIDI sound played.
+
+No model runs here and no audio is decoded: the stage is pure arithmetic on note
+events, so every test builds the notes it wants to see and asserts on the exact
+timestamps, counts and sidecar fields.  The tempo-dependent thresholds are checked
+at three tempos because "half a sixteenth" is the whole point of this stage — a
+constant in milliseconds would pass one tempo and fail the other two.  The velocity
+rules are checked at one tempo only, because they must not depend on it at all.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from stemscribe.cli import build_parser, main
+from stemscribe.config import QUANTIZE_MODES, HumanizeSettings, Settings
+from stemscribe.humanize import (
+    PAIR_WINDOW_S,
+    REASON_MERGED,
+    REASON_SHORT_QUIET,
+    align_stems,
+    chords_of,
+    count_close_pairs,
+    enforce_min_duration,
+    grid_times,
+    humanize,
+    measure_stem_offsets,
+    median_offset,
+    merge_fragments,
+    nearest_grid,
+    quantize_notes,
+    thresholds_for,
+    velocity_floor,
+    write_stats,
+)
+from stemscribe.rhythm import AnalysisResult, KeyEstimate
+from stemscribe.transcription import NoteEvent
+
+BPM = 88.24
+BEAT = 60.0 / BPM  # 680 ms
+
+
+# --- helpers --------------------------------------------------------------------
+
+
+def note(
+    pitch: int,
+    start: float,
+    end: float,
+    *,
+    stem: str = "bass",
+    velocity: int = 90,
+    rejected: bool = False,
+    reason: str = "",
+) -> NoteEvent:
+    """One note event with the defaults every test starts from."""
+    return NoteEvent(
+        pitch=pitch,
+        start=start,
+        end=end,
+        velocity=velocity,
+        stem=stem,
+        rejected=rejected,
+        reject_reason=reason,
+    )
+
+
+def accepted(notes: list[NoteEvent]) -> list[NoteEvent]:
+    """Notes that survived the stage."""
+    return [item for item in notes if not item.rejected]
+
+
+def analysis(bpm: float = BPM, beats: int = 9, *, start: float = 0.0) -> AnalysisResult:
+    """A steady 4/4 grid of ``beats`` beats, one downbeat every four."""
+    period = 60.0 / bpm
+    position = tuple(start + index * period for index in range(beats))
+    return AnalysisResult(
+        bpm=bpm,
+        beats=position,
+        downbeats=position[::4],
+        time_signature=(4, 4),
+        key=KeyEstimate(),
+        duration=beats * period,
+    )
+
+
+def merge(notes: list[NoteEvent], **kwargs: object):
+    """``merge_fragments`` with the production thresholds at the test tempo."""
+    options = {
+        "gap_s": 0.080,
+        "min_gap_s": 0.0425,
+        "max_gap_s": 0.120,
+        "velocity_soft": 12,
+        "velocity_hard": 28,
+        "chord_window_s": 0.015,
+    }
+    options.update(kwargs)
+    return merge_fragments(notes, **options)  # type: ignore[arg-type]
+
+
+# --- thresholds -----------------------------------------------------------------
+
+
+def test_thresholds_follow_the_tempo() -> None:
+    """The same rules resolve to different milliseconds at different BPM."""
+    fast = thresholds_for(120.0)
+    slow = thresholds_for(60.0)
+
+    assert fast.beat_s == pytest.approx(0.5)
+    assert fast.merge_gap_s == pytest.approx(0.0625)      # half of a 125 ms sixteenth
+    assert fast.min_duration_s == pytest.approx(0.0625)
+    assert fast.min_gap_s == pytest.approx(0.03125)
+
+    assert slow.beat_s == pytest.approx(1.0)
+    assert slow.merge_gap_s == pytest.approx(0.080)       # 125 ms, clamped to the cap
+    assert slow.min_duration_s == pytest.approx(0.120)    # 125 ms, clamped to the cap
+    assert slow.min_gap_s == pytest.approx(0.0625)
+
+
+def test_thresholds_are_clamped_at_extreme_tempos() -> None:
+    """A very fast song must not get a 10 ms merge window or a 15 ms minimum note."""
+    frantic = thresholds_for(300.0)
+
+    assert frantic.merge_gap_s == pytest.approx(0.030)
+    assert frantic.min_duration_s == pytest.approx(0.030)
+    assert frantic.min_gap_s == pytest.approx(0.020)
+
+
+def test_thresholds_at_the_test_song_tempo() -> None:
+    """88.24 BPM, the recording the owner heard: 80 / 42.5 / 85 ms."""
+    resolved = thresholds_for(BPM)
+
+    assert resolved.beat_s * 1000.0 == pytest.approx(680.0, abs=0.5)
+    assert resolved.merge_gap_s * 1000.0 == pytest.approx(80.0)
+    assert resolved.min_gap_s * 1000.0 == pytest.approx(42.5, abs=0.5)
+    assert resolved.min_duration_s * 1000.0 == pytest.approx(85.0, abs=0.5)
+    assert resolved.quantize_step_s is None
+
+
+def test_velocity_thresholds_do_not_depend_on_tempo() -> None:
+    for bpm in (55.0, 88.24, 140.0, 200.0):
+        resolved = thresholds_for(bpm)
+        assert resolved.merge_velocity_soft == 12
+        assert resolved.merge_velocity_hard == 28
+        assert resolved.merge_hard_gap_s == pytest.approx(0.120)
+
+
+def test_missing_tempo_falls_back_instead_of_failing() -> None:
+    resolved = thresholds_for(0.0)
+
+    assert resolved.bpm == pytest.approx(120.0)
+    assert resolved.merge_gap_s > 0.0
+
+
+def test_quantize_step_matches_the_requested_grid() -> None:
+    assert thresholds_for(BPM, quantize="off").quantize_step_s is None
+    assert thresholds_for(BPM, quantize="1/16").quantize_step_s == pytest.approx(BEAT / 4.0)
+    assert thresholds_for(BPM, quantize="1/8").quantize_step_s == pytest.approx(BEAT / 2.0)
+    # 30 % of the step is the most a snap is allowed to move an attack.
+    assert thresholds_for(BPM, quantize="1/16").quantize_shift_s == pytest.approx(
+        0.30 * BEAT / 4.0
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"quantize": "1/4"},
+        {"merge_min_s": 0.2, "merge_max_s": 0.1},
+        {"merge_share": 0.0},
+        {"merge_velocity_soft": 30, "merge_velocity_hard": 20},
+        {"quiet_percentile": 120.0},
+        {"align_max_shift_s": 0.0},
+        {"quantize_max_share": 0.0},
+    ],
+)
+def test_settings_reject_impossible_values(changes: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        HumanizeSettings(**changes)
+
+
+def test_quantize_modes_are_the_documented_ones() -> None:
+    assert QUANTIZE_MODES == ("off", "1/16", "1/8")
+
+
+# --- grid -----------------------------------------------------------------------
+
+
+def test_grid_follows_every_tracked_beat() -> None:
+    """Subdividing per beat pair keeps a drifting tempo under half a step."""
+    beats = [0.0, 0.70, 1.42, 2.10]
+    grid = grid_times(beats, 4)
+
+    assert grid[0] < beats[0]
+    assert grid[-1] > beats[-1]
+    for position in beats:
+        assert any(abs(point - position) < 1e-9 for point in grid)
+    # 0.70 s beat -> 175 ms sixteenth, 1.42 -> 180 ms: the grid is not uniform.
+    first_steps = [point - beats[0] for point in grid if beats[0] <= point < beats[1]]
+    assert first_steps[1] == pytest.approx(0.175)
+
+
+def test_nearest_grid_and_median_offset() -> None:
+    grid = grid_times(analysis().beats, 4)
+    notes = [note(45, 0.0 + 0.010, 0.4), note(48, BEAT + 0.015, 1.2)]
+
+    assert nearest_grid(0.01, grid) == pytest.approx(0.0)
+    assert median_offset(notes, grid) == pytest.approx(0.0125, abs=1e-6)
+    assert median_offset([], grid) is None
+    assert median_offset(notes, []) is None
+
+
+def test_grid_of_no_beats_is_empty() -> None:
+    assert grid_times([]) == []
+
+
+# --- merge: gap ----------------------------------------------------------------
+
+
+def test_three_fragments_become_one_press() -> None:
+    """Three pieces at nearly the same strength: one press, held."""
+    notes = [
+        note(45, 1.000, 1.180, velocity=70),
+        note(45, 1.230, 1.400, velocity=78),
+        note(45, 1.450, 1.700, velocity=72),
+    ]
+
+    counts = merge(notes)
+
+    kept = accepted(notes)
+    assert len(kept) == 1
+    assert counts.merged_velocity == {"bass": 2}
+    assert kept[0].start == pytest.approx(1.000)
+    assert kept[0].end == pytest.approx(1.700)      # the release of the last piece
+    assert kept[0].velocity == 78                   # the loudest attack wins
+    assert [item.reject_reason.split(":")[0] for item in notes if item.rejected] == [
+        REASON_MERGED,
+        REASON_MERGED,
+    ]
+
+
+def test_fragments_further_apart_than_the_window_stay_separate() -> None:
+    notes = [note(45, 1.0, 1.2, velocity=90), note(45, 1.4, 1.6, velocity=90)]
+
+    counts = merge(notes)
+
+    assert counts.merged_velocity == {}
+    assert len(accepted(notes)) == 2
+
+
+# --- merge: velocity (the owner's rule) -----------------------------------------
+
+
+def test_close_velocities_merge_across_a_long_gap() -> None:
+    """|Δv| <= 12: one press torn apart, join it even across 100 ms of silence."""
+    notes = [note(45, 1.000, 1.040, velocity=100), note(45, 1.140, 1.400, velocity=95)]
+
+    counts = merge(notes)
+
+    assert len(accepted(notes)) == 1
+    assert accepted(notes)[0].end == pytest.approx(1.400)
+    assert counts.merged_velocity == {"bass": 1}
+
+
+def test_different_velocities_are_a_real_repetition() -> None:
+    """|Δv| >= 28: played twice, keep both — and stop the flam by widening the gap."""
+    notes = [note(45, 1.000, 1.200, velocity=100), note(45, 1.220, 1.400, velocity=60)]
+
+    counts = merge(notes)
+
+    assert len(accepted(notes)) == 2
+    assert counts.kept_repeat == {"bass": 1}
+    assert counts.gap_normalized == {"bass": 1}
+    kept = accepted(notes)
+    assert kept[1].start == pytest.approx(1.200 + 0.0425, abs=1e-4)
+
+
+def test_in_between_velocities_are_decided_by_the_gap() -> None:
+    """12 < |Δv| < 28: the gap decides, at half a sixteenth."""
+    near = [note(45, 1.000, 1.200, velocity=80), note(45, 1.240, 1.400, velocity=62)]
+    far = [note(45, 1.000, 1.200, velocity=80), note(45, 1.300, 1.500, velocity=62)]
+
+    near_counts = merge(near)
+    far_counts = merge(far)
+
+    assert len(accepted(near)) == 1                # 40 ms gap < 80 ms window
+    assert near_counts.merged_gap == {"bass": 1}
+    assert len(accepted(far)) == 2                 # 100 ms gap > 80 ms window
+    assert far_counts.kept_gap == {"bass": 1}
+
+
+def test_chord_is_decided_as_a_body_by_the_median_velocity() -> None:
+    """Two chords, same pitches, same strength -> the whole chord is one press."""
+    notes = [
+        note(60, 1.000, 1.200, stem="other", velocity=80),
+        note(64, 1.005, 1.205, stem="other", velocity=80),
+        note(67, 1.010, 1.210, stem="other", velocity=80),
+        note(60, 1.300, 1.500, stem="other", velocity=78),
+        note(64, 1.305, 1.505, stem="other", velocity=79),
+        note(67, 1.310, 1.510, stem="other", velocity=77),
+    ]
+
+    counts = merge(notes)
+
+    assert len(accepted(notes)) == 3
+    assert counts.merged_velocity == {"other": 3}
+
+
+def test_a_note_that_disagrees_with_the_chord_stays_separate() -> None:
+    """Majority rules: two quiet-ish notes merge, the re-struck one does not."""
+    notes = [
+        note(60, 1.000, 1.200, stem="other", velocity=80),
+        note(64, 1.005, 1.205, stem="other", velocity=80),
+        note(67, 1.010, 1.210, stem="other", velocity=80),
+        note(60, 1.300, 1.500, stem="other", velocity=78),   # Δv = 2
+        note(64, 1.305, 1.505, stem="other", velocity=79),   # Δv = 1
+        note(67, 1.310, 1.510, stem="other", velocity=45),   # Δv = 35 -> re-struck
+    ]
+
+    counts = merge(notes)
+
+    kept = accepted(notes)
+    assert counts.merged_velocity == {"other": 2}
+    top = [item for item in kept if item.pitch == 67]
+    assert len(top) == 2
+    assert top[0].end == pytest.approx(1.210)            # not stretched into the second
+
+
+def test_chords_are_clustered_within_fifteen_milliseconds() -> None:
+    notes = [
+        note(60, 1.000, 1.2, stem="other"),
+        note(64, 1.012, 1.2, stem="other"),
+        note(67, 1.040, 1.2, stem="other"),
+    ]
+
+    chords = chords_of(notes, 0.015)
+
+    assert [len(chord.notes) for chord in chords] == [2, 1]
+
+
+def test_merge_can_be_restricted_to_melodic_stems() -> None:
+    notes = [
+        note(42, 1.00, 1.05, stem="drums", velocity=90),
+        note(42, 1.06, 1.10, stem="drums", velocity=90),
+        note(45, 1.00, 1.15, stem="bass", velocity=90),
+        note(45, 1.16, 1.30, stem="bass", velocity=90),
+    ]
+
+    counts = merge(notes, stems=["bass"])
+
+    assert counts.merged_velocity == {"bass": 1}
+    assert len([item for item in notes if item.stem == "drums" and not item.rejected]) == 2
+
+
+# --- min gap --------------------------------------------------------------------
+
+
+def test_two_attacks_of_one_pitch_closer_than_the_gap_become_one() -> None:
+    """MIN_GAP is a hard merge: it ignores velocity entirely."""
+    notes = [note(45, 1.000, 1.100, velocity=100), note(45, 1.120, 1.300, velocity=40)]
+
+    counts = merge_fragments(notes, gap_s=0.0425)
+
+    assert counts.merged_gap == {"bass": 1}
+    assert len(accepted(notes)) == 1
+
+
+# --- min duration ---------------------------------------------------------------
+
+
+def test_a_short_loud_note_is_lengthened() -> None:
+    notes = [note(45, 1.0, 1.015, velocity=100)]
+
+    extended, deleted = enforce_min_duration(notes, min_duration_s=0.085, quiet_velocity=60)
+
+    assert extended == {"bass": 1} and deleted == {}
+    assert notes[0].duration == pytest.approx(0.085)
+
+
+def test_a_short_quiet_note_is_deleted() -> None:
+    notes = [note(45, 1.0, 1.030, velocity=40), note(47, 1.4, 1.8, velocity=100)]
+
+    extended, deleted = enforce_min_duration(notes, min_duration_s=0.085, quiet_velocity=60)
+
+    assert extended == {} and deleted == {"bass": 1}
+    assert notes[0].rejected and notes[0].reject_reason == REASON_SHORT_QUIET
+    assert not notes[1].rejected
+
+
+def test_a_lengthened_note_never_runs_into_the_next_attack() -> None:
+    notes = [note(45, 1.0, 1.02, velocity=100), note(45, 1.05, 1.40, velocity=90)]
+
+    enforce_min_duration(notes, min_duration_s=0.120)
+
+    assert notes[0].end == pytest.approx(1.05)
+
+
+def test_percussion_is_never_stretched_or_deleted() -> None:
+    """A hi-hat is 40 ms long; the rule is about sustained notes."""
+    notes = [
+        note(42, 1.0, 1.040, stem="drums", velocity=20),
+        note(42, 1.5, 1.505, stem="drums", velocity=110),
+    ]
+
+    extended, deleted = enforce_min_duration(
+        notes, min_duration_s=0.085, quiet_velocity=60, stems=["bass"]
+    )
+
+    assert extended == {} and deleted == {}
+    assert all(not item.rejected for item in notes)
+    assert notes[1].duration == pytest.approx(0.005)
+
+
+def test_velocity_floor_is_the_song_twentieth_percentile() -> None:
+    notes = [note(45, 0.0, 0.5, velocity=value) for value in range(10, 110, 10)]
+
+    # velocities 10..100 in steps of 10: p20 of 10 values = 28.
+    assert velocity_floor(notes, 20.0) == pytest.approx(28.0)
+
+
+def test_velocity_floor_ignores_rejected_notes() -> None:
+    notes = [
+        note(45, 0.0, 0.5, velocity=10, rejected=True, reason="duplicate:bass"),
+        note(45, 0.6, 0.9, velocity=70),
+        note(47, 1.0, 1.4, velocity=90),
+    ]
+
+    assert velocity_floor(notes, 20.0) == pytest.approx(74.0)
+
+
+# --- order: MERGE -> MIN_GAP -> MIN_DUR ----------------------------------------
+
+
+def test_a_fragment_is_merged_before_it_can_be_judged_too_short() -> None:
+    """40 ms + 200 ms with close velocities: one 290 ms press, nothing deleted.
+
+    This is the ordering rule: MIN_DUR runs last, so a fragment that is about to
+    become part of a normal-length note is never thrown away first.
+    """
+    notes = [
+        note(45, 1.000, 1.040, velocity=100),
+        note(45, 1.090, 1.290, velocity=98),
+    ]
+
+    stats = humanize(notes, bpm=BPM)
+
+    kept = accepted(notes)
+    assert len(kept) == 1
+    assert kept[0].duration == pytest.approx(0.290)
+    assert stats.totals["deleted"] == 0
+    assert stats.totals["extended"] == 0
+    assert stats.totals["merged_velocity"] == 1
+
+
+def test_a_genuinely_short_note_is_still_cleaned_up_after_the_merges() -> None:
+    """40 ms, velocities 80 apart, 260 ms apart: it is not a fragment and is dropped."""
+    notes = [
+        note(45, 1.000, 1.040, velocity=30),
+        note(45, 1.300, 1.500, velocity=110),
+    ]
+
+    stats = humanize(notes, bpm=BPM)
+
+    assert notes[0].rejected and notes[0].reject_reason == REASON_SHORT_QUIET
+    assert stats.totals["deleted"] == 1
+    assert stats.totals["merged_velocity"] == 0
+
+
+def test_a_short_but_loud_note_survives_as_a_lengthened_note() -> None:
+    notes = [
+        note(45, 1.000, 1.040, velocity=110),
+        note(45, 1.300, 1.500, velocity=100),
+    ]
+
+    stats = humanize(notes, bpm=BPM)
+
+    assert not notes[0].rejected
+    assert notes[0].duration == pytest.approx(0.085, abs=1e-4)
+    assert stats.totals["extended"] == 1
+
+
+# --- align ----------------------------------------------------------------------
+
+
+def test_align_brings_every_stem_to_the_reference_median() -> None:
+    grid = grid_times(analysis().beats, 4)
+    notes: list[NoteEvent] = []
+    # "other" has the most notes and plays 15 ms late; bass is 3 ms late; the
+    # kit is 5 ms late.
+    for index in range(8):
+        start = index * BEAT / 2
+        notes.append(note(60 + index, start + 0.015, start + 0.4, stem="other"))
+        notes.append(note(60 + index, start + 0.016, start + 0.4, stem="other"))
+    for index in range(4):
+        start = index * BEAT
+        notes.append(note(40 + index, start + 0.003, start + 0.5, stem="bass"))
+        notes.append(note(36, start + 0.005, start + 0.05, stem="drums"))
+
+    report = align_stems(notes, grid, max_shift_s=0.040)
+
+    assert report.reference == "other"
+    assert report.before["bass"] == pytest.approx(0.003)
+    assert report.shift["bass"] == pytest.approx(0.0125)         # to +15.5 ms
+    assert report.shift["drums"] == pytest.approx(0.0105)
+    after = measure_stem_offsets(notes, grid)
+    for stem in ("bass", "drums", "other"):
+        assert after[stem] == pytest.approx(report.before["other"], abs=1e-6)
+    assert report.warnings == []
+
+
+def test_align_refuses_a_shift_that_is_not_latency() -> None:
+    """A stem 60 ms off is swing or a wrong bar, not a model delay."""
+    grid = grid_times(analysis().beats, 4)
+    notes = [
+        note(60, index * BEAT / 2 + 0.002, index * BEAT / 2 + 0.10, stem="other")
+        for index in range(20)
+    ] + [
+        note(40, index * BEAT + 0.060, index * BEAT + 0.30, stem="bass")
+        for index in range(5)
+    ]
+
+    report = align_stems(notes, grid, max_shift_s=0.040)
+
+    assert "bass" not in report.shift
+    assert report.before["bass"] == pytest.approx(0.060, abs=1e-6)
+    assert any("bass" in warning for warning in report.warnings)
+
+
+def test_align_verifies_a_shift_before_it_drags_a_stem() -> None:
+    """A stem whose onsets are spread over the whole division has no single latency.
+
+    The offsets wrap by one grid line at the halfway point, so subtracting the
+    difference of the medians does not move the median by the same amount.  The
+    stage measures every candidate shift and refuses one that would end further
+    from the reference than no shift at all.
+    """
+    grid = grid_times(analysis(beats=17).beats, 4)
+    notes: list[NoteEvent] = [
+        note(60, index * BEAT + 0.015, index * BEAT + 0.30, stem="other")
+        for index in range(16)
+    ]
+    # bass: one note per sixteenth, spread evenly from -75 ms to +75 ms
+    for index in range(16):
+        offset = -0.075 + index * 0.01
+        notes.append(note(40, index * BEAT + offset, index * BEAT + offset + 0.2, stem="bass"))
+
+    report = align_stems(notes, grid, max_shift_s=0.040)
+
+    assert report.reference == "other"
+    difference = abs(report.before["bass"] - report.before["other"])
+    # Never further than a quarter step beyond the rule's own answer...
+    assert abs(report.shift["bass"]) <= 1.25 * difference + 1e-9
+    # ...and never worse than doing nothing, which is what the verification checks.
+    assert report.residual["bass"] <= difference + 1e-9
+    assert report.residual[report.reference] == 0.0
+
+
+def test_median_offset_can_measure_a_shift_without_applying_it() -> None:
+    grid = grid_times(analysis().beats, 4)
+    notes = [note(45, index * BEAT + 0.010, index * BEAT + 0.4) for index in range(5)]
+
+    assert median_offset(notes, grid) == pytest.approx(0.010, abs=1e-9)
+    assert median_offset(notes, grid, shift=0.020) == pytest.approx(0.030, abs=1e-9)
+    assert notes[0].start == pytest.approx(0.010)          # nothing moved
+
+
+def test_align_needs_two_stems_to_have_a_difference() -> None:
+    grid = grid_times(analysis().beats, 4)
+    notes = [note(40, index * BEAT + 0.02, index * BEAT + 0.5) for index in range(4)]
+
+    report = align_stems(notes, grid)
+
+    assert report.shift == {}
+    assert report.reference is None
+
+
+# --- quantize -------------------------------------------------------------------
+
+
+def test_quantize_snaps_only_within_its_limit() -> None:
+    grid = grid_times(analysis().beats, 4)
+    step = BEAT / 4.0                       # 170 ms; the limit is 51 ms
+    near = note(45, 0.030, 0.230)
+    far = note(45, BEAT + 0.070, BEAT + 0.270)
+
+    moved = quantize_notes([near, far], grid, step_s=step, max_share=0.30)
+
+    assert moved == {"bass": 1}
+    assert near.start == pytest.approx(0.0)
+    assert near.duration == pytest.approx(0.200)          # length preserved
+    assert far.start == pytest.approx(BEAT + 0.070)       # untouched
+
+
+def test_quantize_off_is_a_no_op() -> None:
+    grid = grid_times(analysis().beats, 4)
+    notes = [note(45, 0.030, 0.230)]
+
+    assert quantize_notes(notes, grid, step_s=0.0) == {}
+    assert notes[0].start == pytest.approx(0.030)
+
+
+# --- the whole stage ------------------------------------------------------------
+
+
+def test_humanize_reports_what_it_did_per_stem_and_in_total() -> None:
+    notes = [
+        # bass: one press reported as three, a loud 15 ms blip, a quiet blip
+        note(45, 1.000, 1.180, velocity=80),
+        note(45, 1.230, 1.400, velocity=95),
+        note(45, 1.450, 1.700, velocity=60),
+        note(50, 2.0, 2.015, velocity=110),
+        note(52, 2.5, 2.530, velocity=10),
+        # other: five clean staccato notes, 15 ms late
+        *[
+            note(60, index * BEAT + 0.015, index * BEAT + 0.15, stem="other", velocity=70)
+            for index in range(5)
+        ],
+        # kit: two attacks of one piece 20 ms apart
+        note(42, 3.0, 3.04, stem="drums", velocity=90),
+        note(42, 3.06, 3.10, stem="drums", velocity=85),
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis())
+
+    totals = stats.totals
+    assert totals["notes_before"] == 12
+    assert totals["notes_after"] == 9            # 2 merged in bass, 1 in the kit
+    assert stats.stems["bass"]["merged_gap"] == 1        # velocities were 15 apart
+    assert stats.stems["bass"]["kept_repeat"] == 1       # 35 apart: really played twice
+    assert stats.stems["bass"]["deleted"] == 1           # the 10-velocity blip
+    assert stats.stems["bass"]["extended"] == 1          # the loud 15 ms note
+    assert stats.stems["bass"]["pairs_before"] == 2
+    assert stats.stems["bass"]["pairs_after"] == 1
+    assert stats.stems["drums"]["merged_min_gap"] == 1     # the kit is cleaned by MIN_GAP
+    assert stats.thresholds["merge_gap_ms"] == pytest.approx(80.0)
+    assert stats.reference_stem == "other"
+
+
+def test_humanize_merges_more_at_a_faster_tempo() -> None:
+    """The gap window really is a fraction of a sixteenth, not a constant."""
+    slow_notes = [note(45, 1.0, 1.20, velocity=80), note(45, 1.258, 1.50, velocity=80)]
+    fast_notes = [note(45, 1.0, 1.20, velocity=80), note(45, 1.258, 1.50, velocity=80)]
+
+    # Velocities are equal, so the tempo would not matter — make them differ into
+    # the "gap decides" band (12 < |Δv| < 28).
+    slow_notes[1].velocity = fast_notes[1].velocity = 65
+    slow = humanize(slow_notes, bpm=60.0)
+    fast = humanize(fast_notes, bpm=140.0)
+
+    # 60 BPM: half a sixteenth is 125 ms -> 58 ms of silence is one press.
+    assert slow.totals["merged_gap"] == 1
+    # 140 BPM: half a sixteenth is 54 ms -> two separate presses.
+    assert fast.totals["merged_gap"] == 0
+
+
+def test_humanize_without_a_grid_skips_align_and_quantize() -> None:
+    notes = [note(45, 1.0, 1.30, velocity=100), note(45, 1.5, 1.8, velocity=100)]
+
+    stats = humanize(notes, bpm=BPM, quantize="1/16")
+
+    assert stats.reference_stem is None
+    assert stats.totals["quantized"] == 0
+    assert any("сетка" in warning for warning in stats.warnings)
+
+
+def test_humanize_quantizes_to_the_sixteenth_grid_when_asked() -> None:
+    notes = [
+        note(45, index * BEAT + 0.020, index * BEAT + 0.30, velocity=100)
+        for index in range(4)
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis(), quantize="1/16")
+
+    assert stats.totals["quantized"] == 4
+    for index, item in enumerate(accepted(notes)):
+        assert item.start == pytest.approx(index * BEAT, abs=1e-9)
+
+
+def test_humanize_leaves_the_timing_alone_by_default() -> None:
+    notes = [
+        note(45, index * BEAT + 0.020, index * BEAT + 0.30, velocity=100)
+        for index in range(4)
+    ]
+
+    stats = humanize(notes, bpm=BPM, analysis=analysis())
+
+    assert stats.totals["quantized"] == 0
+    assert accepted(notes)[0].start == pytest.approx(0.020)
+
+
+def test_close_pair_metric_matches_the_owner_complaint() -> None:
+    """Two fragments with 30 ms of silence count as one "three presses" pair."""
+    notes = [note(45, 1.0, 1.2), note(45, 1.23, 1.4), note(45, 1.5, 1.7)]
+
+    assert count_close_pairs(notes) == 1
+    assert PAIR_WINDOW_S == pytest.approx(0.080)
+
+
+def test_humanize_stats_are_written_as_json(tmp_path: Path) -> None:
+    notes = [note(45, 1.0, 1.2, velocity=100), note(45, 1.25, 1.5, velocity=90)]
+    stats = humanize(notes, bpm=BPM, analysis=analysis())
+
+    path = write_stats(stats, tmp_path / "midi" / "humanize.json")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+
+    assert payload["milestone"] == "M5.5"
+    assert payload["thresholds"]["min_duration_ms"] == pytest.approx(85.0, abs=0.5)
+    assert payload["thresholds"]["merge_velocity_soft"] == 12
+    assert payload["stems"]["bass"]["merged_velocity"] == 1
+    assert payload["totals"]["notes_after"] == 1
+    for key in ("merged_velocity", "merged_gap", "merged_min_gap", "kept_repeat", "kept_gap"):
+        assert key in payload["totals"]
+
+
+# --- CLI and pipeline wiring ----------------------------------------------------
+
+
+def test_quantize_flag_defaults_to_off() -> None:
+    args = build_parser().parse_args(["run", "song.mp3"])
+
+    assert args.quantize is None
+
+
+@pytest.mark.parametrize("mode", QUANTIZE_MODES)
+def test_quantize_flag_accepts_every_mode(mode: str) -> None:
+    args = build_parser().parse_args(["run", "song.mp3", "--quantize", mode])
+
+    assert args.quantize == mode
+
+
+def test_quantize_flag_rejects_an_unknown_grid(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        build_parser().parse_args(["run", "song.mp3", "--quantize", "1/4"])
+
+    assert exit_info.value.code != 0
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_settings_carry_the_quantize_mode(tmp_path: Path) -> None:
+    settings = Settings.from_cli(out=tmp_path, quantize="1/8")
+
+    assert settings.humanize.quantize == "1/8"
+    settings.validate()
+
+
+def test_humanize_stage_runs_in_the_pipeline(tmp_path: Path) -> None:
+    """The stage is wired between refine and export and writes its sidecar."""
+    from stemscribe.pipeline import Pipeline
+
+    song = tmp_path / "sample.mp3"
+    song.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")
+    settings = Settings(out_dir=tmp_path / "out")
+    pipeline = Pipeline(settings)
+    notes = [
+        note(45, 1.0, 1.18, velocity=80),
+        note(45, 1.23, 1.40, velocity=95),
+        note(60, 2.0, 2.6, stem="other", velocity=70),
+    ]
+
+    stats = pipeline.humanize_notes(song, notes, analysis=analysis())
+
+    assert stats.totals["merged_gap"] == 1       # velocities 15 apart: the gap decides
+    sidecar = settings.midi_dir(song) / "humanize.json"
+    assert sidecar.is_file()
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert payload["reference_stem"] in {"bass", "other"}
+
+
+def test_cli_help_mentions_quantize(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["run", "--help"])
+
+    assert "--quantize" in capsys.readouterr().out

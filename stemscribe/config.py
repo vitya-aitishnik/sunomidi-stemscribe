@@ -30,7 +30,19 @@ DRUM_STEMS: Final[tuple[str, ...]] = ("kick", "snare", "toms", "hihat", "cymbals
 DEFAULT_SAMPLE_RATE: Final[int] = 44_100
 MIDI_TICKS_PER_BEAT: Final[int] = 480
 
+#: Tempo used when the analysis produced nothing (a missing grid must not stop export).
+DEFAULT_BPM: Final[float] = 120.0
+
+#: Quantisation modes of the notation cleanup (``--quantize``); ``off`` keeps the
+#: transcribed timing.
+QUANTIZE_MODES: Final[tuple[str, ...]] = ("off", "1/16", "1/8")
+
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    """``value`` squeezed into ``low..high``; used by the tempo-dependent thresholds."""
+    return max(low, min(high, float(value)))
 
 
 def slugify(value: str) -> str:
@@ -312,6 +324,157 @@ class MelodicSettings:
         return (self.bass_low_pitch, self.bass_high_pitch) if stem == "bass" else None
 
 
+@dataclass(slots=True, frozen=True)
+class HumanizeSettings:
+    """Tunables of the notation cleanup before export (see :mod:`stemscribe.humanize`).
+
+    A transcription model reports what it heard, not how a player plays: one held
+    note comes back as three fragments with 20-60 ms of silence between them, a
+    grace note is 15 ms long, and every stem carries the model's own latency, so
+    the kit and the piano sit a few milliseconds apart.  The stage after M5 fixes
+    exactly those three things, and every threshold follows the tempo: at 88 BPM
+    a sixteenth is 170 ms, so "half a sixteenth" is 85 ms; at 60 BPM the same
+    figure is 125 ms and a fixed millisecond constant would be wrong.
+    """
+
+    #: MERGE: share of a sixteenth note within which two fragments of one pitch
+    #: are one press, clamped into ``merge_min_s``..``merge_max_s``.
+    merge_share: float = 0.5
+    merge_min_s: float = 0.030
+    merge_max_s: float = 0.080
+
+    #: MERGE by velocity (the owner's rule, independent of tempo): two fragments
+    #: whose velocities differ by at most this are the same press torn apart by the
+    #: model, so they are joined even across ``merge_hard_gap_s`` of silence.
+    merge_velocity_soft: int = 12
+    #: ...and two attacks that differ by at least this much were really played
+    #: twice: they stay two notes whatever the gap.
+    merge_velocity_hard: int = 28
+    #: widest silence the soft-velocity rule may bridge.
+    merge_hard_gap_s: float = 0.120
+    #: notes starting within this window of each other are one chord, and a chord
+    #: is merged or kept as a body, not pitch by pitch (owner's rule).
+    chord_window_s: float = 0.015
+
+    #: MIN_DUR: the same half-sixteenth, clamped wider — a real eighth-note
+    #: staccato at 60 BPM is 125 ms and must survive.
+    min_duration_share: float = 0.5
+    min_duration_min_s: float = 0.030
+    min_duration_max_s: float = 0.120
+
+    #: MIN_GAP: two attacks of one pitch closer than this are one attack.  The
+    #: plan calls it a 1/32 note; numerically it is a quarter of a sixteenth
+    #: (≈42 ms at 88 BPM), which is where a double trigger starts to sound.
+    min_gap_share: float = 0.25
+    min_gap_min_s: float = 0.020
+    min_gap_max_s: float = 0.090
+
+    #: a too-short note is deleted instead of extended when its velocity is below
+    #: this percentile of the song — a quiet 15 ms blip is model debris, a loud
+    #: one is a real grace note and gets lengthened.
+    quiet_percentile: float = 20.0
+
+    #: ALIGN: compensate the per-stem latency measured against the 1/16 grid.
+    align: bool = True
+    #: grid subdivisions per beat used for the offset measurement (4 = sixteenth).
+    align_grid: int = 4
+    #: a difference larger than this is not latency but a genuinely different
+    #: placement (swing, rubato, a wrong bar) — warn and leave the stem alone.
+    align_max_shift_s: float = 0.040
+
+    #: QUANTIZE: ``off``, ``1/16`` or ``1/8``; opt-in, the model's timing is kept
+    #: by default.
+    quantize: str = "off"
+    #: an attack is only snapped when the move stays inside this share of a step.
+    quantize_max_share: float = 0.30
+
+    def __post_init__(self) -> None:
+        for name in ("merge_min_s", "merge_max_s", "min_duration_min_s",
+                     "min_duration_max_s", "min_gap_min_s", "min_gap_max_s"):
+            if getattr(self, name) <= 0.0:
+                raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if self.merge_min_s >= self.merge_max_s:
+            raise ValueError("merge_min_s must be smaller than merge_max_s")
+        if not 0 <= self.merge_velocity_soft < self.merge_velocity_hard <= 127:
+            raise ValueError(
+                "velocity thresholds must satisfy 0 <= merge_velocity_soft < "
+                f"merge_velocity_hard <= 127, got {self.merge_velocity_soft} and "
+                f"{self.merge_velocity_hard}"
+            )
+        if self.merge_hard_gap_s <= 0.0:
+            raise ValueError(
+                f"merge_hard_gap_s must be positive, got {self.merge_hard_gap_s}"
+            )
+        if self.chord_window_s < 0.0:
+            raise ValueError(f"chord_window_s must be >= 0, got {self.chord_window_s}")
+        if self.min_duration_min_s >= self.min_duration_max_s:
+            raise ValueError("min_duration_min_s must be smaller than min_duration_max_s")
+        if self.min_gap_min_s >= self.min_gap_max_s:
+            raise ValueError("min_gap_min_s must be smaller than min_gap_max_s")
+        if not 0.0 < self.merge_share <= 1.0:
+            raise ValueError(f"merge_share must be in (0, 1], got {self.merge_share}")
+        if not 0.0 < self.min_duration_share <= 2.0:
+            raise ValueError(
+                f"min_duration_share must be in (0, 2], got {self.min_duration_share}"
+            )
+        if not 0.0 < self.min_gap_share <= 1.0:
+            raise ValueError(f"min_gap_share must be in (0, 1], got {self.min_gap_share}")
+        if not 0.0 <= self.quiet_percentile <= 100.0:
+            raise ValueError(
+                f"quiet_percentile must be in [0, 100], got {self.quiet_percentile}"
+            )
+        if self.align and self.align_grid < 1:
+            raise ValueError(f"align_grid must be >= 1, got {self.align_grid}")
+        if self.align_max_shift_s <= 0.0:
+            raise ValueError(
+                f"align_max_shift_s must be positive, got {self.align_max_shift_s}"
+            )
+        if self.quantize not in QUANTIZE_MODES:
+            expected = ", ".join(QUANTIZE_MODES)
+            raise ValueError(f"quantize must be one of {expected}, got {self.quantize!r}")
+        if not 0.0 < self.quantize_max_share <= 1.0:
+            raise ValueError(
+                f"quantize_max_share must be in (0, 1], got {self.quantize_max_share}"
+            )
+
+    # --- tempo-dependent thresholds -------------------------------------------
+
+    def beat_s(self, bpm: float) -> float:
+        """Seconds per beat; a missing tempo falls back to :data:`DEFAULT_BPM`."""
+        tempo = float(bpm) if bpm and bpm > 0 else DEFAULT_BPM
+        return 60.0 / tempo
+
+    def sixteenth_s(self, bpm: float) -> float:
+        """Seconds per sixteenth note at ``bpm``."""
+        return self.beat_s(bpm) / 4.0
+
+    def merge_gap_s(self, bpm: float) -> float:
+        """Gap under which two same-pitch fragments are one press."""
+        return _clamp(self.merge_share * self.sixteenth_s(bpm), self.merge_min_s, self.merge_max_s)
+
+    def min_duration_s(self, bpm: float) -> float:
+        """Shortest note worth keeping, or the length a shorter one is stretched to."""
+        return _clamp(
+            self.min_duration_share * self.sixteenth_s(bpm),
+            self.min_duration_min_s,
+            self.min_duration_max_s,
+        )
+
+    def min_gap_s(self, bpm: float) -> float:
+        """Distance under which two attacks of one pitch are one attack."""
+        return _clamp(self.min_gap_share * self.sixteenth_s(bpm), self.min_gap_min_s, self.min_gap_max_s)
+
+    def quantize_step_s(self, bpm: float, mode: str | None = None) -> float | None:
+        """Grid step of the requested quantisation, or ``None`` when it is off."""
+        selected = self.quantize if mode is None else mode
+        if selected not in QUANTIZE_MODES:
+            raise ValueError(f"quantize must be one of {', '.join(QUANTIZE_MODES)}, got {selected!r}")
+        if selected == "off":
+            return None
+        division = 2 if selected == "1/8" else 4
+        return self.sixteenth_s(bpm) * (4.0 / division)
+
+
 @dataclass(slots=True)
 class Settings:
     """Full configuration of one pipeline run."""
@@ -321,6 +484,7 @@ class Settings:
     conflicts: ConflictSettings = field(default_factory=ConflictSettings)
     drums: DrumSettings = field(default_factory=DrumSettings)
     melodic: MelodicSettings = field(default_factory=MelodicSettings)
+    humanize: HumanizeSettings = field(default_factory=HumanizeSettings)
 
     #: root folder for results; each song gets ``<out>/<song-slug>/``.
     out_dir: Path = field(default_factory=lambda: Path("out"))
@@ -355,6 +519,11 @@ class Settings:
             raise ValueError(f"sample_rate must be positive, got {self.sample_rate}")
         if self.segment is not None and self.segment <= 0:
             raise ValueError(f"segment must be positive or None, got {self.segment}")
+        if self.humanize.quantize not in QUANTIZE_MODES:
+            expected = ", ".join(QUANTIZE_MODES)
+            raise ValueError(
+                f"unknown quantize mode {self.humanize.quantize!r}; expected one of {expected}"
+            )
 
     # --- paths -----------------------------------------------------------------
 
@@ -391,7 +560,7 @@ class Settings:
     @classmethod
     def from_cli(cls, *, out: Path | None = None, device: str = "auto", jobs: int = 1,
                  force: bool = False, model: str | None = None,
-                 segment: int | None = None) -> Settings:
+                 segment: int | None = None, quantize: str | None = None) -> Settings:
         """Build settings from already-parsed command line options."""
         settings = cls()
         if out is not None:
@@ -402,4 +571,6 @@ class Settings:
         settings.segment = segment
         if model is not None:
             settings.models = replace(settings.models, separator=model)
+        if quantize is not None:
+            settings.humanize = replace(settings.humanize, quantize=quantize)
         return settings
