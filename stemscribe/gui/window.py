@@ -1,9 +1,9 @@
-"""Главное окно: верхняя полоса, список дорожек, пианоролл, прогресс и лог.
+"""Главное окно: верхняя полоса, дорожки, пианоролл, правка нот, экспорт.
 
 Раскладка повторяет выбранный макет: слева дорожки с галочками «оставить»,
-в центре пианоролл, снизу прогресс. Кнопка запуска пока подключается к
-конвейеру только через ``PipelineWorker`` — сама логика распознавания живёт
-в :mod:`stemscribe.pipeline`, окно её не дублирует.
+в центре пианоролл, снизу прогресс. Логика распознавания живёт в
+:mod:`stemscribe.pipeline`, логика записи файла — в :mod:`stemscribe.gui.export`;
+окно их только вызывает.
 """
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSlider,
@@ -26,8 +25,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import export
 from .pianoroll import PianoRoll, RollNote
-from .theme import ACCENT, BORDER, PANEL, TEXT_DIM, track_color
+from .theme import ACCENT, BORDER, TEXT_DIM, track_color
 
 
 class ToggleDot(QCheckBox):
@@ -70,21 +70,21 @@ class TrackRow(QWidget):
         color = track_color(stem).name()
         dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
         name = QLabel(stem)
-        count = QLabel(str(notes))
-        count.setStyleSheet(f"color: {TEXT_DIM};")
+        self.count = QLabel(str(notes))
+        self.count.setStyleSheet(f"color: {TEXT_DIM};")
         layout.addWidget(self.check)
         layout.addWidget(dot)
         layout.addWidget(name, 1)
-        layout.addWidget(count)
+        layout.addWidget(self.count)
 
 
 class MainWindow(QMainWindow):
-    """Окно приложения: выбор файла, настройки, пианоролл, запуск и прогресс."""
+    """Окно приложения: выбор файла, настройки, пианоролл, правка и экспорт."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("stemscribe — песня в MIDI")
-        self.resize(1280, 820)
+        self.setWindowTitle("sunomidi — песня в MIDI")
+        self.resize(1280, 840)
         self._song: Path | None = None
         self._midi: Path | None = None
         self._rows: list[TrackRow] = []
@@ -98,6 +98,9 @@ class MainWindow(QMainWindow):
         outer.addWidget(self._build_body(), 1)
         outer.addWidget(self._build_bottom())
 
+        self.roll.notes_changed.connect(self._refresh_stats)
+        self.roll.selection_changed.connect(self._refresh_stats)
+
     # --- сборка ---------------------------------------------------------
 
     def _build_topbar(self) -> QWidget:
@@ -106,7 +109,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        title = QLabel("Suno → MIDI")
+        title = QLabel("sunomidi")
         title.setObjectName("title")
 
         self.file_chip = QLabel("файл не выбран")
@@ -138,7 +141,6 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
-        # левая колонка
         left = QFrame()
         left.setObjectName("panel")
         left.setFixedWidth(268)
@@ -172,6 +174,9 @@ class MainWindow(QMainWindow):
         right.setObjectName("panel")
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(10, 10, 10, 10)
+        right_layout.setSpacing(8)
+        right_layout.addWidget(self._build_toolbar())
+
         self.roll = PianoRoll()
         self.roll.setStyleSheet(f"border: 1px solid {BORDER}; border-radius: 8px;")
         right_layout.addWidget(self.roll, 1)
@@ -179,6 +184,38 @@ class MainWindow(QMainWindow):
         layout.addWidget(left)
         layout.addWidget(right, 1)
         return body
+
+    def _build_toolbar(self) -> QWidget:
+        bar = QWidget()
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        self.status_label = QLabel("нот нет")
+        self.status_label.setStyleSheet(f"color: {TEXT_DIM};")
+
+        self.hide_button = QPushButton("Скрыть (H)")
+        self.hide_button.setToolTip("Скрытая нота остаётся видимой, но не попадает в MIDI")
+        self.hide_button.clicked.connect(self._on_hide)
+
+        self.delete_button = QPushButton("Удалить (Del)")
+        self.delete_button.clicked.connect(self._on_delete)
+
+        self.undo_button = QPushButton("Отменить")
+        self.undo_button.setToolTip("Ctrl+Z")
+        self.undo_button.clicked.connect(lambda: self.roll.undo())
+
+        self.save_button = QPushButton("Сохранить MIDI…")
+        self.save_button.setObjectName("primary")
+        self.save_button.clicked.connect(self.save_midi)
+        self.save_button.setEnabled(False)
+
+        layout.addWidget(self.status_label, 1)
+        layout.addWidget(self.hide_button)
+        layout.addWidget(self.delete_button)
+        layout.addWidget(self.undo_button)
+        layout.addWidget(self.save_button)
+        return bar
 
     def _build_bottom(self) -> QWidget:
         bottom = QWidget()
@@ -192,11 +229,8 @@ class MainWindow(QMainWindow):
         self.progress.setFixedWidth(320)
         self.log = QLabel("Готов к работе")
         self.log.setStyleSheet(f"color: {TEXT_DIM};")
-        self.export_button = QPushButton("Открыть папку с MIDI")
-        self.export_button.setEnabled(False)
         layout.addWidget(self.progress)
         layout.addWidget(self.log, 1)
-        layout.addWidget(self.export_button)
         return bottom
 
     # --- данные ---------------------------------------------------------
@@ -239,16 +273,67 @@ class MainWindow(QMainWindow):
         self._rows = []
         for stem in sorted(counts):
             row = TrackRow(stem, counts[stem])
+            row.check.stateChanged.connect(self._apply_muted)
             self._rows.append(row)
             self.track_box.addWidget(row)
 
         self.roll.set_notes(notes, sorted(counts), midi.get_end_time())
         self.file_chip.setText(f"{path.name} · {len(notes)} нот")
         self._midi = path
-        self.export_button.setEnabled(True)
+        self.save_button.setEnabled(True)
         self.log.setText(f"{path.name}: {len(notes)} нот в {len(counts)} дорожках")
+        self._refresh_stats()
 
     def set_progress(self, value: int, message: str = "") -> None:
         self.progress.setValue(max(0, min(100, value)))
         if message:
             self.log.setText(message)
+
+    # --- правка и экспорт ----------------------------------------------
+
+    def muted_stems(self) -> set[str]:
+        """Дорожки, с которых снята галочка: их ноты в файл не попадут."""
+        return {row.stem for row in self._rows if not row.check.isChecked()}
+
+    def _apply_muted(self) -> None:
+        self.roll.set_muted(self.muted_stems())
+        self._refresh_stats()
+
+    def _refresh_stats(self) -> None:
+        stats = self.roll.stats()
+        self.status_label.setText(
+            f"всего {stats['всего']} · скрыто {stats['скрыто']} · выделено {stats['выделено']}"
+        )
+
+    def _on_hide(self) -> None:
+        changed = self.roll.toggle_hidden_selected()
+        if changed:
+            self.log.setText(f"Скрыто нот: {changed} (клик по ноте — по одной)")
+        else:
+            self.log.setText("Сначала выделите ноты рамкой или кликните по одной")
+
+    def _on_delete(self) -> None:
+        deleted = self.roll.delete_selected()
+        if deleted:
+            self.log.setText(f"Удалено нот: {deleted}")
+        else:
+            self.log.setText("Нечего удалять: ноты не выделены")
+
+    def export_notes(self) -> list[export.ExportNote]:
+        return [export.ExportNote(stem=note.stem, pitch=note.pitch, start=note.start,
+                                  end=note.end, velocity=note.velocity, hidden=note.hidden)
+                for note in self.roll.notes()]
+
+    def save_midi(self) -> None:
+        """Записать MIDI: без скрытых нот и без дорожек со снятой галочкой."""
+        if self._midi is None:
+            return
+        suggested = self._midi.with_name(f"{self._midi.stem}-edited.mid")
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить MIDI", str(suggested), "MIDI (*.mid)"
+        )
+        if not name:
+            return
+        counts = export.write_midi(Path(name), self.export_notes(), self.muted_stems())
+        written = ", ".join(f"{stem} {count}" for stem, count in counts.items() if stem != "total")
+        self.log.setText(f"Сохранено {counts['total']} нот: {written}")

@@ -1,27 +1,39 @@
 """Пианоролл: дорожки цветными полосами, ноты плашками, линия позиции.
 
-Виджет только рисует и принимает мышь; что с выделением делать — решает окно.
-Пока умеет: показать ноты всех дорожек, подсветить дорожку под курсором,
-выделить ноты рамкой и сообщить о выборе сигналом — на этом строится
-«оставить в финальном MIDI».
+Виджет рисует ноты и принимает мышь с клавиатурой, а что делать с правками
+решает окно: оно вызывает :mod:`stemscribe.gui.export`, когда пора писать файл.
+
+Управление:
+    клик по ноте        — скрыть/показать (скрытая нота не попадёт в экспорт)
+    протяжка мышью      — выделить рамкой
+    Shift + протяжка    — добавить к выделению
+    Delete              — удалить выделенное
+    H                   — скрыть/показать выделенное
+    Ctrl+Z              — отменить последнюю правку
+    ↑ ↓                 — сдвинуть выделенное на полутон
+    ← →                 — сдвинуть по времени, с Shift — крупнее
+    Ctrl+A              — выделить всё
 """
+
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from .theme import BACKGROUND, BORDER, PANEL, TEXT_DIM, track_color
+from .theme import BORDER, PANEL, TEXT_DIM, track_color
 
 HEADER_HEIGHT = 22
 MIN_LANE = 34
+HISTORY_LIMIT = 30
+CLICK_SLOP = 4
 
 
 @dataclass(slots=True)
 class RollNote:
-    """Нота для рисования: высота, время, длина и её дорожка."""
+    """Нота для рисования и экспорта: высота, время, длина и её дорожка."""
 
     stem: str
     pitch: int
@@ -29,18 +41,20 @@ class RollNote:
     end: float
     velocity: int = 100
     selected: bool = False
-    muted: bool = False
+    hidden: bool = False
 
 
 class PianoRoll(QWidget):
     """Полотно с дорожками и нотами; вертикальная линия — позиция прослушивания."""
 
     selection_changed = Signal()
+    notes_changed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMinimumHeight(260)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._notes: list[RollNote] = []
         self._stems: list[str] = []
         self._duration = 1.0
@@ -49,6 +63,7 @@ class PianoRoll(QWidget):
         self._drag_start: QPoint | None = None
         self._drag_now: QPoint | None = None
         self._hover_stem: str | None = None
+        self._history: list[list[RollNote]] = []
 
     # --- данные ---------------------------------------------------------
 
@@ -56,7 +71,11 @@ class PianoRoll(QWidget):
         self._notes = notes
         self._stems = stems or sorted({note.stem for note in notes})
         self._duration = max(duration, 0.001)
+        self._history.clear()
         self.update()
+
+    def notes(self) -> list[RollNote]:
+        return self._notes
 
     def set_position(self, seconds: float) -> None:
         self._position = max(0.0, min(seconds, self._duration))
@@ -74,6 +93,78 @@ class PianoRoll(QWidget):
             note.selected = False
         self.selection_changed.emit()
         self.update()
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "всего": len(self._notes),
+            "скрыто": sum(1 for note in self._notes if note.hidden),
+            "выделено": sum(1 for note in self._notes if note.selected),
+        }
+
+    # --- правки ---------------------------------------------------------
+
+    def _snapshot(self) -> None:
+        self._history.append([replace(note) for note in self._notes])
+        if len(self._history) > HISTORY_LIMIT:
+            self._history.pop(0)
+
+    def undo(self) -> bool:
+        if not self._history:
+            return False
+        self._notes = self._history.pop()
+        self.notes_changed.emit()
+        self.selection_changed.emit()
+        self.update()
+        return True
+
+    def toggle_hidden_at(self, position: QPoint) -> bool:
+        """Клик по ноте скрывает её или возвращает; по пустому месту — ничего."""
+        index = self._note_index_at(position)
+        if index is None:
+            return False
+        self._snapshot()
+        self._notes[index].hidden = not self._notes[index].hidden
+        self.notes_changed.emit()
+        self.update()
+        return True
+
+    def toggle_hidden_selected(self) -> int:
+        selected = self.selected_notes()
+        if not selected:
+            return 0
+        self._snapshot()
+        target = not all(note.hidden for note in selected)
+        for note in selected:
+            note.hidden = target
+        self.notes_changed.emit()
+        self.update()
+        return len(selected)
+
+    def delete_selected(self) -> int:
+        selected = [note for note in self._notes if note.selected]
+        if not selected:
+            return 0
+        self._snapshot()
+        self._notes = [note for note in self._notes if not note.selected]
+        self.notes_changed.emit()
+        self.selection_changed.emit()
+        self.update()
+        return len(selected)
+
+    def move_selected(self, dt: float = 0.0, dpitch: int = 0) -> int:
+        selected = self.selected_notes()
+        if not selected or (dt == 0.0 and dpitch == 0):
+            return 0
+        self._snapshot()
+        for note in selected:
+            length = note.end - note.start
+            start = max(0.0, min(note.start + dt, self._duration - length))
+            note.start = start
+            note.end = start + length
+            note.pitch = max(0, min(127, note.pitch + dpitch))
+        self.notes_changed.emit()
+        self.update()
+        return len(selected)
 
     # --- геометрия ------------------------------------------------------
 
@@ -97,6 +188,28 @@ class PianoRoll(QWidget):
         span = max(high - low, 1)
         ratio = (pitch - low) / span
         return top + height - 5 - ratio * (height - 14)
+
+    def _ranges(self) -> dict[str, tuple[int, int]]:
+        ranges: dict[str, tuple[int, int]] = {}
+        for note in self._notes:
+            low, high = ranges.get(note.stem, (note.pitch, note.pitch))
+            ranges[note.stem] = (min(low, note.pitch), max(high, note.pitch))
+        return ranges
+
+    def _note_rect(self, note: RollNote, ranges: dict[str, tuple[int, int]]) -> QRectF:
+        low, high = ranges.get(note.stem, (note.pitch, note.pitch))
+        x1 = self._x(note.start)
+        x2 = max(self._x(note.end), x1 + 3.0)
+        y = self._pitch_y(note.stem, note.pitch, low, high)
+        thickness = max(6.0, min(10.0, self._lane_height() / 6.0))
+        return QRectF(x1, y - 2, x2 - x1, thickness)
+
+    def _note_index_at(self, position: QPoint) -> int | None:
+        ranges = self._ranges()
+        for index, note in enumerate(self._notes):
+            if self._note_rect(note, ranges).contains(position):
+                return index
+        return None
 
     # --- рисование ------------------------------------------------------
 
@@ -126,11 +239,12 @@ class PianoRoll(QWidget):
             if stem == self._hover_stem:
                 painter.fillRect(QRectF(0, top, width, height), QColor(255, 255, 255, 10))
             painter.setPen(QColor(TEXT_DIM))
-            painter.drawText(10, top + 15, stem)
+            painter.drawText(10, int(top) + 15, stem)
             painter.setPen(QColor(BORDER))
-            painter.drawLine(0, top, width, top)
+            painter.drawLine(0, int(top), width, int(top))
         painter.setPen(QColor(BORDER))
         painter.drawLine(0, self.height() - 1, width, self.height() - 1)
+
         step = self._time_step()
         if step > 0:
             seconds = 0.0
@@ -143,33 +257,31 @@ class PianoRoll(QWidget):
                 seconds += step
 
     def _draw_notes(self, painter: QPainter) -> None:
-        by_stem: dict[str, list[RollNote]] = {}
+        ranges = self._ranges()
         for note in self._notes:
-            by_stem.setdefault(note.stem, []).append(note)
-        for stem, notes in by_stem.items():
-            if stem not in self._stems:
+            if note.stem not in self._stems:
                 continue
-            low = min(note.pitch for note in notes)
-            high = max(note.pitch for note in notes)
-            base = track_color(stem)
-            for note in notes:
-                x1 = self._x(note.start)
-                x2 = max(self._x(note.end), x1 + 2.0)
-                y = self._pitch_y(stem, note.pitch, low, high)
-                height = max(5.0, min(9.0, self._lane_height() / 6.0))
-                color = QColor(base)
-                if stem in self._muted or note.muted:
-                    color.setAlpha(45)
-                else:
-                    color.setAlpha(235 if not note.selected else 255)
-                rect = QRectF(x1, y, x2 - x1, height)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(color))
+            rect = self._note_rect(note, ranges)
+            color = QColor(track_color(note.stem))
+            if note.stem in self._muted:
+                color.setAlpha(40)
+            elif note.hidden:
+                color.setAlpha(55)
+            else:
+                color.setAlpha(235)
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(color))
+            painter.drawRoundedRect(rect, 2.0, 2.0)
+
+            if note.hidden:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#e06c6c"), 1.0, Qt.PenStyle.DashLine))
                 painter.drawRoundedRect(rect, 2.0, 2.0)
-                if note.selected:
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.setPen(QPen(QColor("#ffffff"), 1.2))
-                    painter.drawRoundedRect(rect, 2.0, 2.0)
+            if note.selected:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#ffffff"), 1.2))
+                painter.drawRoundedRect(rect, 2.0, 2.0)
 
     def _time_step(self) -> float:
         """Шаг вертикальной сетки: чтобы подписей было 8–14 на всю ширину."""
@@ -195,6 +307,7 @@ class PianoRoll(QWidget):
     # --- мышь -----------------------------------------------------------
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        self.setFocus()
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_start = event.position().toPoint()
             self._drag_now = self._drag_start
@@ -202,8 +315,8 @@ class PianoRoll(QWidget):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         position = event.position().toPoint()
-        index = (position.y() - HEADER_HEIGHT) // LANE_HEIGHT
-        stem = self._stems[int(index)] if 0 <= index < len(self._stems) else None
+        lane = int((position.y() - HEADER_HEIGHT) // self._lane_height())
+        stem = self._stems[lane] if 0 <= lane < len(self._stems) else None
         if stem != self._hover_stem:
             self._hover_stem = stem
             self.update()
@@ -214,20 +327,67 @@ class PianoRoll(QWidget):
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self._drag_start is None:
             return
-        rect = QRectF(self._drag_start, event.position().toPoint()).normalized()
+        start = self._drag_start
+        finish = event.position().toPoint()
+        self._drag_start = None
+        self._drag_now = None
+
+        moved = (abs(finish.x() - start.x()) > CLICK_SLOP
+                 or abs(finish.y() - start.y()) > CLICK_SLOP)
+        if not moved:
+            if self.toggle_hidden_at(finish):
+                return
+            self.clear_selection()
+            return
+
+        rect = QRectF(start, finish).normalized()
         additive = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if not additive:
             for note in self._notes:
                 note.selected = False
+        ranges = self._ranges()
         for note in self._notes:
             if note.stem not in self._stems:
                 continue
-            y = self._pitch_y(note.stem, note.pitch, note.pitch, note.pitch + 1)
-            rect_note = QRectF(self._x(note.start), y - 2,
-                              max(self._x(note.end) - self._x(note.start), 2.0), 9)
-            if rect.intersects(rect_note):
+            if rect.intersects(self._note_rect(note, ranges)):
                 note.selected = True
-        self._drag_start = None
-        self._drag_now = None
         self.selection_changed.emit()
         self.update()
+
+    # --- клавиатура -----------------------------------------------------
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        modifiers = event.modifiers()
+        step = self._duration / 64.0
+
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            if self.delete_selected():
+                return
+        elif key == Qt.Key.Key_Z and modifiers & Qt.KeyboardModifier.ControlModifier:
+            if self.undo():
+                return
+        elif key == Qt.Key.Key_H:
+            if self.toggle_hidden_selected():
+                return
+        elif key == Qt.Key.Key_Up:
+            if self.move_selected(dpitch=1):
+                return
+        elif key == Qt.Key.Key_Down:
+            if self.move_selected(dpitch=-1):
+                return
+        elif key == Qt.Key.Key_Left:
+            delta = -step * (4 if modifiers & Qt.KeyboardModifier.ShiftModifier else 1)
+            if self.move_selected(dt=delta):
+                return
+        elif key == Qt.Key.Key_Right:
+            delta = step * (4 if modifiers & Qt.KeyboardModifier.ShiftModifier else 1)
+            if self.move_selected(dt=delta):
+                return
+        elif key == Qt.Key.Key_A and modifiers & Qt.KeyboardModifier.ControlModifier:
+            for note in self._notes:
+                note.selected = True
+            self.selection_changed.emit()
+            self.update()
+            return
+        super().keyPressEvent(event)
