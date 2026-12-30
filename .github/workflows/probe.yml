@@ -1,0 +1,16 @@
+name: Probe
+
+# Проверка: запускаются ли вообще раннеры на этом репозитории.
+# Одна задача на ubuntu за пару секунд — если и она висит в очереди,
+# дело не в Windows, а в настройках аккаунта.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: echo
+        run: echo "runner works"
