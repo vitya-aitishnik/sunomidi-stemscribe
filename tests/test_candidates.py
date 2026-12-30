@@ -44,7 +44,7 @@ def test_unsupported_short_note_is_dropped(tmp_path: Path) -> None:
 
 def test_unsupported_long_note_survives_with_a_flag(tmp_path: Path) -> None:
     path = _clicks(tmp_path)
-    events = [(0.35, 0.55, 60, 0.9)]
+    events = [(0.35, 0.80, 60, 0.9)]
 
     notes = candidate_notes(path, Settings(), predictor=lambda _p: events)
 

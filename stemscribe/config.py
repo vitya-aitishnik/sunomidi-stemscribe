@@ -1741,7 +1741,7 @@ class CandidateSettings:
     #: Атака в аудио ближе этого — нота считается поддержанной.
     support_tol_s: float = 0.05
     #: Нота длиннее этого остаётся даже без поддержки: это явно сыгранное.
-    support_min_len_s: float = 0.10
+    support_min_len_s: float = 0.30
 
     def __post_init__(self) -> None:
         if not 0.0 < self.onset_threshold <= 1.0 or not 0.0 < self.frame_threshold <= 1.0:

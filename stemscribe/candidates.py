@@ -117,5 +117,10 @@ def _low_threshold_settings(settings: Settings):
         settings.melodic,
         onset_threshold=settings.candidates.onset_threshold,
         frame_threshold=settings.candidates.frame_threshold,
-        min_note_s=settings.candidates.min_note_ms / 1000.0,
+        # Порог минимальной длины не может быть меньше окна «одна и та же
+        # атака»: иначе настройки противоречат друг другу и падают на проверке.
+        min_note_s=max(
+            settings.candidates.min_note_ms / 1000.0,
+            settings.melodic.same_onset_s + 0.005,
+        ),
     )
