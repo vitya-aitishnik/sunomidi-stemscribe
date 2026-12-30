@@ -162,6 +162,8 @@ REASON_SHORT_QUIET: Final[str] = "short_quiet"
 
 #: Reject reason of a note outside the key, dropped by the key filter.
 REASON_OUT_OF_KEY: Final[str] = "out_of_key"
+#: нота в полутоне внутри длинной: качание вибрато, а не второй удар.
+REASON_VIBRATO: Final[str] = "vibrato_splinter"
 
 #: Reject reason of a melodic note still shorter than the sweep's threshold after every
 #: other rule had its chance to save it (``--drop-short``).
@@ -906,6 +908,97 @@ class KeyFilterReport:
             "flagged": self.flagged,
             "warning": self.warning,
         }
+
+
+@dataclass(slots=True)
+class VibratoReport:
+    """What the vibrato pass removed — written into ``humanize.json``."""
+
+    ratio: float = 2.0
+    overlap_share: float = 0.5
+    removed: list[dict[str, Any]] = field(default_factory=list)
+    per_stem: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def removed_total(self) -> int:
+        """Сколько нот убрано как осколки вибрато."""
+        return len(self.removed)
+
+    def as_dict(self) -> dict[str, Any]:
+        """Payload of the ``vibrato`` block."""
+        return {
+            "ratio": self.ratio,
+            "overlap_share": self.overlap_share,
+            "removed_total": len(self.removed),
+            "per_stem": dict(self.per_stem),
+            "removed": self.removed,
+        }
+
+
+def drop_vibrato_splinters(
+    notes: Sequence[NoteEvent],
+    *,
+    ratio: float = 2.0,
+    overlap_share: float = 0.5,
+    stems: Sequence[str] | None = None,
+) -> VibratoReport:
+    """Убрать ноту, которая в полутоне от длинной и звучит внутри неё.
+
+    Почему: вибрато на гитаре качается на полтона, и basic-pitch принимает
+    верхнюю половину качания за отдельные короткие ноты в полутоне. Владелец
+    слышит это как «ноты мимо лада», хотя обе высоты в гамме.  На треке 3:14
+    таких осколков 17 из 606 нот, и именно они попадают в спорные места
+    (7.48 и 7.68 — три коротких B3 поверх выдержанного A#3).
+
+    Правило: сосед по полутону, у которого длительность минимум в ``ratio``
+    раз меньше и который перекрыт длинной нотой минимум на ``overlap_share``
+    своей длины, — не вторая нота, а качание первой.
+    """
+    report = VibratoReport(ratio=ratio, overlap_share=overlap_share)
+    alive = [
+        note
+        for note in notes
+        if not note.rejected and (stems is None or note.stem in stems)
+    ]
+    alive.sort(key=lambda note: (note.start, note.pitch))
+    for index, short_note in enumerate(alive):
+        if short_note.rejected:
+            continue
+        span = short_note.end - short_note.start
+        if span <= 0.0:
+            continue
+        for other in alive:
+            if other is short_note or other.rejected:
+                continue
+            if abs(other.pitch - short_note.pitch) != 1:
+                continue
+            host_span = other.end - other.start
+            if host_span < span * ratio:
+                continue
+            # Осколок вибрато всегда короче четверти и появляется уже ВНУТРИ
+            # длинной ноты, а не на её атаке: иначе это аккорд из полутонов,
+            # а такое бывает в реальной музыке и трогать его нельзя.
+            if span > 0.30 or host_span < 0.50:
+                continue
+            if short_note.start - other.start < 0.10:
+                continue
+            overlap = min(other.end, short_note.end) - max(other.start, short_note.start)
+            if overlap <= 0.0 or overlap / span < overlap_share:
+                continue
+            _drop(short_note, REASON_VIBRATO)
+            report.removed.append(
+                {
+                    "stem": short_note.stem,
+                    "pitch": short_note.pitch,
+                    "start": round(short_note.start, 3),
+                    "duration_ms": round(span * 1000.0, 1),
+                    "host_pitch": other.pitch,
+                    "host_start": round(other.start, 3),
+                }
+            )
+            report.per_stem[short_note.stem] = report.per_stem.get(short_note.stem, 0) + 1
+            break
+    return report
 
 
 def filter_by_key(
@@ -3908,6 +4001,8 @@ class HumanizeStats:
     #: stem -> counters, offsets and role; see :meth:`as_dict`.
     stems: dict[str, dict[str, Any]] = field(default_factory=dict)
     totals: dict[str, Any] = field(default_factory=dict)
+    #: what the vibrato pass did; see :class:`VibratoReport`.
+    vibrato: dict[str, Any] = field(default_factory=dict)
     #: what the key filter did; see :class:`KeyFilterReport`.
     key_filter: dict[str, Any] = field(default_factory=dict)
     #: what the register filter did — notes impossible on the instrument; see
@@ -3950,6 +4045,7 @@ class HumanizeStats:
             "stems": self.stems,
             "totals": self.totals,
             "acceptance": self.acceptance(),
+            "vibrato": self.vibrato,
             "key_filter": self.key_filter,
             "pitch_range": self.pitch_range,
             "drop_short": self.drop_short,
@@ -4422,7 +4518,32 @@ def humanize(
         features=features,
     )
 
-    # 3. KEY FILTER — opt-in, against the tonality of the analysis.  It runs before
+    # 3. VIBRATO — a semitone splinter inside a long note is one note, not two.
+    #    Измерено на треке: гитарное вибрато качается на полтона, и basic-pitch
+    #    выдаёт верхнюю половину качания отдельными короткими нотами в полутоне.
+    #    Владелец слышит это как «ноты мимо лада» (7.48 и 7.68 в треке 3:14).
+    vibrato_report = VibratoReport(ratio=config.vibrato_ratio,
+                                   overlap_share=config.vibrato_overlap_share)
+    for plan in plans:
+        if not plan.stems or not plan.config.vibrato_filter:
+            continue
+        part = drop_vibrato_splinters(
+            notes,
+            ratio=config.vibrato_ratio,
+            overlap_share=config.vibrato_overlap_share,
+            stems=plan.stems,
+        )
+        vibrato_report.removed.extend(part.removed)
+        for stem, count in part.per_stem.items():
+            vibrato_report.per_stem[stem] = vibrato_report.per_stem.get(stem, 0) + count
+    if vibrato_report.removed_total:
+        _emit(
+            progress,
+            f"нормализация: вибрато — убрано {vibrato_report.removed_total} осколков "
+            f"(нота в полутоне внутри длинной)",
+        )
+
+    # 4. KEY FILTER — opt-in, against the tonality of the analysis.  It runs before
     #    MIN_DUR on purpose: "shorter than a unit" is measured on the note as it is
     #    transcribed, and after MIN_DUR no note is short any more.  Under the policies
     #    each plan filters with its own mode: ``strict`` for ``other`` and ``bass``,
@@ -4686,6 +4807,7 @@ def humanize(
     stats.stem_policies = stem_policy_block(
         notes, config, policies, bpm=thresholds.bpm, quantize=mode
     )
+    stats.vibrato = vibrato_report.as_dict()
     stats.key_filter = key_report.as_dict()
     stats.pitch_range = range_report.as_dict()
     stats.drop_short = drop_report.as_dict()

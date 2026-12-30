@@ -160,6 +160,7 @@ STEM_POLICY_FIELDS: Final[tuple[str, ...]] = (
     "key_filter",
     "split_basis",
     "merge_same_pitch",
+    "vibrato_filter",
 )
 
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
@@ -907,6 +908,16 @@ class HumanizeSettings:
     #: нота вне лада длиннее этого остаётся в файле с флагом ``out_of_key``:
     #: длинная чужая ступень — это педаль или блюзовая нота, а не мусор.
     key_filter_keep_long_s: float = 0.12
+    #: Вибрато: во сколько раз длинная нота должна быть длиннее осколка в полутоне,
+    #: чтобы осколок считался качанием (измерено на треке: 2.0 ловит 17 из 606).
+    vibrato_ratio: float = 2.0
+    #: и какую долю осколка должна перекрывать длинная нота.
+    vibrato_overlap_share: float = 0.5
+    #: выключать ли полутоновые осколки вибрато. По умолчанию **выключено**:
+    #: отличить качание от хроматического проходящего тона без аудио нельзя,
+    #: поэтому правило включается политикой конкретного инструмента (гитара).
+    vibrato_filter: bool = False
+
 
     #: DROP SHORT: ``safe`` (default), ``strict`` or ``off``.  The **last** stage of
     #: the cleanup, after MERGE, LEGATO, MIN_DUR and LEGATO-TOUCH have had their turn:
@@ -1343,6 +1354,8 @@ class StemPolicy:
     #: повторный удар по той же струне/ноте — это ритм, и склейка съедает его
     #: целиком (измерено: 305 нот pyin → 110 после уборки). ``None`` — как в песне.
     merge_same_pitch: bool | None = None
+    #: убирать полутоновые осколки вибрато у этого инструмента (гитара).
+    vibrato_filter: bool | None = None
     #: lowest and highest MIDI pitch the instrument can physically play.  A note
     #: outside it is a harmonic the transcriber took for a fundamental (E7 on a
     #: guitar) and is dropped by the stage with ``out_of_range`` instead of being
@@ -1472,6 +1485,19 @@ SOFT_STEM_POLICY: Final[StemPolicy] = StemPolicy(
     pitch_range=GUITAR_PITCH_RANGE,
 )
 
+#: ``guitar``: та же мягкая рука, но с выключением полутоновых осколков вибрато.
+#: Вибрато качается на полтона, и basic-pitch выдаёт верх качания отдельными
+#: короткими нотами — на слух это «нота мимо лада». У пианино вибрато нет,
+#: поэтому у него правило выключено.
+GUITAR_STEM_POLICY: Final[StemPolicy] = StemPolicy(
+    "soft",
+    play_speed="normal",
+    drop_short="safe",
+    key_filter="safe",
+    pitch_range=GUITAR_PITCH_RANGE,
+    vibrato_filter=True,
+)
+
 #: ``piano``: the same soft hand on a much wider keyboard.  A separate object only
 #: because of the register — the four cleanup knobs are the soft row of the table.
 PIANO_STEM_POLICY: Final[StemPolicy] = StemPolicy(
@@ -1546,7 +1572,7 @@ DEFAULT_STEM_POLICIES: Final[dict[str, StemPolicy]] = {
     "other": STRICT_STEM_POLICY,
     "other.pad": STRICT_STEM_POLICY,
     "pad": STRICT_STEM_POLICY,
-    "guitar": SOFT_STEM_POLICY,
+    "guitar": GUITAR_STEM_POLICY,
     "piano": PIANO_STEM_POLICY,
     "bass": BASS_STEM_POLICY,
     "drums": NO_STEM_POLICY,
