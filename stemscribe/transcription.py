@@ -189,7 +189,9 @@ def transcribe_stems(
     *not* judged empty — the transcriber reports it with its own hint.
 
     ``predictor`` is passed down to basic-pitch; the tests inject a fake so that
-    no model is loaded.
+    no model is loaded. Пока ``predictor`` передан, бас тоже идёт через него:
+    это точка подмены мелодической модели, и подменять половину пути странно.
+    Настоящий прогон (``predictor=None``) ведёт бас по основному тону.
     """
     result = TranscriptionResult(song_stem_names=tuple(separation.names()))
     for stem in separation.stems:
@@ -204,10 +206,37 @@ def transcribe_stems(
             result.levels[stem.name] = level
             continue
         if stem.name in DRUM_STEM_NAMES:
-            result.notes.extend(transcribe_drums(stem, settings, progress=progress))
-            result.models[stem.name] = "onsets+spectral-classifier"
+            engine = drum_engine(settings)
+            if engine == "adtof":
+                from .drums_ml import transcribe_drums_ml  # noqa: PLC0415
+
+                result.notes.extend(
+                    transcribe_drums_ml(stem.path, settings, stem_name=stem.name,
+                                        progress=progress)
+                )
+                result.models[stem.name] = "adtof"
+            else:
+                result.notes.extend(transcribe_drums(stem, settings, progress=progress))
+                result.models[stem.name] = "onsets+spectral-classifier"
             continue
         if stem.name in MONOPHONIC_STEM_NAMES:
+            if stem.name == "bass" and settings.bass.engine == "pyin" and predictor is None:
+                from .bass import transcribe_bass_f0  # noqa: PLC0415
+
+                if stem.path is None:
+                    result.failed[stem.name] = (
+                        f"у стема {stem.name!r} нет файла: бас не транскрибируется"
+                    )
+                    continue
+                try:
+                    notes = transcribe_bass_f0(stem.path, settings, stem_name=stem.name,
+                                               progress=progress)
+                except TranscriptionError as exc:
+                    result.failed[stem.name] = str(exc)
+                    continue
+                result.notes.extend(notes)
+                result.models[stem.name] = "pyin+onsets"
+                continue
             run_one = transcribe_monophonic
         else:
             # ``other``, ``piano`` and ``guitar``: chords are legitimate on these
@@ -223,6 +252,22 @@ def transcribe_stems(
         result.notes.extend(notes)
         result.models[stem.name] = MELODIC_MODEL
     return result
+
+
+def drum_engine(settings: Settings) -> str:
+    """Чем транскрибировать барабаны: ``adtof`` или ``classic``.
+
+    ``auto`` — модель, если пакет установлен, иначе правила: тихий откат здесь
+    правильный, потому что без ADTOF конвейер обязан остаться рабочим. Явное
+    ``adtof`` отката не делает: если человек попросил модель, а её нет, это
+    ошибка, а не другой результат.
+    """
+    choice = str(settings.drums.engine).strip().lower()
+    if choice != "auto":
+        return choice
+    from .drums_ml import adtof_available  # noqa: PLC0415
+
+    return "adtof" if adtof_available() else "classic"
 
 
 def measure_stem(path: Path | str | None) -> StemLevel | None:

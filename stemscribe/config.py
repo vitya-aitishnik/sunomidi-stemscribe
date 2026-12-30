@@ -320,6 +320,10 @@ class ConflictSettings:
             raise ValueError(f"min_confidence must be in [0, 1], got {self.min_confidence}")
 
 
+#: Какие движки барабанов существуют: правила, обученная модель, выбор по наличию.
+DRUM_ENGINES: tuple[str, ...] = ("auto", "classic", "adtof")
+
+
 @dataclass(slots=True, frozen=True)
 class DrumSettings:
     """Tunables of the M3 drum classifier (see :mod:`stemscribe.drums`).
@@ -382,6 +386,23 @@ class DrumSettings:
     #: hits quieter than this share of the stem's p95 peak are bleed, not hits.
     min_peak_ratio: float = 0.01
 
+    #: Каким движком транскрибировать барабаны: ``auto`` — ADTOF, если он
+    #: установлен, иначе классификатор; ``adtof`` — только модель (неустановленная
+    #: модель тогда ошибка, а не тихий откат); ``classic`` — только правила.
+    engine: str = "auto"
+    #: Пороги пик-пика ADTOF, по одному на класс (бочка, снейр, хэт, том, тарелка).
+    adtof_thresholds: str = "0.22,0.24,0.32,0.22,0.30"
+    #: ``cpu`` или ``cuda``; CPU хватает: одна CRNN на трёхминутный стем — секунды.
+    adtof_device: str = "cpu"
+    #: Частота кадров активаций модели; менять только вместе с весами.
+    adtof_fps: int = 100
+    #: Сдвиг всех событий модели, секунды. Измерено на размеченном такте: ADTOF
+    #: ставит удары на ~20 мс раньше, чем они слышны, сдвиг постоянный.
+    adtof_shift_s: float = 0.020
+    #: Длина ноты-удара в MIDI; сам удар — точка, длительность нужна только
+    #: для редактора.
+    adtof_note_s: float = 0.1
+
     def __post_init__(self) -> None:
         bands = (self.kick_band, self.body_band, self.mid_band, self.high_band)
         for name, (low, high) in zip(("kick", "body", "mid", "high"), bands):
@@ -389,6 +410,13 @@ class DrumSettings:
                 raise ValueError(f"{name} band must satisfy 0 < low < high, got {low}..{high}")
         if not 0.0 <= self.min_peak_ratio < 1.0:
             raise ValueError(f"min_peak_ratio must be in [0, 1), got {self.min_peak_ratio}")
+        if self.engine not in DRUM_ENGINES:
+            expected = ", ".join(DRUM_ENGINES)
+            raise ValueError(f"drum engine must be one of {expected}, got {self.engine!r}")
+        if self.adtof_device not in ("cpu", "cuda"):
+            raise ValueError(f"adtof_device must be 'cpu' or 'cuda', got {self.adtof_device!r}")
+        if self.adtof_note_s <= 0.0:
+            raise ValueError(f"adtof_note_s must be positive, got {self.adtof_note_s}")
         if self.hop_length < 1 or self.n_fft < self.hop_length:
             raise ValueError(
                 f"need n_fft >= hop_length >= 1, got {self.n_fft} and {self.hop_length}"
@@ -1692,6 +1720,49 @@ class StemPolicySettings:
         )
 
 
+#: Движки баса: правила basic-pitch (``classic``) и поток основного тона (``pyin``).
+BASS_ENGINES: tuple[str, ...] = ("classic", "pyin")
+
+
+@dataclass(slots=True, frozen=True)
+class BassSettings:
+    """Настройки басового пути по основному тону (см. :mod:`stemscribe.bass`).
+
+    Бас монофонический, и это единственный стем, где питч-трекер честнее
+    полифонической модели: basic-pitch на басу переоценивает ноты вдвое.
+    """
+
+    #: ``pyin`` — поток основного тона (по умолчанию), ``classic`` — basic-pitch.
+    engine: str = "pyin"
+    #: Диапазон основного тона: от контрабасового E1 до верха баса.
+    fmin_hz: float = 30.0
+    fmax_hz: float = 220.0
+    #: Кадр и шаг питч-трекера: 256 при 22.05 кГц — 11.6 мс, точнее не нужно.
+    hop_length: int = 256
+    frame_length: int = 2048
+    #: Пауза, после которой нота считается законченной.
+    join_gap_s: float = 0.030
+    #: Короче этого — щелчок трекера, а не нота.
+    min_len_s: float = 0.040
+    #: Детектор атак для повторных ударов той же ноты.
+    onset_hop: int = 256
+    onset_delta: float = 0.10
+    onset_wait: int = 4
+    #: Запас от краёв ноты: ближе к атаке удар не режет.
+    split_margin_s: float = 0.050
+
+    def __post_init__(self) -> None:
+        if self.engine not in BASS_ENGINES:
+            expected = ", ".join(BASS_ENGINES)
+            raise ValueError(f"bass engine must be one of {expected}, got {self.engine!r}")
+        if not 0.0 < self.fmin_hz < self.fmax_hz:
+            raise ValueError(
+                f"need 0 < fmin_hz < fmax_hz, got {self.fmin_hz} and {self.fmax_hz}"
+            )
+        if self.min_len_s <= 0.0 or self.join_gap_s < 0.0 or self.split_margin_s < 0.0:
+            raise ValueError("min_len_s must be positive, gaps cannot be negative")
+
+
 @dataclass(slots=True)
 class Settings:
     """Full configuration of one pipeline run."""
@@ -1701,6 +1772,8 @@ class Settings:
     conflicts: ConflictSettings = field(default_factory=ConflictSettings)
     drums: DrumSettings = field(default_factory=DrumSettings)
     melodic: MelodicSettings = field(default_factory=MelodicSettings)
+    #: бас отдельно: монофонический инструмент, свой путь по основному тону.
+    bass: BassSettings = field(default_factory=BassSettings)
     #: auto-skip of stems with no content (RMS/peak floors), any stem.
     gate: StemGateSettings = field(default_factory=StemGateSettings)
     humanize: HumanizeSettings = field(default_factory=HumanizeSettings)
