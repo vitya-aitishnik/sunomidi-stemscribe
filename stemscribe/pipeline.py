@@ -289,6 +289,28 @@ class Pipeline:
         )
         return report
 
+    def _write_candidates(self, song: Path, stem: str, report: MelodicRunReport) -> None:
+        """Записать ``<stem>.candidates.mid`` рядом с играбельным файлом.
+
+        Кандидаты не заменяют обычный файл: они показывают, что модель слышала,
+        и остаются отдельным треком, который владелец разбирает руками.
+        """
+        from .candidates import CANDIDATE_SUFFIX, candidate_notes  # noqa: PLC0415
+
+        source = report.separation.by_name(stem) if report.separation else None
+        if source is None or source.path is None:
+            return
+        notes = candidate_notes(
+            source.path, self.settings, stem_name=stem, progress=self._progress
+        )
+        if not notes:
+            return
+        target = self.settings.midi_dir(song) / f"{stem}{CANDIDATE_SUFFIX}.mid"
+        self._notify(f"{stem}: кандидатный файл в MIDI")
+        report.midi_paths[f"{stem}{CANDIDATE_SUFFIX}"] = write_melodic_midi(
+            notes, target, bpm=report.bpm, name=f"{stem}{CANDIDATE_SUFFIX}"
+        )
+
     def melodic_to_midi(self, song: Path) -> MelodicRunReport:
         """Full melodic path: stems -> basic-pitch -> rules -> per-stem MIDI (M4).
 
@@ -344,6 +366,8 @@ class Pipeline:
                 bpm=report.bpm,
                 model=report.models.get(stem, ""),
             )
+            if self.settings.candidates.enabled:
+                self._write_candidates(path, stem, report)
 
         report.elapsed_s = time.perf_counter() - started
         self._notify(
@@ -563,6 +587,24 @@ class Pipeline:
         finally:
             timings[name] = time.perf_counter() - started
 
+    def _write_candidates_for_run(self, song: Path, report: RunReport) -> None:
+        """Кандидатные файлы в полном прогоне: по одному на мелодический стем."""
+        from .candidates import CANDIDATE_SUFFIX, candidate_notes  # noqa: PLC0415
+
+        bpm = float(getattr(report.analysis, "bpm", 0.0) or 120.0)
+        for stem in report.separation.stems if report.separation else ():
+            if stem.name in VOCAL_STEM_NAMES or stem.name in DRUM_STEM_NAMES:
+                continue
+            if stem.path is None:
+                continue
+            notes = candidate_notes(stem.path, self.settings, stem_name=stem.name,
+                                    progress=self._progress)
+            if not notes:
+                continue
+            target = self.settings.midi_dir(song) / f"{stem.name}{CANDIDATE_SUFFIX}.mid"
+            self._notify(f"{stem.name}: кандидатный файл в MIDI")
+            write_melodic_midi(notes, target, bpm=bpm, name=f"{stem.name}{CANDIDATE_SUFFIX}")
+
     def run(self, song: Path, *, markers: bool = False) -> RunReport:
         """Run the whole pipeline for one song and return a report.
 
@@ -617,6 +659,8 @@ class Pipeline:
                     skipped=report.transcription.skipped_payload(),
                 ),
             )
+            if self.settings.candidates.enabled and report.separation is not None:
+                stage("candidates", lambda: self._write_candidates_for_run(path, report))
 
         report.elapsed_s = time.perf_counter() - started
         if report.ready:

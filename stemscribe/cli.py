@@ -315,6 +315,16 @@ def build_parser() -> argparse.ArgumentParser:
                      "Явный флаг (--play-speed, --drop-short, --key-filter, "
                      "--split-basis) сильнее политики и помечается в humanize.json",
             )
+            sub.add_argument(
+                "--candidates",
+                action="store_true",
+                default=None,
+                help="рядом с каждым играбельным <стем>.mid писать "
+                     "<стем>.candidates.mid — проход basic-pitch с низким порогом "
+                     "(0.3/0.2), отфильтрованный по поддержке в аудио: там видны "
+                     "ноты и повторные удары, которые уборка всё равно снимет. "
+                     "Второй файл, а не замена: обычный остаётся играбельным",
+            )
     return parser
 
 
@@ -349,6 +359,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         split_basis=getattr(args, "split_basis", None),
         stem_policies=getattr(args, "stem_policies", None),
         preset=getattr(args, "preset", None),
+        candidates=getattr(args, "candidates", None),
     )
 
 

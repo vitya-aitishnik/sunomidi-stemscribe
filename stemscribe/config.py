@@ -1725,6 +1725,32 @@ BASS_ENGINES: tuple[str, ...] = ("classic", "pyin")
 
 
 @dataclass(slots=True, frozen=True)
+class CandidateSettings:
+    """Кандидатный проход: второй, «черновой» файл рядом с играбельным.
+
+    Низкий порог находит больше нот и больше атак, но и мусора; поэтому
+    кандидаты фильтруются по поддержке в аудио. Смысл — показать владельцу то,
+    что модель слышала, но что правила уборки всё равно снимут.
+    """
+
+    enabled: bool = False
+    #: Пороги basic-pitch: ниже обычных (0.5/0.3), иначе проход бесполезен.
+    onset_threshold: float = 0.3
+    frame_threshold: float = 0.2
+    min_note_ms: float = 30.0
+    #: Атака в аудио ближе этого — нота считается поддержанной.
+    support_tol_s: float = 0.05
+    #: Нота длиннее этого остаётся даже без поддержки: это явно сыгранное.
+    support_min_len_s: float = 0.10
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.onset_threshold <= 1.0 or not 0.0 < self.frame_threshold <= 1.0:
+            raise ValueError("candidate thresholds must be in (0, 1]")
+        if self.min_note_ms <= 0.0 or self.support_min_len_s <= 0.0:
+            raise ValueError("candidate lengths must be positive")
+
+
+@dataclass(slots=True, frozen=True)
 class BassSettings:
     """Настройки басового пути по основному тону (см. :mod:`stemscribe.bass`).
 
@@ -1774,6 +1800,8 @@ class Settings:
     melodic: MelodicSettings = field(default_factory=MelodicSettings)
     #: бас отдельно: монофонический инструмент, свой путь по основному тону.
     bass: BassSettings = field(default_factory=BassSettings)
+    #: кандидатный проход: второй файл рядом с играбельным (по флагу).
+    candidates: CandidateSettings = field(default_factory=CandidateSettings)
     #: auto-skip of stems with no content (RMS/peak floors), any stem.
     gate: StemGateSettings = field(default_factory=StemGateSettings)
     humanize: HumanizeSettings = field(default_factory=HumanizeSettings)
@@ -1938,7 +1966,8 @@ class Settings:
                  split_duration: str | float | None = None,
                  split_basis: str | None = None,
                  stem_policies: str | None = None,
-                 preset: str | None = None) -> Settings:
+                 preset: str | None = None,
+                 candidates: bool | None = None) -> Settings:
         """Build settings from already-parsed command line options.
 
         A cleanup flag that was typed locks its field against the per-stem policies
@@ -1990,6 +2019,10 @@ class Settings:
         if split_basis is not None:
             settings.humanize = replace(settings.humanize, split_basis=split_basis)
             locked.append("split_basis")
+        if candidates is not None:
+            # Кандидатный проход — второй файл рядом, он не меняет раскладку
+            # обычных дорожек, поэтому политик не касается.
+            settings.candidates = replace(settings.candidates, enabled=bool(candidates))
         if mode == "simple":
             if settings.humanize.split_basis != "off":
                 raise UsageError(
