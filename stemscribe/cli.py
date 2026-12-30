@@ -325,6 +325,16 @@ def build_parser() -> argparse.ArgumentParser:
                      "ноты и повторные удары, которые уборка всё равно снимет. "
                      "Второй файл, а не замена: обычный остаётся играбельным",
             )
+            sub.add_argument(
+                "--key",
+                metavar="ТОНАЛЬНОСТЬ",
+                default=None,
+                help="тональность песни вручную: G#m, Bb minor, C. Машинная оценка "
+                     "слышит лад хуже владельца, а фильтр по ладу удаляет ноты, "
+                     "поэтому ручной ответ главнее. По умолчанию лад считается "
+                     "по гармоническим стемам (бас, other, гитара, пианино), "
+                     "а не по миксу с вокалом",
+            )
     return parser
 
 
@@ -360,6 +370,7 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         stem_policies=getattr(args, "stem_policies", None),
         preset=getattr(args, "preset", None),
         candidates=getattr(args, "candidates", None),
+        key_override=getattr(args, "key", None),
     )
 
 

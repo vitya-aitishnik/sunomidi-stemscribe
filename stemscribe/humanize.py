@@ -874,12 +874,20 @@ class KeyFilterReport:
     #: every dropped note, so the owner can put one back by hand.
     removed: list[dict[str, Any]] = field(default_factory=list)
     per_stem: dict[str, int] = field(default_factory=dict)
+    #: ноты вне лада, которые остались в файле с флагом «проверь ушами».
+    flagged: list[dict[str, Any]] = field(default_factory=list)
+    per_stem_flagged: dict[str, int] = field(default_factory=dict)
     warning: str | None = None
 
     @property
     def removed_total(self) -> int:
         """How many notes the filter dropped."""
         return len(self.removed)
+
+    @property
+    def flagged_total(self) -> int:
+        """Сколько нот вне лада осталось в файле с флагом."""
+        return len(self.flagged)
 
     def as_dict(self) -> dict[str, Any]:
         """Payload of the ``key_filter`` block: mode, key, what went, why."""
@@ -893,6 +901,9 @@ class KeyFilterReport:
             "removed_total": len(self.removed),
             "per_stem": dict(self.per_stem),
             "removed": self.removed,
+            "flagged_total": len(self.flagged),
+            "per_stem_flagged": dict(self.per_stem_flagged),
+            "flagged": self.flagged,
             "warning": self.warning,
         }
 
@@ -904,6 +915,7 @@ def filter_by_key(
     unit_s: float,
     key: KeyEstimate | None,
     confidence_min: float = 0.60,
+    long_note_s: float = 0.12,
     stems: Sequence[str] | None = None,
 ) -> KeyFilterReport:
     """Drop notes outside the key of the song, in the way the owner asked for.
@@ -958,7 +970,24 @@ def filter_by_key(
         for note in sorted(group, key=lambda item: item.start):
             if note.pitch % 12 in scale:
                 continue
-            if mode == "safe" and (
+            if mode == "smart":
+                if note.duration >= long_note_s:
+                    # Длинная нота вне лада — педаль, блюзовая нота или верно
+                    # сыгранная чужая ступень. Удалять её нельзя, как и молчать о
+                    # ней: нота остаётся в файле, а флаг говорит «проверь ушами».
+                    _flag(note, "out_of_key")
+                    report.flagged.append(
+                        {
+                            "stem": stem,
+                            "pitch": note.pitch,
+                            "start": round(note.start, 3),
+                            "velocity": note.velocity,
+                            "duration_ms": round(note.duration * 1000.0, 1),
+                        }
+                    )
+                    report.per_stem_flagged[stem] = report.per_stem_flagged.get(stem, 0) + 1
+                    continue
+            elif mode == "safe" and (
                 note.duration >= unit_s or note.velocity >= medians[stem]
             ):
                 continue
@@ -4405,6 +4434,7 @@ def humanize(
             unit_s=thresholds.unit_s,
             key=analysis.key if analysis is not None else None,
             confidence_min=config.key_confidence_min,
+            long_note_s=config.key_filter_keep_long_s,
             stems=plan.stems,
         )
         for plan in plans
@@ -5076,6 +5106,12 @@ def _drop(note: NoteEvent, reason: str) -> None:
     note.rejected = True
     note.reject_reason = note.reject_reason or reason
     note.confidence = 0.0
+
+
+def _flag(note: NoteEvent, label: str) -> None:
+    """Пометить ноту, не выбрасывая её: владелец видит спорное, а не теряет молча."""
+    if label not in note.flags:
+        note.flags = (*note.flags, label)
 
 
 def _humanize_settings(settings: Settings | HumanizeSettings | None) -> HumanizeSettings:

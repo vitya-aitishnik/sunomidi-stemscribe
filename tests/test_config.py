@@ -299,7 +299,7 @@ def test_the_owner_s_table_is_the_default_and_on_by_default() -> None:
     assert piano.pitch_range == (21, 108)      # A0..C8
 
     bass = DEFAULT_STEM_POLICIES["bass"]
-    assert (bass.play_speed, bass.drop_short, bass.key_filter) == ("slow", "safe", "strict")
+    assert (bass.play_speed, bass.drop_short, bass.key_filter) == ("slow", "safe", "smart")
 
     assert DEFAULT_STEM_POLICIES["drums"].is_empty()   # the kit gets no policy at all
 

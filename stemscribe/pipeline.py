@@ -216,7 +216,41 @@ class Pipeline:
         """
         path = self.validate_song(song)
         self._notify("анализ темпа, сетки и тональности")
-        return estimate_rhythm(path, self.settings, progress=self._progress)
+        result = estimate_rhythm(path, self.settings, progress=self._progress)
+        return self._apply_key_override(result)
+
+    def _apply_key_override(self, result: AnalysisResult) -> AnalysisResult:
+        """Владелец назвал тональность — она и главная."""
+        if not self.settings.key_override:
+            return result
+        from .rhythm import parse_key  # noqa: PLC0415
+
+        result.key = parse_key(self.settings.key_override)
+        self._notify(f"тональность задана вручную: {result.key.label()}")
+        return result
+
+    def _key_from_stems(self, separation: SeparationResult) -> None:
+        """Пересчитать тональность по гармоническим стемам, если они есть."""
+        if not self.settings.key_from_stems or self.settings.key_override:
+            return
+        from .rhythm import estimate_key_from_stems  # noqa: PLC0415
+
+        harmonic = [
+            stem.path
+            for stem in separation.stems
+            if stem.path is not None
+            and stem.name not in VOCAL_STEM_NAMES
+            and stem.name not in DRUM_STEM_NAMES
+        ]
+        if not harmonic:
+            return
+        try:
+            key = estimate_key_from_stems(harmonic, progress=self._progress)
+        except Exception as exc:  # noqa: BLE001 - оценка тональности не должна валить прогон
+            self._notify(f"тональность по стемам не посчиталась: {exc}")
+            return
+        self._notify(f"тональность по стемам: {key.label()} ({key.confidence:.2f})")
+        return key
 
     def separate(self, song: Path) -> SeparationResult:
         """Split the mix into stems and, optionally, split the drums (M1/M3)."""
@@ -620,6 +654,11 @@ class Pipeline:
 
         report.analysis = stage("analyze", lambda: self.analyze(path))
         report.separation = stage("separate", lambda: self.separate(path))
+
+        if report.analysis is not None and report.separation is not None:
+            key = self._key_from_stems(report.separation)
+            if key is not None:
+                report.analysis.key = key
 
         if report.separation is not None:
             report.transcription = stage(

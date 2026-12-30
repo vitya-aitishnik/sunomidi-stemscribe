@@ -49,7 +49,7 @@ QUANTIZE_PERCUSSION_MODES: Final[tuple[str, ...]] = ("kick_snare", "all", "off")
 
 #: Modes of the key filter (``--key-filter``): ``off`` keeps every note, ``safe``
 #: drops only short quiet notes outside the scale, ``strict`` drops all of them.
-KEY_FILTER_MODES: Final[tuple[str, ...]] = ("off", "safe", "strict")
+KEY_FILTER_MODES: Final[tuple[str, ...]] = ("off", "safe", "strict", "smart")
 
 #: Modes of the short-note sweep (``--drop-short``): the last stage of the notation
 #: cleanup, and the only one that deletes a note for being short *after* every other
@@ -904,6 +904,9 @@ class HumanizeSettings:
     #: below this key confidence neither mode removes anything: a doubtful tonality
     #: must not delete notes, the sidecar says so instead.
     key_confidence_min: float = 0.60
+    #: нота вне лада длиннее этого остаётся в файле с флагом ``out_of_key``:
+    #: длинная чужая ступень — это педаль или блюзовая нота, а не мусор.
+    key_filter_keep_long_s: float = 0.12
 
     #: DROP SHORT: ``safe`` (default), ``strict`` or ``off``.  The **last** stage of
     #: the cleanup, after MERGE, LEGATO, MIN_DUR and LEGATO-TOUCH have had their turn:
@@ -1489,7 +1492,7 @@ BASS_STEM_POLICY: Final[StemPolicy] = StemPolicy(
     "bass",
     play_speed="slow",
     drop_short="safe",
-    key_filter="strict",
+    key_filter="smart",
     pitch_range=BASS_PITCH_RANGE,
     merge_same_pitch=False,
 )
@@ -1825,6 +1828,12 @@ class Settings:
     #: touches the split base and, for ``two``, two rows of the policy table
     #: (:func:`preset_stem_policies`); every other knob is the flag's or the table's.
     preset: str = DEFAULT_PRESET
+    #: тональность, заданная владельцем (``--key G#m``); ``None`` — считать машиной.
+    #: Ручной ответ главнее машинного: от лада зависит, какие ноты удалит фильтр.
+    key_override: str | None = None
+    #: считать тональность по гармоническим стемам (бас, other, гитара, пианино),
+    #: а не по миксу с вокалом и барабанами.
+    key_from_stems: bool = True
 
     #: tunables of the vertical split of a guitar stem into its two sources
     #: (:func:`stemscribe.humanize.split_by_simultaneity`).  Only a policy row that
@@ -1977,7 +1986,9 @@ class Settings:
                  split_basis: str | None = None,
                  stem_policies: str | None = None,
                  preset: str | None = None,
-                 candidates: bool | None = None) -> Settings:
+                 candidates: bool | None = None,
+                 key_override: str | None = None,
+                 key_from_stems: bool | None = None) -> Settings:
         """Build settings from already-parsed command line options.
 
         A cleanup flag that was typed locks its field against the per-stem policies
@@ -2033,6 +2044,15 @@ class Settings:
             # Кандидатный проход — второй файл рядом, он не меняет раскладку
             # обычных дорожек, поэтому политик не касается.
             settings.candidates = replace(settings.candidates, enabled=bool(candidates))
+        if key_override is not None:
+            # Проверяем запись сразу: опечатка в тональности не должна дожить до
+            # фильтра по ладу, который по ней удаляет ноты.
+            from .rhythm import parse_key  # noqa: PLC0415
+
+            parse_key(key_override)
+            settings.key_override = str(key_override)
+        if key_from_stems is not None:
+            settings.key_from_stems = bool(key_from_stems)
         if mode == "simple":
             if settings.humanize.split_basis != "off":
                 raise UsageError(

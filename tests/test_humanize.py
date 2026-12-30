@@ -1476,6 +1476,9 @@ def test_the_key_filter_is_off_by_default() -> None:
         "removed_total": 0,
         "per_stem": {},
         "removed": [],
+        "flagged_total": 0,
+        "per_stem_flagged": {},
+        "flagged": [],
         "warning": None,
     }
     # The blip still goes — but as debris, not as a wrong note.
@@ -1568,7 +1571,7 @@ def test_settings_carry_the_key_filter_mode(tmp_path: Path) -> None:
     settings.validate()
 
 
-@pytest.mark.parametrize("changes", [{"key_filter": "smart"}, {"key_confidence_min": 1.5}])
+@pytest.mark.parametrize("changes", [{"key_filter": "always"}, {"key_confidence_min": 1.5}])
 def test_key_filter_settings_reject_impossible_values(changes: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         HumanizeSettings(**changes)
@@ -2841,7 +2844,7 @@ def test_the_sidecar_says_what_applied_to_every_stem(tmp_path: Path) -> None:
     assert rows["bass"]["policy"] == "bass"
     assert rows["bass"]["play_speed"] == "slow"
     assert rows["bass"]["drop_short"] == "safe"
-    assert rows["bass"]["key_filter"] == "strict"
+    assert rows["bass"]["key_filter"] == "smart"
 
 
 def test_policies_off_writes_every_stem_with_the_global_settings(tmp_path: Path) -> None:

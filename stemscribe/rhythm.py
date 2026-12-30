@@ -34,7 +34,8 @@ from __future__ import annotations
 import json
 import statistics
 import time
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -333,6 +334,68 @@ def estimate_key(
 
 
 # --- meta.json ----------------------------------------------------------------
+
+
+#: Тонику можно задать руками: ``G#m``, ``Bb minor``, ``C``.  Машина слышит лад
+#: хуже владельца, а фильтр по ладу бьёт по нотам, поэтому ручной ответ главнее.
+_KEY_TEXT: Final[re.Pattern[str]] = re.compile(
+    r"^\s*([A-Ga-g])([#b♯♭]?)\s*(m|min|minor|maj|major|dur|м|минор|мажор)?\s*$"
+)
+_KEY_LETTERS: Final[dict[str, int]] = {
+    "C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11,
+}
+
+
+def parse_key(text: str) -> KeyEstimate:
+    """``G#m`` / ``Bb minor`` / ``C`` → :class:`KeyEstimate` без догадок.
+
+    Ошибка в букве или знаке — :class:`ValueError` с подсказкой: молча
+    подставить тональность по умолчанию здесь нельзя, от неё зависит, какие
+    ноты будут удалены.
+    """
+    match = _KEY_TEXT.match(str(text))
+    if match is None:
+        raise ValueError(
+            f"не понять тональность {text!r}; ожидается вид G#m, Bb minor или C"
+        )
+    letter, accidental, suffix = match.groups()
+    semitone = _KEY_LETTERS[letter.upper()]
+    if accidental in ("#", "♯"):
+        semitone += 1
+    elif accidental in ("b", "♭"):
+        semitone -= 1
+    semitone %= 12
+    names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    mode = "minor" if (suffix or "").lower().rstrip(".") in {"m", "min", "minor", "м", "минор"} else "major"
+    return KeyEstimate(tonic=names[semitone], mode=mode, confidence=1.0)
+
+
+def estimate_key_from_stems(
+    paths: Sequence[Path],
+    *,
+    progress: ProgressCallback | None = None,
+) -> KeyEstimate:
+    """Тональность по гармоническим стемам, а не по всему миксу.
+
+    Вокал и барабаны в хрома-усреднении только мешают: голос тянет тонику на
+    себя, а бочка и хэт дают широкий шум.  Поэтому лад считается по сумме
+    баса, ``other``, гитары и пианино — тех стемов, где вообще есть высота.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    chromas = []
+    for path in paths:
+        try:
+            samples, sample_rate = _load_mono(Path(path))
+        except Exception:  # noqa: BLE001 - битый стем не должен ломать оценку
+            continue
+        _emit(progress, f"тональность: хрома {Path(path).name}")
+        chromas.append(_chroma_mean(samples, sample_rate))
+    if not chromas:
+        raise ValueError("нет ни одного пригодного стема для оценки тональности")
+    mean = np.mean(np.vstack(chromas), axis=0)
+    root, mode, confidence = _key_from_chroma(mean)
+    return KeyEstimate(tonic=root, mode=mode, confidence=confidence)
 
 
 def analysis_payload(
