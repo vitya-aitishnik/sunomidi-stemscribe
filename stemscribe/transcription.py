@@ -206,18 +206,9 @@ def transcribe_stems(
             result.levels[stem.name] = level
             continue
         if stem.name in DRUM_STEM_NAMES:
-            engine = drum_engine(settings)
-            if engine == "adtof":
-                from .drums_ml import transcribe_drums_ml  # noqa: PLC0415
-
-                result.notes.extend(
-                    transcribe_drums_ml(stem.path, settings, stem_name=stem.name,
-                                        progress=progress)
-                )
-                result.models[stem.name] = "adtof"
-            else:
-                result.notes.extend(transcribe_drums(stem, settings, progress=progress))
-                result.models[stem.name] = "onsets+spectral-classifier"
+            notes, model = transcribe_drum_stem(stem, settings, progress=progress)
+            result.notes.extend(notes)
+            result.models[stem.name] = model
             continue
         if stem.name in MONOPHONIC_STEM_NAMES:
             if stem.name == "bass" and settings.bass.engine == "pyin" and predictor is None:
@@ -252,6 +243,33 @@ def transcribe_stems(
         result.notes.extend(notes)
         result.models[stem.name] = MELODIC_MODEL
     return result
+
+
+def transcribe_drum_stem(
+    stem: Stem,
+    settings: Settings,
+    *,
+    progress: ProgressCallback | None = None,
+) -> tuple[list[NoteEvent], str]:
+    """Один барабанный стем нужным движком: ``(ноты, имя модели)``.
+
+    Одной точкой пользуются и полный конвейер, и отдельная команда ``drums``:
+    иначе выбор движка действовал бы только в половине случаев — так и вышло
+    на первом прогоне, где команда ушла в правила, а конвейер в модель.
+    """
+    engine = drum_engine(settings)
+    if engine == "adtof":
+        from .drums_ml import transcribe_drums_ml  # noqa: PLC0415
+
+        if stem.path is None:
+            raise TranscriptionError(
+                f"у стема {stem.name!r} нет файла: барабаны не транскрибируются",
+                hint="сначала запустите разделение: stemscribe stems <файл>",
+            )
+        notes = transcribe_drums_ml(stem.path, settings, stem_name=stem.name,
+                                    progress=progress)
+        return notes, "adtof"
+    return transcribe_drums(stem, settings, progress=progress), "onsets+spectral-classifier"
 
 
 def drum_engine(settings: Settings) -> str:

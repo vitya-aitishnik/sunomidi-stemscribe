@@ -433,6 +433,8 @@ def _print_drums(report: DrumRunReport) -> None:
     """Print the drum track summary: counts per piece, tempo, files."""
     transcribe_s = report.timings.get("transcribe", 0.0)
     print(f"Барабаны: {len(report.notes)} нот за {transcribe_s:.1f} с")
+    if report.model:
+        print(f"  движок: {report.model}")
     if report.counts:
         for kind, count in report.counts.items():
             print(f"  {_DRUM_LABELS.get(kind, kind):<11} {count}")

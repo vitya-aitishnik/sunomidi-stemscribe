@@ -34,7 +34,7 @@ from .transcription import (
     VOCAL_STEM_NAMES,
     NoteEvent,
     TranscriptionResult,
-    transcribe_drums,
+    transcribe_drum_stem,
     transcribe_stems,
 )
 from .velocity import (
@@ -98,6 +98,8 @@ class DrumRunReport:
     midi_path: Path | None = None
     #: drum kind -> accepted note count.
     counts: dict[str, int] = field(default_factory=dict)
+    #: движок, которым сделаны ноты: ``adtof`` или ``onsets+spectral-classifier``.
+    model: str = ""
     #: tempo written into the MIDI file; 120 when no analysis was available.
     bpm: float = 120.0
     elapsed_s: float = 0.0
@@ -269,7 +271,9 @@ class Pipeline:
             ) from exc
 
         stage_started = time.perf_counter()
-        report.notes = transcribe_drums(drums, self.settings, progress=self._progress)
+        report.notes, report.model = transcribe_drum_stem(
+            drums, self.settings, progress=self._progress
+        )
         report.timings["transcribe"] = time.perf_counter() - stage_started
         report.counts = drum_counts(report.notes)
 

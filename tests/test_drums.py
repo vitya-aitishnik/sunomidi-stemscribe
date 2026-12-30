@@ -486,11 +486,11 @@ def test_drums_to_midi_runs_with_fakes(tmp_path: Path, song: Path,
     )
     monkeypatch.setattr(
         pipeline_module,
-        "transcribe_drums",
-        lambda *a, **k: [
+        "transcribe_drum_stem",
+        lambda *a, **k: ([
             NoteEvent(pitch=36, start=0.5, end=0.6, velocity=100, stem="drums"),
             NoteEvent(pitch=38, start=1.0, end=1.1, velocity=80, stem="drums"),
-        ],
+        ], "onsets+spectral-classifier"),
     )
 
     report = _pipeline(tmp_path).drums_to_midi(song)
@@ -513,7 +513,8 @@ def test_drums_to_midi_uses_the_analysed_tempo(tmp_path: Path, song: Path,
         "separate_stems",
         lambda *a, **k: SeparationResult(song=song, stems=[Stem(name="drums")], model="htdemucs"),
     )
-    monkeypatch.setattr(pipeline_module, "transcribe_drums", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline_module, "transcribe_drum_stem",
+                        lambda *a, **k: ([], "onsets+spectral-classifier"))
 
     report = pipeline.drums_to_midi(song)
 

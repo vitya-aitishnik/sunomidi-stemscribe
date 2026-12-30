@@ -71,6 +71,12 @@ DRUM_NOTES: Final[dict[str, int]] = {
 #: GM note -> hit kind, for the CLI summary and the tests.
 DRUM_KINDS: Final[dict[int, str]] = {note: kind for kind, note in DRUM_NOTES.items()}
 
+#: ADTOF играет по всей GM-карте: 35 — та же бочка, что 36, а 44 — педальный хэт.
+#: Без этих двух строк сводка печатала «note35» и «note44», и бочка пропадала
+#: из отчёта, хотя в MIDI она есть.
+DRUM_KINDS.setdefault(35, "kick")  # acoustic bass drum
+DRUM_KINDS.setdefault(44, "hihat")  # pedal hi-hat
+
 #: Nominal note length per kind, in seconds.
 NOTE_DURATIONS: Final[dict[str, float]] = {
     "kick": 0.10,
