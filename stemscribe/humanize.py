@@ -4349,6 +4349,12 @@ def humanize(
     for plan in plans:
         if not plan.stems:
             continue
+        if not plan.config.merge_same_pitch:
+            # Инструмент, у которого повтор одной ноты — приём (бас): MERGE не
+            # трогает его вовсе. MIN_GAP и потолок моторики ниже всё равно
+            # не дадут двум атакам слипнуться ближе, чем позволяет рука.
+            _emit(progress, f"нормализация: MERGE пропущен для {', '.join(plan.stems)}")
+            continue
         merged = _merge_counts(
             merged,
             merge_fragments(

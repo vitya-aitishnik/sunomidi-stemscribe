@@ -159,6 +159,7 @@ STEM_POLICY_FIELDS: Final[tuple[str, ...]] = (
     "drop_short",
     "key_filter",
     "split_basis",
+    "merge_same_pitch",
 )
 
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
@@ -816,6 +817,10 @@ class HumanizeSettings:
     #: ...and two attacks that differ by at least this much were really played
     #: twice: they stay two notes whatever the gap.
     merge_velocity_hard: int = 28
+    #: Склеивать ли ноты одной высоты в MERGE. ``False`` выключает склейку у
+    #: инструмента, который повторяет одну ноту как приём (бас): тогда остаются
+    #: только «одна атака» из MIN_GAP и потолок моторики.
+    merge_same_pitch: bool = True
     #: widest silence the soft-velocity rule may bridge.
     merge_hard_gap_s: float = 0.120
     #: notes starting within this window of each other are one chord, and a chord
@@ -1331,6 +1336,10 @@ class StemPolicy:
     key_filter: str | None = None
     #: ``--split-basis``: ``off`` or ``weights``.
     split_basis: str | None = None
+    #: склеивать ли две ноты одной высоты в одну (MERGE). ``False`` для баса:
+    #: повторный удар по той же струне/ноте — это ритм, и склейка съедает его
+    #: целиком (измерено: 305 нот pyin → 110 после уборки). ``None`` — как в песне.
+    merge_same_pitch: bool | None = None
     #: lowest and highest MIDI pitch the instrument can physically play.  A note
     #: outside it is a harmonic the transcriber took for a fundamental (E7 on a
     #: guitar) and is dropped by the stage with ``out_of_range`` instead of being
@@ -1482,6 +1491,7 @@ BASS_STEM_POLICY: Final[StemPolicy] = StemPolicy(
     drop_short="safe",
     key_filter="strict",
     pitch_range=BASS_PITCH_RANGE,
+    merge_same_pitch=False,
 )
 
 #: ``other`` under ``--preset two``: the strict profile of the table — the widest

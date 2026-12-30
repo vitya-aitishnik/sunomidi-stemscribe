@@ -1669,9 +1669,10 @@ def test_humanize_stage_runs_in_the_pipeline(tmp_path: Path) -> None:
     settings = Settings(out_dir=tmp_path / "out")
     pipeline = Pipeline(settings)
     notes = [
-        note(45, 1.0, 1.18, velocity=80),
-        note(45, 1.23, 1.40, velocity=95),
+        note(45, 1.0, 1.18, stem="other", velocity=80),
+        note(45, 1.23, 1.40, stem="other", velocity=95),
         note(60, 2.0, 2.6, stem="other", velocity=70),
+        note(45, 3.0, 3.2, stem="bass", velocity=70),
     ]
 
     stats = pipeline.humanize_notes(song, notes, analysis=analysis())
