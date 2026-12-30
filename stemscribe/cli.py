@@ -326,6 +326,39 @@ def build_parser() -> argparse.ArgumentParser:
                      "Второй файл, а не замена: обычный остаётся играбельным",
             )
             sub.add_argument(
+                "--vibrato",
+                choices=("on", "off"),
+                default=None,
+                help="убирать полутоновые осколки вибрато: короткая нота в полутоне "
+                     "внутри длинной — это качание, а не второй удар. По умолчанию "
+                     "включено политикой гитары и выключено у остальных стемов; "
+                     "явный флаг сильнее политики",
+            )
+            sub.add_argument(
+                "--vibrato-ratio",
+                type=float,
+                default=None,
+                metavar="X",
+                help="во сколько раз длинная нота должна быть длиннее осколка "
+                     "(по умолчанию 2.0); больше — правило строже",
+            )
+            sub.add_argument(
+                "--vibrato-overlap",
+                type=float,
+                default=None,
+                metavar="0..1",
+                help="какую долю осколка должна перекрывать длинная нота "
+                     "(по умолчанию 0.5)",
+            )
+            sub.add_argument(
+                "--vibrato-max-short-ms",
+                type=float,
+                default=None,
+                metavar="МС",
+                help="осколок вибрато короче этого (по умолчанию 300 мс); "
+                     "качание — короткая доля ноты",
+            )
+            sub.add_argument(
                 "--key",
                 metavar="ТОНАЛЬНОСТЬ",
                 default=None,
@@ -371,6 +404,10 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         preset=getattr(args, "preset", None),
         candidates=getattr(args, "candidates", None),
         key_override=getattr(args, "key", None),
+        vibrato_filter=getattr(args, "vibrato", None),
+        vibrato_ratio=getattr(args, "vibrato_ratio", None),
+        vibrato_overlap=getattr(args, "vibrato_overlap", None),
+        vibrato_max_short_ms=getattr(args, "vibrato_max_short_ms", None),
     )
 
 

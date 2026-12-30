@@ -940,6 +940,9 @@ def drop_vibrato_splinters(
     *,
     ratio: float = 2.0,
     overlap_share: float = 0.5,
+    max_short_s: float = 0.30,
+    min_host_s: float = 0.50,
+    min_delay_s: float = 0.10,
     stems: Sequence[str] | None = None,
 ) -> VibratoReport:
     """Убрать ноту, которая в полутоне от длинной и звучит внутри неё.
@@ -978,9 +981,9 @@ def drop_vibrato_splinters(
             # Осколок вибрато всегда короче четверти и появляется уже ВНУТРИ
             # длинной ноты, а не на её атаке: иначе это аккорд из полутонов,
             # а такое бывает в реальной музыке и трогать его нельзя.
-            if span > 0.30 or host_span < 0.50:
+            if span > max_short_s or host_span < min_host_s:
                 continue
-            if short_note.start - other.start < 0.10:
+            if short_note.start - other.start < min_delay_s:
                 continue
             overlap = min(other.end, short_note.end) - max(other.start, short_note.start)
             if overlap <= 0.0 or overlap / span < overlap_share:
@@ -4531,6 +4534,9 @@ def humanize(
             notes,
             ratio=config.vibrato_ratio,
             overlap_share=config.vibrato_overlap_share,
+            max_short_s=config.vibrato_max_short_s,
+            min_host_s=config.vibrato_min_host_s,
+            min_delay_s=config.vibrato_min_delay_s,
             stems=plan.stems,
         )
         vibrato_report.removed.extend(part.removed)

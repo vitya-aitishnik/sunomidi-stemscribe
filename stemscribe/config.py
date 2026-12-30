@@ -917,6 +917,12 @@ class HumanizeSettings:
     #: отличить качание от хроматического проходящего тона без аудио нельзя,
     #: поэтому правило включается политикой конкретного инструмента (гитара).
     vibrato_filter: bool = False
+    #: осколок вибрато не бывает длиннее этого: качание — короткая доля ноты.
+    vibrato_max_short_s: float = 0.30
+    #: и не может жить внутри ноты короче этого: вибрато тянут, а не мигают.
+    vibrato_min_host_s: float = 0.50
+    #: осколок появляется уже внутри ноты, а не на её атаке.
+    vibrato_min_delay_s: float = 0.10
 
 
     #: DROP SHORT: ``safe`` (default), ``strict`` or ``off``.  The **last** stage of
@@ -2014,7 +2020,11 @@ class Settings:
                  preset: str | None = None,
                  candidates: bool | None = None,
                  key_override: str | None = None,
-                 key_from_stems: bool | None = None) -> Settings:
+                 key_from_stems: bool | None = None,
+                 vibrato_filter: str | None = None,
+                 vibrato_ratio: float | None = None,
+                 vibrato_overlap: float | None = None,
+                 vibrato_max_short_ms: float | None = None) -> Settings:
         """Build settings from already-parsed command line options.
 
         A cleanup flag that was typed locks its field against the per-stem policies
@@ -2079,6 +2089,22 @@ class Settings:
             settings.key_override = str(key_override)
         if key_from_stems is not None:
             settings.key_from_stems = bool(key_from_stems)
+        if vibrato_filter is not None:
+            # Явный --vibrato сильнее политики: если владелец сказал «выключить»,
+            # гитарная строка таблицы не должна включать правило обратно.
+            enabled = str(vibrato_filter).strip().lower() in {"on", "true", "1", "да"}
+            settings.humanize = replace(settings.humanize, vibrato_filter=enabled)
+            locked.append("vibrato_filter")
+        if vibrato_ratio is not None:
+            settings.humanize = replace(settings.humanize, vibrato_ratio=float(vibrato_ratio))
+        if vibrato_overlap is not None:
+            settings.humanize = replace(
+                settings.humanize, vibrato_overlap_share=float(vibrato_overlap)
+            )
+        if vibrato_max_short_ms is not None:
+            settings.humanize = replace(
+                settings.humanize, vibrato_max_short_s=float(vibrato_max_short_ms) / 1000.0
+            )
         if mode == "simple":
             if settings.humanize.split_basis != "off":
                 raise UsageError(
