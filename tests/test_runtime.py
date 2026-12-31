@@ -97,17 +97,21 @@ def test_crash_handler_logs_traceback(tmp_path, monkeypatch) -> None:
 
 
 def test_log_falls_back_when_app_dir_is_read_only(tmp_path, monkeypatch) -> None:
+    """Если рядом с exe писать нельзя, лог уезжает в домашний каталог.
+
+    Проверяем на подмене проверки записи: chmod на Windows каталог не защищает,
+    поэтому «только для чтения» эмулируется явно.
+    """
     readonly = tmp_path / "ro"
     readonly.mkdir()
-    readonly.chmod(0o500)
     home = tmp_path / "home"
+    home.mkdir()
     monkeypatch.setattr(runtime, "app_dir", lambda: readonly)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(runtime, "_writable", lambda folder: folder != readonly)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(runtime.Path, "home", classmethod(lambda cls: home))
 
-    try:
-        path = runtime.log_path()
-    finally:
-        readonly.chmod(0o700)
+    path = runtime.log_path()
 
-    assert path.parent != readonly
+    assert path == home / ".stemscribe" / runtime.LOG_NAME

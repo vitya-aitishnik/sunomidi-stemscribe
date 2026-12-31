@@ -37,7 +37,10 @@ def test_run_without_file_tells_the_user(app) -> None:
 def test_run_button_is_connected(app) -> None:
     window = MainWindow()
     assert window.run_button.isEnabled() is False  # без файла выключена
-    assert window.run_button.receivers(window.run_button.clicked) > 0
+    window.run_button.setEnabled(True)
+    window.log.setText("—")
+    window.run_button.click()  # вызов пойдёт в start_run, а не в пустоту
+    assert "выберите файл" in window.log.text().lower()
 
 
 def test_pick_enables_run_and_worker_is_lazy(app, tmp_path: Path) -> None:
