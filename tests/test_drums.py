@@ -1,4 +1,4 @@
-"""Tests for the M3 drum stage (``stemscribe.drums``).
+"""Tests for the M3 drum stage (``sunomidi_stemscribe.drums``).
 
 Two kinds of test live here, and neither runs a real model:
 
@@ -19,10 +19,10 @@ from pathlib import Path
 
 import pytest
 
-from stemscribe import drums, pipeline as pipeline_module, transcription
-from stemscribe.cli import EXIT_OK, EXIT_RUNTIME, main
-from stemscribe.config import DrumSettings, Settings, VelocitySettings
-from stemscribe.drums import (
+from sunomidi_stemscribe import drums, pipeline as pipeline_module, transcription
+from sunomidi_stemscribe.cli import EXIT_OK, EXIT_RUNTIME, main
+from sunomidi_stemscribe.config import DrumSettings, Settings, VelocitySettings
+from sunomidi_stemscribe.drums import (
     DRUM_NOTES,
     HitFeatures,
     analyze_audio,
@@ -34,10 +34,10 @@ from stemscribe.drums import (
     transcribe_drums,
     write_drum_midi,
 )
-from stemscribe.errors import TranscriptionError
-from stemscribe.pipeline import DrumRunReport, Pipeline
-from stemscribe.separation import SeparationResult, Stem
-from stemscribe.transcription import NoteEvent, transcribe_stems
+from sunomidi_stemscribe.errors import TranscriptionError
+from sunomidi_stemscribe.pipeline import DrumRunReport, Pipeline
+from sunomidi_stemscribe.separation import SeparationResult, Stem
+from sunomidi_stemscribe.transcription import NoteEvent, transcribe_stems
 
 SR = 44_100
 
@@ -525,7 +525,7 @@ def test_drums_to_midi_uses_the_analysed_tempo(tmp_path: Path, song: Path,
 def test_run_exports_what_it_transcribed(tmp_path: Path, song: Path,
                                         monkeypatch: pytest.MonkeyPatch) -> None:
     """A stem that failed must not cost the track that worked, nor the export."""
-    from stemscribe.rhythm import AnalysisResult
+    from sunomidi_stemscribe.rhythm import AnalysisResult
 
     stems = [Stem(name="drums", path=tmp_path / "drums.wav"), Stem(name="bass")]
     monkeypatch.setattr(
@@ -584,11 +584,11 @@ def test_cli_drums_reports_a_transcription_error(tmp_path: Path, song: Path,
                                                  monkeypatch: pytest.MonkeyPatch,
                                                  capsys: pytest.CaptureFixture[str]) -> None:
     def boom(self: Pipeline, song: Path) -> DrumRunReport:
-        raise TranscriptionError("нет стема", hint="запустите stemscribe stems")
+        raise TranscriptionError("нет стема", hint="запустите sunomidi_stemscribe stems")
 
     monkeypatch.setattr(Pipeline, "drums_to_midi", boom)
 
     assert main(["drums", str(song)]) == EXIT_RUNTIME
     err = capsys.readouterr().err
     assert "ошибка транскрипции" in err
-    assert "stemscribe stems" in err
+    assert "sunomidi_stemscribe stems" in err

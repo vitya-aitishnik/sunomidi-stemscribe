@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from stemscribe.config import Settings
-from stemscribe.humanize import REASON_VIBRATO, drop_vibrato_splinters
-from stemscribe.transcription import NoteEvent
+from sunomidi_stemscribe.config import Settings
+from sunomidi_stemscribe.humanize import REASON_VIBRATO, drop_vibrato_splinters
+from sunomidi_stemscribe.transcription import NoteEvent
 
 
 def _note(pitch: int, start: float, end: float, stem: str = "guitar") -> NoteEvent:

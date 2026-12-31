@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 
-from stemscribe import runtime
+from sunomidi_stemscribe import runtime
 
 
 def test_no_ffmpeg_in_source_tree() -> None:
@@ -114,4 +114,4 @@ def test_log_falls_back_when_app_dir_is_read_only(tmp_path, monkeypatch) -> None
 
     path = runtime.log_path()
 
-    assert path == home / ".stemscribe" / runtime.LOG_NAME
+    assert path == home / ".sunomidi_stemscribe" / runtime.LOG_NAME

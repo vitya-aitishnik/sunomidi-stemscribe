@@ -25,7 +25,7 @@ The metre is the median number of beats between downbeats, and the key
 confidence is the Pearson correlation of the best profile (0..1).
 
 Nothing heavy is imported at module level: ``librosa`` and ``beat_this`` are
-imported inside the functions that call them, so ``stemscribe --help`` and the
+imported inside the functions that call them, so ``sunomidi_stemscribe --help`` and the
 CLI stay usable on a bare interpreter.
 """
 
@@ -224,7 +224,7 @@ def analyze(
     out_dir:
         Output root for ``meta.json``; the file lands in
         ``<out_dir>/<song-slug>/meta.json``.  Defaults to ``./out``, the same
-        root :class:`~stemscribe.config.Settings` uses.
+        root :class:`~sunomidi_stemscribe.config.Settings` uses.
 
     Returns
     -------
@@ -242,7 +242,7 @@ def analyze(
     Notes
     -----
     ``meta.json`` is rewritten on every call: it records the sha256 of the
-    input, so a later ``stemscribe run`` can tell whether the analysis still
+    input, so a later ``sunomidi_stemscribe run`` can tell whether the analysis still
     belongs to the file on disk.  The payload is built by
     :func:`analysis_payload`, which the M6 export reuses and extends.
     """

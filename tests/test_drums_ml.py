@@ -8,15 +8,15 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from stemscribe.config import Settings
-from stemscribe.drums_ml import (
+from sunomidi_stemscribe.config import Settings
+from sunomidi_stemscribe.drums_ml import (
     DEFAULT_THRESHOLDS,
     adtof_available,
     parse_thresholds,
     transcribe_drums_ml,
 )
-from stemscribe.errors import TranscriptionError
-from stemscribe.transcription import drum_engine
+from sunomidi_stemscribe.errors import TranscriptionError
+from sunomidi_stemscribe.transcription import drum_engine
 
 SR = 8000
 

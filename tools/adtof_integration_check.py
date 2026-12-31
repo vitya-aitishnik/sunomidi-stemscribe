@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from stemscribe.config import Settings
-from stemscribe.drums_ml import transcribe_drums_ml
+from sunomidi_stemscribe.config import Settings
+from sunomidi_stemscribe.drums_ml import transcribe_drums_ml
 
 STEM = Path("out_t5_adtof/track5/stems/htdemucs_ft/drums.wav")
 LABELS = {

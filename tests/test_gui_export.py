@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pretty_midi
 
-from stemscribe.gui.export import ExportNote, build_midi, keep_note, write_midi
+from sunomidi_stemscribe.gui.export import ExportNote, build_midi, keep_note, write_midi
 
 
 def test_visible_note_is_kept() -> None:

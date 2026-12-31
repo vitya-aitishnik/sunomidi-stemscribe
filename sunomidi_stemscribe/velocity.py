@@ -3,8 +3,8 @@
 The point of the whole project: velocity must reflect the *attack* of the
 instrument in its own frequency band, not the loudness of the mix, and a note
 must not appear in two stems at once.  Thresholds come from
-:class:`~stemscribe.config.VelocitySettings` and
-:class:`~stemscribe.config.ConflictSettings`; nothing here hard-codes a number.
+:class:`~sunomidi_stemscribe.config.VelocitySettings` and
+:class:`~sunomidi_stemscribe.config.ConflictSettings`; nothing here hard-codes a number.
 
 The stage runs in five steps, in this order (:func:`refine_notes`):
 
@@ -37,13 +37,13 @@ The stage runs in five steps, in this order (:func:`refine_notes`):
    ``min_velocity..max_velocity`` through the gamma curve, and every note gets a
    confidence that combines the model's own certainty with the evidence M5
    measured.  Both land in the sidecar JSON written by
-   :mod:`stemscribe.melodic`, so the DAW can filter "sure" from "doubtful".
+   :mod:`sunomidi_stemscribe.melodic`, so the DAW can filter "sure" from "doubtful".
 
 Rejected notes are never deleted: they stay in the list with a reason and a
 zero confidence, which is what makes the A/B "before/after" comparison of
 PLAN.md M5 possible from the files alone.
 
-Heavy imports (numpy, librosa) happen inside the functions, so ``stemscribe
+Heavy imports (numpy, librosa) happen inside the functions, so ``sunomidi_stemscribe
 --help`` still starts on a bare interpreter.
 """
 
@@ -633,7 +633,7 @@ def refine_stats(notes: Sequence[NoteEvent]) -> dict[str, Any]:
 
 
 def stem_paths(separation: Any) -> dict[str, Path]:
-    """``{stem name: wav path}`` from a :class:`~stemscribe.separation.SeparationResult`."""
+    """``{stem name: wav path}`` from a :class:`~sunomidi_stemscribe.separation.SeparationResult`."""
     paths: dict[str, Path] = {}
     for stem in getattr(separation, "stems", ()):  # duck-typed to stay import-light
         if getattr(stem, "path", None) is not None:

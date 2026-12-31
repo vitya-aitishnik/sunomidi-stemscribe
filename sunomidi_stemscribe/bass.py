@@ -44,7 +44,7 @@ def _load_mono(path: Path) -> tuple[np.ndarray, int]:
     except Exception as exc:  # noqa: BLE001 - soundfile поднимает разные типы
         raise TranscriptionError(
             f"не читается {path.name}: бас не транскрибируется",
-            hint="стем должен быть wav: пересоберите его командой stemscribe stems",
+            hint="стем должен быть wav: пересоберите его командой sunomidi_stemscribe stems",
         ) from exc
     return np.asarray(data.mean(axis=1), dtype=np.float32), int(rate)
 

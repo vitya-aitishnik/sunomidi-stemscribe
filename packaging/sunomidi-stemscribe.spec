@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Сборка stemscribe.exe: окно PySide6 и CLI в одном каталоге.
+"""Сборка sunomidi-stemscribe.exe: окно PySide6 и CLI в одном каталоге.
 
 Почему spec, а не «pyinstaller -F main.py»: приложение тянет torch, demucs,
 librosa и Qt, и половина модулей подключается лениво — PyInstaller о них не
@@ -24,7 +24,7 @@ for package in ("demucs", "librosa", "torch", "torchaudio", "soundfile", "onnxru
     binaries += pkg_binaries
     hiddenimports += pkg_hidden
 
-hiddenimports += collect_submodules("stemscribe")
+hiddenimports += collect_submodules("sunomidi_stemscribe")
 hiddenimports += ["PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets"]
 
 # Веса ADTOF лежат в соседнем репозитории (необязательная зависимость).
@@ -51,21 +51,21 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="stemscribe",
+    name="sunomidi-stemscribe",
     console=False,
     icon=None,
 )
 
 # Второй exe — тот же код, но с консолью: по нему видно, что происходит,
-# когда оконная сборка молчит. Запуск: stemscribe-cli.exe run song.mp3
+# когда оконная сборка молчит. Запуск: sunomidi_stemscribe-cli.exe run song.mp3
 exe_cli = EXE(
     pyz,
     a.scripts,
     [],
     exclude_binaries=True,
-    name="stemscribe-cli",
+    name="sunomidi-stemscribe-cli",
     console=True,
     icon=None,
 )
 
-coll = COLLECT(exe, exe_cli, a.binaries, a.datas, name="stemscribe")
+coll = COLLECT(exe, exe_cli, a.binaries, a.datas, name="sunomidi-stemscribe")

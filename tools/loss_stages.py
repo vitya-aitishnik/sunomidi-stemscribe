@@ -15,8 +15,8 @@ import numpy as np
 import pretty_midi
 import soundfile as sf
 
-from stemscribe.config import Settings
-from stemscribe.melodic import (
+from sunomidi_stemscribe.config import Settings
+from sunomidi_stemscribe.melodic import (
     calibrate_velocities,
     drop_short_notes,
     flag_register,

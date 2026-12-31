@@ -13,9 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from stemscribe import separation
-from stemscribe.config import DEFAULT_STEMS, ModelSettings, Settings
-from stemscribe.errors import (
+from sunomidi_stemscribe import separation
+from sunomidi_stemscribe.config import DEFAULT_STEMS, ModelSettings, Settings
+from sunomidi_stemscribe.errors import (
     NotImplementedStep,
     SeparationError,
     SeparationOutOfMemory,

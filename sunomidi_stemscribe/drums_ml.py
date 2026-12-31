@@ -1,6 +1,6 @@
 """Барабаны обученной моделью ADTOF вместо ручных правил.
 
-Почему так: классификатор :mod:`stemscribe.drums` строит класс удара по долям
+Почему так: классификатор :mod:`sunomidi_stemscribe.drums` строит класс удара по долям
 энергии в четырёх полосах, и на стемах Suno это не работает — полосы бочки и
 низкого снейра перекрываются, а примесь тарелок на каждом ударе поднимает центр
 спектра. Измерено на треке 3:14: правила дали 0 бочек и 0 снейров там, где на
@@ -66,7 +66,7 @@ def parse_thresholds(value: str | float) -> Sequence[float] | float:
 def build_predictor(thresholds: str | float, fps: int = 100) -> Predictor:
     """Загрузить модель один раз и вернуть ``(путь, устройство) -> события``.
 
-    Импорт внутри функции: пакет тянет torch, а ``stemscribe --help`` должен
+    Импорт внутри функции: пакет тянет torch, а ``sunomidi_stemscribe --help`` должен
     стартовать и без него.
     """
     resolved = parse_thresholds(thresholds)
@@ -139,7 +139,7 @@ def transcribe_drums_ml(
     except Exception as exc:  # noqa: BLE001 - torch и librosa поднимают разные типы
         raise TranscriptionError(
             f"ADTOF не смог прочитать {stem_file.name}: {_first_line(exc)}",
-            hint="стем должен читаться как wav: пересоберите его командой stemscribe stems",
+            hint="стем должен читаться как wav: пересоберите его командой sunomidi_stemscribe stems",
         ) from exc
     if not raw:
         if progress is not None:

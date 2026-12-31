@@ -1,7 +1,7 @@
 """Точка входа для exe: без аргументов открывает окно, с аргументами работает как CLI.
 
 Так один и тот же файл годится и для двойного клика, и для командной строки —
-``stemscribe.exe run song.mp3`` ведёт себя как обычная команда.
+``sunomidi_stemscribe.exe run song.mp3`` ведёт себя как обычная команда.
 
 Сборка оконная, поэтому старт и падение надо объяснять явно: первая строка
 уходит в лог, любое исключение — в лог и в окно с сообщением. Иначе двойной
@@ -12,7 +12,7 @@ from __future__ import annotations
 import sys
 import traceback
 
-from stemscribe.runtime import (
+from sunomidi_stemscribe.runtime import (
     choose_mode,
     ensure_ffmpeg_on_path,
     install_crash_handler,
@@ -30,11 +30,11 @@ def main() -> int:
         # Без аргументов — окно. Флаги окна (--midi, --screenshot) тоже ведут в окно,
         # всё остальное — командная строка.
         if choose_mode(args) == "gui":
-            from stemscribe.gui.__main__ import main as gui_main
+            from sunomidi_stemscribe.gui.__main__ import main as gui_main
 
             code = int(gui_main(args) or 0)
         else:
-            from stemscribe.cli import main as cli_main
+            from sunomidi_stemscribe.cli import main as cli_main
 
             code = int(cli_main(args) or 0)
     except SystemExit:
@@ -43,7 +43,7 @@ def main() -> int:
         detail = traceback.format_exc()
         log_line("ОШИБКА ЗАПУСКА\n" + detail)
         show_error(
-            "stemscribe не запустился",
+            "sunomidi_stemscribe не запустился",
             f"{type(exc).__name__}: {exc}\n\nПодробности в логе:\n{log_file}",
         )
         return 1

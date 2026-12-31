@@ -1,4 +1,4 @@
-# stemscribe
+# sunomidi-stemscribe
 
 mp3/wav → стемы → MIDI на каждый стем + `meta.json` с BPM, сеткой долей, размером и тональностью.
 
@@ -14,11 +14,11 @@ velocity считается по энергии в момент атаки в п
 Последняя сборка: **[stemscribe-windows.zip (v0.1.0)](https://github.com/vitya-aitishnik/sunomidi-stemscribe/releases/latest/download/stemscribe-windows.zip)** — 342 МБ.
 
 Установщика нет: это portable-сборка (PyInstaller one-dir). Распаковать в любую папку и запустить
-`stemscribe.exe`. В систему ничего не ставится, реестр не трогается, удаление — удалить папку.
+`sunomidi-stemscribe.exe`. В систему ничего не ставится, реестр не трогается, удаление — удалить папку.
 
 - Windows 10/11 x64, около 1 ГБ на диске после распаковки;
 - это окно (PySide6), отдельной консоли в сборке нет — CLI удобнее гонять из исходников;
-- `ffmpeg.exe` уже лежит в архиве рядом с `stemscribe.exe` (LGPL-сборка BtbN), отдельно ставить не нужно;
+- `ffmpeg.exe` уже лежит в архиве рядом с `sunomidi-stemscribe.exe` (LGPL-сборка BtbN), отдельно ставить не нужно;
 - веса Demucs докачиваются при первом разделении трека.
 
 Сборка автоматическая: каждый push в `main` прогоняет тесты и собирает архив в Actions
@@ -39,15 +39,15 @@ velocity считается по энергии в момент атаки в п
 | M8 | сборка PyInstaller | ⬜ не начато |
 | M9 | тест-набор и метрики | ⬜ не начато |
 
-M0–M6 готовы: `stemscribe stems` реально разделяет микс через `demucs.api` и кэширует
-результат по sha256 файла, `stemscribe analyze` считает темп, сетку долей, размер и
+M0–M6 готовы: `sunomidi-stemscribe stems` реально разделяет микс через `demucs.api` и кэширует
+результат по sha256 файла, `sunomidi-stemscribe analyze` считает темп, сетку долей, размер и
 тональность по полному миксу (`beat_this final0` с `dbn=False` + `chroma_cens` и профили
-Крумхансля) и пишет `meta.json` с длительностью и sha256 входа, а `stemscribe drums`
+Крумхансля) и пишет `meta.json` с длительностью и sha256 входа, а `sunomidi-stemscribe drums`
 разбирает drums-стем на удары и пишет `midi/drums.mid`: onset-детекция
 (`librosa.onset.onset_detect` с `backtrack`), классификация kick/snare/hihat по энергии в
 полосах и спектральному центроиду, velocity из пика атаки по перцентилям песни, GM-карта
 36/38/42. Модели дробления барабанов не используются — обоснование в
-`docs/model-notes.md` §6, алгоритм и замеры в `docs/drums.md`. `stemscribe melodic`
+`docs/model-notes.md` §6, алгоритм и замеры в `docs/drums.md`. `sunomidi-stemscribe melodic`
 транскрибирует мелодические стемы через basic-pitch (ONNX) и пишет `midi/<stem>.mid`:
 бас — одной линией (не более одной ноты одновременно, регистр E1–C4, ноты выше C4
 помечаются флагом, а не удаляются), other/piano/guitar — полифонически, velocity из
@@ -58,12 +58,12 @@ M0–M6 готовы: `stemscribe stems` реально разделяет ми�
 sidecar'ов, пустая MIDI-дорожка не создаётся. **Вокал не
 транскрибируется** — владелец поёт сам. Рядом с каждым `.mid` лежит `<stem>.notes.json`
 с флагами, confidence и сырой амплитудой нот; алгоритм и замеры — `docs/melodic.md`.
-`stemscribe refine` — этап M5: энергия в полосе каждой ноты измеряется по аудио стема
+`sunomidi-stemscribe refine` — этап M5: энергия в полосе каждой ноты измеряется по аудио стема
 (FFT 8192 в окне 50 мс после атаки), ноты без энергии в своём стеме, дубли между стемами
 и гармонические призраки отбрасываются с причиной, velocity калибруется по перцентилям
 песни отдельно для каждого стема, confidence пишется в sidecar. Счёт «до/после» —
 в `midi/refine.json`; алгоритм и замеры — `docs/velocity.md`.
-`stemscribe midi` и `stemscribe run` доводят работу до одного файла: все стемы
+`sunomidi-stemscribe midi` и `sunomidi-stemscribe run` доводят работу до одного файла: все стемы
 собираются в multitrack `midi/<song>.mid` — бас на канале 1 с program 33 (Electric Bass
 finger), guitar — program 27 (Electric Guitar clean), piano — 0 (Acoustic Grand),
 прочие мелодические стемы на следующих свободных каналах со своими
@@ -81,7 +81,7 @@ other 1701, drums 355; файл 14 КБ.
 Ядро (CLI, конфиг) не требует зависимостей и запускается на голом Python 3.12+:
 
 ```bash
-python -m stemscribe --help          # из корня репозитория
+python -m sunomidi_stemscribe --help          # из корня репозитория
 ```
 
 Полная установка (когда понадобятся модели):
@@ -95,7 +95,7 @@ pip install -e ".[all]"              # torch, demucs, basic-pitch, librosa, PySi
 
 Python 3.12 (или 3.13). Python 3.14 не использовать: колёса torch под него могут отсутствовать.
 `ffmpeg` нужен для декодирования mp3. В готовую Windows-сборку он вложен рядом с
-`stemscribe.exe` и подхватывается автоматически (`stemscribe.runtime.ensure_ffmpeg_on_path`).
+`sunomidi-stemscribe.exe` и подхватывается автоматически (`sunomidi_stemscribe.runtime.ensure_ffmpeg_on_path`).
 При запуске из исходников положите `ffmpeg` в `PATH`.
 
 `basic-pitch` на Python 3.12 ставится только в обход метаданных: он требует
@@ -108,14 +108,14 @@ pip install basic-pitch --no-deps && pip install onnxruntime resampy mir_eval sc
 ## Использование
 
 ```bash
-stemscribe run song.mp3 --out out --device cpu --jobs 4   # весь пайплайн
-stemscribe analyze song.wav                              # BPM, сетка, тональность
-stemscribe stems song.mp3 --force                        # только разделение
-stemscribe drums song.mp3                                # барабаны → midi/drums.mid
-stemscribe melodic song.mp3                              # бас и other → midi/<stem>.mid
-stemscribe refine song.mp3                               # M5: velocity, дубли, гармоники
-stemscribe midi song.mp3                                 # стемы + multitrack MIDI + meta.json
-stemscribe run song.mp3 --markers                       # то же + маркер на каждый такт
+sunomidi-stemscribe run song.mp3 --out out --device cpu --jobs 4   # весь пайплайн
+sunomidi-stemscribe analyze song.wav                              # BPM, сетка, тональность
+sunomidi-stemscribe stems song.mp3 --force                        # только разделение
+sunomidi-stemscribe drums song.mp3                                # барабаны → midi/drums.mid
+sunomidi-stemscribe melodic song.mp3                              # бас и other → midi/<stem>.mid
+sunomidi-stemscribe refine song.mp3                               # M5: velocity, дубли, гармоники
+sunomidi-stemscribe midi song.mp3                                 # стемы + multitrack MIDI + meta.json
+sunomidi-stemscribe run song.mp3 --markers                       # то же + маркер на каждый такт
 ```
 
 Общие опции (для всех подкоманд):
@@ -145,7 +145,7 @@ out/<song>/
 
 ### Окно: правка нот перед экспортом
 
-`python -m stemscribe.gui --midi out/song/midi/song.mid` открывает пианоролл с дорожками.
+`python -m sunomidi_stemscribe.gui --midi out/song/midi/song.mid` открывает пианоролл с дорожками.
 Что можно делать до сохранения файла:
 
 | Действие | Как |
@@ -267,9 +267,9 @@ A0–C8 (21–108), `other` — без ограничения (синт може
 ## Структура
 
 ```
-stemscribe/
+sunomidi-stemscribe/
 ├── __init__.py         версия пакета
-├── __main__.py         вход для `python -m stemscribe`
+├── __main__.py         вход для `python -m sunomidi_stemscribe`
 ├── cli.py              argparse: analyze / stems / drums / melodic / refine / midi / run
 ├── config.py           dataclass Settings: модели, пороги velocity, параметры барабанов
 ├── pipeline.py         оркестратор: порядок шагов, прогресс, отчёт
@@ -293,7 +293,7 @@ tests/
 └── test_velocity.py    M5: энергия в полосе, кривая velocity, дубли, призраки, confidence
 ```
 
-Раскладка плоская (`stemscribe/` в корне), а не `src/`, чтобы `python -m stemscribe --help`
+Раскладка плоская (`sunomidi-stemscribe/` в корне), а не `src/`, чтобы `python -m sunomidi_stemscribe --help`
 работал сразу после клонирования, без установки пакета.
 
 Тяжёлые импорты (`torch`, `demucs`, `librosa`) допускаются только **внутри функций** —

@@ -14,15 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from stemscribe import __version__
-from stemscribe.cli import (
+from sunomidi_stemscribe import __version__
+from sunomidi_stemscribe.cli import (
     EXIT_OK,
     EXIT_RUNTIME,
     EXIT_USAGE,
     build_parser,
     main,
 )
-from stemscribe.config import Settings
+from sunomidi_stemscribe.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = ("analyze", "stems", "drums", "midi", "run")
@@ -177,14 +177,14 @@ def test_verbose_prints_settings(tmp_path: Path, capsys: pytest.CaptureFixture[s
 
 def test_modules_import_without_heavy_dependencies() -> None:
     for name in STAGE_MODULES:
-        module = importlib.import_module(f"stemscribe.{name}")
+        module = importlib.import_module(f"sunomidi_stemscribe.{name}")
         assert module.__doc__, f"{name} must carry a docstring"
     # The property is about *import time*, so it has to be measured in a fresh
     # interpreter: by the time this test runs, other test modules legitimately
     # have pretty_midi or librosa in this session's ``sys.modules``.
     script = (
         "import importlib, sys;"
-        f"[importlib.import_module('stemscribe.{name}') for name in {STAGE_MODULES!r}];"
+        f"[importlib.import_module('sunomidi_stemscribe.{name}') for name in {STAGE_MODULES!r}];"
         "heavy = [m for m in ('torch', 'demucs', 'librosa', 'pretty_midi', 'basic_pitch')"
         " if m in sys.modules];"
         "print(','.join(heavy))"
@@ -204,7 +204,7 @@ def test_modules_import_without_heavy_dependencies() -> None:
 
 def test_python_dash_m_help_runs() -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "stemscribe", "--help"],
+        [sys.executable, "-m", "sunomidi_stemscribe", "--help"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -298,7 +298,7 @@ def test_stem_policies_flag_is_in_the_help(capsys: pytest.CaptureFixture[str]) -
 
 def test_python_dash_m_run_help_runs() -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "stemscribe", "run", "--help"],
+        [sys.executable, "-m", "sunomidi_stemscribe", "run", "--help"],
         cwd=ROOT,
         capture_output=True,
         text=True,

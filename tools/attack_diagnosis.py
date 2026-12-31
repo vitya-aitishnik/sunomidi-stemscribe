@@ -15,9 +15,9 @@ import librosa
 import numpy as np
 import soundfile as sf
 
-from stemscribe.config import Settings
-from stemscribe.humanize import humanize
-from stemscribe.melodic import (
+from sunomidi_stemscribe.config import Settings
+from sunomidi_stemscribe.humanize import humanize
+from sunomidi_stemscribe.melodic import (
     calibrate_velocities,
     drop_short_notes,
     flag_register,
@@ -25,7 +25,7 @@ from stemscribe.melodic import (
     predict_notes,
     sort_notes,
 )
-from stemscribe.rhythm import AnalysisResult, KeyEstimate
+from sunomidi_stemscribe.rhythm import AnalysisResult, KeyEstimate
 
 STEM = Path("out_track2_two_strict/track2/stems/htdemucs_6s/guitar.wav")
 META = Path("out_track2_two_strict/track2/meta.json")

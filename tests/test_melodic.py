@@ -1,4 +1,4 @@
-"""Tests for the M4 melodic stage (``stemscribe.melodic``).
+"""Tests for the M4 melodic stage (``sunomidi_stemscribe.melodic``).
 
 No real model runs here: basic-pitch is an injected fake that returns the same
 ``(start, end, pitch, amplitude)`` tuples the package returns, so every test
@@ -18,11 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from stemscribe import melodic, pipeline as pipeline_module, transcription
-from stemscribe.cli import EXIT_OK, main
-from stemscribe.config import MelodicSettings, Settings, VelocitySettings
-from stemscribe.errors import TranscriptionError
-from stemscribe.melodic import (
+from sunomidi_stemscribe import melodic, pipeline as pipeline_module, transcription
+from sunomidi_stemscribe.cli import EXIT_OK, main
+from sunomidi_stemscribe.config import MelodicSettings, Settings, VelocitySettings
+from sunomidi_stemscribe.errors import TranscriptionError
+from sunomidi_stemscribe.melodic import (
     FLAG_ABOVE_REGISTER,
     FLAG_BELOW_REGISTER,
     REASON_CUT_SHORT,
@@ -42,10 +42,10 @@ from stemscribe.melodic import (
     transcribe_melodic_stem,
     write_melodic_midi,
 )
-from stemscribe.pipeline import MelodicRunReport, Pipeline
-from stemscribe.separation import SeparationResult, Stem
-from stemscribe.transcription import VOCALS_SKIPPED_REASON, NoteEvent
-from stemscribe.velocity import velocity_from_percentiles
+from sunomidi_stemscribe.pipeline import MelodicRunReport, Pipeline
+from sunomidi_stemscribe.separation import SeparationResult, Stem
+from sunomidi_stemscribe.transcription import VOCALS_SKIPPED_REASON, NoteEvent
+from sunomidi_stemscribe.velocity import velocity_from_percentiles
 
 
 # --- helpers ------------------------------------------------------------------

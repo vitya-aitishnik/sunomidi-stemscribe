@@ -24,7 +24,7 @@ map (36 kick, 38 snare, 42 closed hat, 46 open hat); ``write_drum_midi`` is the
 only writer here, and the M6 export reuses it for the drum track.
 
 Heavy imports (numpy, librosa, pretty_midi) happen inside the functions, so
-``stemscribe --help`` still starts on a bare interpreter.
+``sunomidi_stemscribe --help`` still starts on a bare interpreter.
 """
 
 from __future__ import annotations
@@ -160,7 +160,7 @@ def transcribe_drums(
     *,
     progress: ProgressCallback | None = None,
 ) -> list[NoteEvent]:
-    """Turn a ``drums`` stem into :class:`~stemscribe.transcription.NoteEvent`s.
+    """Turn a ``drums`` stem into :class:`~sunomidi_stemscribe.transcription.NoteEvent`s.
 
     Parameters
     ----------
@@ -187,7 +187,7 @@ def transcribe_drums(
     if stem.path is None:
         raise TranscriptionError(
             f"у стема {stem.name!r} нет файла: барабаны не транскрибируются",
-            hint="сначала запустите разделение: stemscribe stems <файл>",
+            hint="сначала запустите разделение: sunomidi_stemscribe stems <файл>",
         )
     _emit(progress, f"барабаны: чтение {Path(stem.path).name}")
     samples, sample_rate = _load_audio(Path(stem.path))
@@ -378,9 +378,9 @@ def calibrate_velocities(hits: list[DrumHit], settings: VelocitySettings) -> Non
     The peak goes through the song's own percentiles: p5 of the peaks becomes
     ``min_velocity``, p95 becomes ``max_velocity``, everything outside is
     clamped.  That is what keeps a quiet mix and a loud mix comparable, and it
-    is why :mod:`stemscribe.velocity` (M5) can leave already-calibrated drum
+    is why :mod:`sunomidi_stemscribe.velocity` (M5) can leave already-calibrated drum
     hits alone.  The arithmetic itself lives in
-    :func:`stemscribe.velocity.velocity_from_percentiles`, shared with the M4
+    :func:`sunomidi_stemscribe.velocity.velocity_from_percentiles`, shared with the M4
     melodic path.
     """
     if not hits:
@@ -571,7 +571,7 @@ def _load_audio(path: Path) -> tuple[Any, int]:
     except Exception as exc:  # noqa: BLE001 - soundfile/soxr raise many types
         raise TranscriptionError(
             f"не удалось прочитать стем {path.name}: {_first_line(exc)}",
-            hint="стем должен быть wav; пересоберите его командой stemscribe stems",
+            hint="стем должен быть wav; пересоберите его командой sunomidi_stemscribe stems",
         ) from exc
     return samples, int(sample_rate)
 

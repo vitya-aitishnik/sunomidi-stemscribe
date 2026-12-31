@@ -7,7 +7,7 @@ on read — the MIDI channel and the ``program_change`` of each track.  The
 channel layout is a promise of M6 ("drums on 10, bass on 1 with program 33"), so
 it is checked on the wire, not through a wrapper.
 
-``meta.json`` is built by the same :func:`stemscribe.rhythm.analysis_payload` the
+``meta.json`` is built by the same :func:`sunomidi_stemscribe.rhythm.analysis_payload` the
 analysis stage uses, which is the point of the stage: M6 extends that payload
 and never invents a second schema.
 """
@@ -21,12 +21,12 @@ from pathlib import Path
 
 import pytest
 
-from stemscribe import pipeline as pipeline_module
-from stemscribe.cli import EXIT_OK, EXIT_RUNTIME, main
-from stemscribe.config import Settings
-from stemscribe.drums import write_drum_midi
-from stemscribe.errors import ExportError
-from stemscribe.export import (
+from sunomidi_stemscribe import pipeline as pipeline_module
+from sunomidi_stemscribe.cli import EXIT_OK, EXIT_RUNTIME, main
+from sunomidi_stemscribe.config import Settings
+from sunomidi_stemscribe.drums import write_drum_midi
+from sunomidi_stemscribe.errors import ExportError
+from sunomidi_stemscribe.export import (
     DRUM_CHANNEL,
     GM_PROGRAMS,
     base_stem,
@@ -37,11 +37,11 @@ from stemscribe.export import (
     program_for,
     tempo_map,
 )
-from stemscribe.melodic import write_melodic_midi
-from stemscribe.pipeline import Pipeline
-from stemscribe.rhythm import AnalysisResult, RhythmResult, analysis_payload
-from stemscribe.separation import SeparationResult, Stem
-from stemscribe.transcription import NoteEvent, StemLevel, TranscriptionResult
+from sunomidi_stemscribe.melodic import write_melodic_midi
+from sunomidi_stemscribe.pipeline import Pipeline
+from sunomidi_stemscribe.rhythm import AnalysisResult, RhythmResult, analysis_payload
+from sunomidi_stemscribe.separation import SeparationResult, Stem
+from sunomidi_stemscribe.transcription import NoteEvent, StemLevel, TranscriptionResult
 
 BPM = 88.24
 BEAT = 60.0 / BPM

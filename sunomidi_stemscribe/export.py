@@ -26,20 +26,20 @@ Layout of the multitrack file:
 Two inputs are possible, and both are supported on purpose:
 
 * ``notes=`` — the in-memory result of the M5 stage.  This is what
-  :meth:`stemscribe.pipeline.Pipeline.run` uses: no file is read back, so the
+  :meth:`sunomidi_stemscribe.pipeline.Pipeline.run` uses: no file is read back, so the
   file cannot disagree with the notes the report talks about.
 * no ``notes`` — the per-stem ``.mid`` files already in ``<project>/midi/``.
-  This is what ``stemscribe midi`` and the GUI need after a previous run, and
+  This is what ``sunomidi_stemscribe midi`` and the GUI need after a previous run, and
   it keeps the stage usable on its own.
 
 ``meta.json`` is **extended, not recreated**: the payload written by the
-analysis stage (:func:`stemscribe.rhythm.analysis_payload`) is loaded, the
+analysis stage (:func:`sunomidi_stemscribe.rhythm.analysis_payload`) is loaded, the
 ``export`` block is added, and the file is written back.  The tempo, metre,
 beat grid and key keep their original shape, so nothing that reads
 ``meta.json`` has to learn a second schema.
 
 Heavy imports (``pretty_midi``, ``mido``) stay inside the functions, so
-``stemscribe --help`` and the tests that only build payloads stay light.
+``sunomidi_stemscribe --help`` and the tests that only build payloads stay light.
 """
 
 from __future__ import annotations
@@ -295,7 +295,7 @@ def export(
         when omitted the files already in ``<project>/midi/`` are read back.
     analysis:
         Only used when ``meta.json`` is missing: the payload is built from it
-        through :func:`stemscribe.rhythm.analysis_payload` instead of inventing
+        through :func:`sunomidi_stemscribe.rhythm.analysis_payload` instead of inventing
         a second schema.
     markers:
         Write one MIDI marker on the first beat of every bar (M6: optional).
@@ -304,11 +304,11 @@ def export(
     skipped:
         Stems that were deliberately not transcribed — vocals always, an empty
         stem when the gate caught it — as ``{stem: {reason, rms_db?, peak?}}``
-        (:meth:`stemscribe.transcription.TranscriptionResult.skipped_payload`).
+        (:meth:`sunomidi_stemscribe.transcription.TranscriptionResult.skipped_payload`).
         Written into ``meta.json`` so a track missing from the file has its
         reason next to the tracks that are in it.
     settings:
-        The :class:`~stemscribe.config.Settings` of the run.  Only the chosen
+        The :class:`~sunomidi_stemscribe.config.Settings` of the run.  Only the chosen
         ``--preset`` is written from it, into the ``preset`` block of ``meta.json``:
         the sidecar then answers "why four tracks here and seven there" without the
         command line.  ``None`` (a standalone export) adds no block.
@@ -353,7 +353,7 @@ def export(
         raise ExportError(
             "нечего экспортировать: ни одного стема с нотами",
             hint=(
-                "сначала транскрипция (stemscribe refine FILE) или проверьте "
+                "сначала транскрипция (sunomidi_stemscribe refine FILE) или проверьте "
                 f"{project / MIDI_DIR_NAME}"
             ),
         )
@@ -634,7 +634,7 @@ def meta_payload(
     """Build a ``meta.json`` dictionary without touching the disk.
 
     Pure and side-effect free, so the GUI can preview it and tests can compare
-    it.  The analysis half is :func:`stemscribe.rhythm.analysis_payload`; this
+    it.  The analysis half is :func:`sunomidi_stemscribe.rhythm.analysis_payload`; this
     function only adds the note summary the export stage reports.
     """
     payload = _base_payload(analysis, song=Path(song))
@@ -691,8 +691,8 @@ def _tracks_from_disk(midi_dir: Path, target: Path) -> dict[str, list[NoteEvent]
         raise ExportError(
             f"нет каталога с MIDI стемов: {midi_dir}",
             hint=(
-                "сначала транскрипция (stemscribe refine FILE) или запустите "
-                "полный stemscribe run FILE"
+                "сначала транскрипция (sunomidi_stemscribe refine FILE) или запустите "
+                "полный sunomidi_stemscribe run FILE"
             ),
         )
     pretty_midi = _pretty_midi()
@@ -752,7 +752,7 @@ def _drop_unsplit_stem_files(
 
     The previous stage wrote the whole instrument to ``<stem>.mid``.  If it stays
     next to the halves (``.acc``/``.lead`` or ``.pad``/``.chords``/``.lead``), a later
-    ``stemscribe midi`` — which reads ``midi/*.mid`` back — would export the stem
+    ``sunomidi_stemscribe midi`` — which reads ``midi/*.mid`` back — would export the stem
     once more and the sidecar would list a track the file does not have.  Only a
     file of *this* project is touched, and only when at least one split track of the
     base is part of this export; an unrelated leftover is never removed.
@@ -1074,7 +1074,7 @@ def _load_meta(project: Path, analysis: AnalysisResult | None) -> dict[str, Any]
             except (OSError, ValueError) as exc:
                 raise ExportError(
                     f"не удалось прочитать {candidate}: {exc}",
-                    hint="перезапустите анализ: stemscribe analyze FILE",
+                    hint="перезапустите анализ: sunomidi_stemscribe analyze FILE",
                 ) from exc
             if isinstance(payload, dict) and "tempo" in payload:
                 return payload
@@ -1084,7 +1084,7 @@ def _load_meta(project: Path, analysis: AnalysisResult | None) -> dict[str, Any]
         return _base_payload(analysis, song=Path(project.name))
     raise ExportError(
         f"нет {project / META_NAME}: темп и размер неизвестны",
-        hint="сначала выполните анализ: stemscribe analyze FILE",
+        hint="сначала выполните анализ: sunomidi_stemscribe analyze FILE",
     )
 
 

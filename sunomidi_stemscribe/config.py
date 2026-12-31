@@ -15,8 +15,8 @@ from typing import Any, Final
 
 from .errors import UsageError
 
-APP_NAME: Final[str] = "stemscribe"
-APP_VERSION: Final[str] = "0.1.0"
+APP_NAME: Final[str] = "sunomidi-stemscribe"
+APP_VERSION: Final[str] = "0.1.2"
 
 SUPPORTED_EXTENSIONS: Final[frozenset[str]] = frozenset({".mp3", ".wav"})
 DEVICES: Final[tuple[str, ...]] = ("auto", "cpu", "cuda", "mps")
@@ -190,7 +190,7 @@ class ModelSettings:
     #: drum separator that yields kick/snare/toms/hihat/cymbals. ``none`` is
     #: the shipped answer: LarsNet is NC-only without a code licence and drumsep
     #: has no hi-hat, so M3 classifies the whole drums stem instead
-    #: (``stemscribe.drums``, docs/model-notes.md §6).
+    #: (``sunomidi_stemscribe.drums``, docs/model-notes.md §6).
     drum_separator: str = "none"
     #: monophonic transcriber for bass, vocals and lead lines.
     mono_transcriber: str = "basic-pitch"
@@ -328,7 +328,7 @@ DRUM_ENGINES: tuple[str, ...] = ("auto", "classic", "adtof")
 
 @dataclass(slots=True, frozen=True)
 class DrumSettings:
-    """Tunables of the M3 drum classifier (see :mod:`stemscribe.drums`).
+    """Tunables of the M3 drum classifier (see :mod:`sunomidi_stemscribe.drums`).
 
     The drum stem is not split by a model, so the numbers below are the whole
     "model": four analysis bands, the score references that turn their energy
@@ -506,7 +506,7 @@ class GuitarSplitSettings:
 
 @dataclass(slots=True, frozen=True)
 class MelodicSettings:
-    """Tunables of the M4 melodic transcription (see :mod:`stemscribe.melodic`).
+    """Tunables of the M4 melodic transcription (see :mod:`sunomidi_stemscribe.melodic`).
 
     basic-pitch itself is an 88-key piano model: it happily reports two or three
     pitches at once on a bass or vocal stem, because the second harmonic of the
@@ -668,7 +668,7 @@ class SplitWeights:
 
     Each feature is measured on the notes **as transcribed** — before MERGE,
     LEGATO, MIN_DUR or QUANTIZE touch them (see
-    :class:`~stemscribe.humanize.RawFeatureIndex`) — normalised to ``0..1`` inside
+    :class:`~sunomidi_stemscribe.humanize.RawFeatureIndex`) — normalised to ``0..1`` inside
     its own stem, then **multiplied by its weight** and the weighted vector is
     clustered by k-means: the weight is the scale of the axis, not a coefficient of
     a single score.  So raising ``duration`` pulls the clusters apart along the
@@ -756,7 +756,7 @@ class SplitWeights:
 
 @dataclass(slots=True, frozen=True)
 class HumanizeSettings:
-    """Tunables of the notation cleanup before export (see :mod:`stemscribe.humanize`).
+    """Tunables of the notation cleanup before export (see :mod:`sunomidi_stemscribe.humanize`).
 
     The profile is **an amateur who can play** — a competent listener with an
     instrument, not a session player and not the model's own report.  Two
@@ -932,7 +932,7 @@ class HumanizeSettings:
     #: half a unit (78 ms at 96.77 BPM), ``strict`` below the unit (155 ms), ``off``
     #: keeps everything.  Percussion is never touched (a hit is short by nature), and
     #: neither is a note in a tremolo run or a member of a chord — see
-    #: :func:`stemscribe.humanize.drop_short_notes`.
+    #: :func:`sunomidi_stemscribe.humanize.drop_short_notes`.
     drop_short: str = "safe"
     #: DROP SHORT: threshold of ``safe`` as a share of the unit.  Half a sixteenth is
     #: the boundary between a click and a note at every tempo.
@@ -1797,7 +1797,7 @@ class CandidateSettings:
 
 @dataclass(slots=True, frozen=True)
 class BassSettings:
-    """Настройки басового пути по основному тону (см. :mod:`stemscribe.bass`).
+    """Настройки басового пути по основному тону (см. :mod:`sunomidi_stemscribe.bass`).
 
     Бас монофонический, и это единственный стем, где питч-трекер честнее
     полифонической модели: basic-pitch на басу переоценивает ноты вдвое.
@@ -1868,7 +1868,7 @@ class Settings:
     key_from_stems: bool = True
 
     #: tunables of the vertical split of a guitar stem into its two sources
-    #: (:func:`stemscribe.humanize.split_by_simultaneity`).  Only a policy row that
+    #: (:func:`sunomidi_stemscribe.humanize.split_by_simultaneity`).  Only a policy row that
     #: asks for the split (:attr:`StemPolicy.split_simultaneity` — the guitar of
     #: ``--preset two``) reads them; the numbers land in the ``guitar_split`` block.
     guitar_split: GuitarSplitSettings = field(default_factory=GuitarSplitSettings)

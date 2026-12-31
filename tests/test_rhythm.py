@@ -17,11 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from stemscribe import rhythm, separation
-from stemscribe.cli import EXIT_OK, EXIT_RUNTIME, main
-from stemscribe.config import Settings
-from stemscribe.errors import AnalysisError, ExportError, UsageError
-from stemscribe.pipeline import Pipeline
+from sunomidi_stemscribe import rhythm, separation
+from sunomidi_stemscribe.cli import EXIT_OK, EXIT_RUNTIME, main
+from sunomidi_stemscribe.config import Settings
+from sunomidi_stemscribe.errors import AnalysisError, ExportError, UsageError
+from sunomidi_stemscribe.pipeline import Pipeline
 
 BEAT_PERIOD = 0.68
 SONG_DURATION = 10.0

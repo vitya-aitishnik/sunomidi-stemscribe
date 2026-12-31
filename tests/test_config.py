@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from stemscribe import __version__
-from stemscribe.config import (
+from sunomidi_stemscribe import __version__
+from sunomidi_stemscribe.config import (
     APP_NAME,
     DEFAULT_STEM_POLICIES,
     DEFAULT_STEMS,
@@ -30,10 +30,10 @@ from stemscribe.config import (
     preset_stem_policies,
     slugify,
 )
-from stemscribe.errors import UsageError
-from stemscribe.export import dumps_meta, meta_payload
-from stemscribe.humanize import SPLIT_FEATURES
-from stemscribe.rhythm import AnalysisResult
+from sunomidi_stemscribe.errors import UsageError
+from sunomidi_stemscribe.export import dumps_meta, meta_payload
+from sunomidi_stemscribe.humanize import SPLIT_FEATURES
+from sunomidi_stemscribe.rhythm import AnalysisResult
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -66,12 +66,12 @@ def test_slugify_is_filesystem_safe() -> None:
 
 
 def test_paths_are_derived_from_the_song_name() -> None:
-    settings = Settings(out_dir=Path("/tmp/stemscribe-out"))
+    settings = Settings(out_dir=Path("/tmp/sunomidi_stemscribe-out"))
     song = Path("/music/Track 01.mp3")
-    assert settings.song_dir(song) == Path("/tmp/stemscribe-out/track-01")
+    assert settings.song_dir(song) == Path("/tmp/sunomidi_stemscribe-out/track-01")
     assert settings.stems_dir(song).name == "stems"
     assert settings.meta_path(song).name == "meta.json"
-    assert settings.cache_root() == Path("/tmp/stemscribe-out/.cache")
+    assert settings.cache_root() == Path("/tmp/sunomidi_stemscribe-out/.cache")
 
 
 def test_with_overrides_returns_a_copy() -> None:

@@ -16,13 +16,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from stemscribe import pipeline as pipeline_module
-from stemscribe.cli import EXIT_OK, main
-from stemscribe.config import ConflictSettings, Settings, VelocitySettings
-from stemscribe.pipeline import Pipeline, RefineRunReport
-from stemscribe.separation import SeparationResult, Stem
-from stemscribe.transcription import NoteEvent, TranscriptionResult
-from stemscribe.velocity import (
+from sunomidi_stemscribe import pipeline as pipeline_module
+from sunomidi_stemscribe.cli import EXIT_OK, main
+from sunomidi_stemscribe.config import ConflictSettings, Settings, VelocitySettings
+from sunomidi_stemscribe.pipeline import Pipeline, RefineRunReport
+from sunomidi_stemscribe.separation import SeparationResult, Stem
+from sunomidi_stemscribe.transcription import NoteEvent, TranscriptionResult
+from sunomidi_stemscribe.velocity import (
     FLAG_AMBIGUOUS_DUPLICATE,
     FLAG_LOW_CONFIDENCE,
     REASON_DUPLICATE,
@@ -685,7 +685,7 @@ def test_cli_refine_prints_the_before_after_summary(
 
 
 def test_refine_is_a_registered_command() -> None:
-    from stemscribe.cli import build_parser
+    from sunomidi_stemscribe.cli import build_parser
 
     parser = build_parser()
     actions = [action for action in parser._subparsers._group_actions]  # noqa: SLF001

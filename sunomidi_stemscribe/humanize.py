@@ -14,7 +14,7 @@ three things, and every one of them was confirmed by measurement on
 3. **The notes are too short for the tempo.**  A 15 ms note is not playing, it is
    model debris; how short is too short depends on BPM, not on a constant.
    → :func:`enforce_min_duration` and the tempo-derived thresholds of
-   :class:`~stemscribe.config.HumanizeSettings`.
+   :class:`~sunomidi_stemscribe.config.HumanizeSettings`.
 
 The second listening pass fixed the *profile*: the owner does not want every
 nuance of the model kept, he wants **an amateur who can play**.  A note must start
@@ -344,7 +344,7 @@ def thresholds_for(
     ``min_gap`` and the motor ceiling stay put, and so does the quantisation grid:
     a profile changes the fingers, not the beat.
 
-    A missing tempo falls back to :data:`stemscribe.config.DEFAULT_BPM` instead of
+    A missing tempo falls back to :data:`sunomidi_stemscribe.config.DEFAULT_BPM` instead of
     failing: a run without analysis still gets a usable note text.
     """
     config = _humanize_settings(settings)
@@ -1647,7 +1647,7 @@ def drop_short_notes(
     * **Percussion is never touched.**  A hi-hat is 40 ms long by nature; the length of
       a hit is not the length of a note, and a sweep that read the kit by duration
       would erase the groove (326 hits on the test recording, most of them "too
-      short").  Stems in :data:`~stemscribe.velocity.PERCUSSION_STEMS` are skipped
+      short").  Stems in :data:`~sunomidi_stemscribe.velocity.PERCUSSION_STEMS` are skipped
       whole, whatever the threshold.
     * **A tremolo is a technique.**  Three or more repeats of one pitch with equal
       steps (within ``tremolo_tolerance_s``) are a deliberate shake; the sweep marks
@@ -2247,7 +2247,7 @@ def split_by_duration(
     A note at least ``threshold_s`` long is the **accompaniment** — a chord, a
     pad, a held underlay — and becomes ``<stem>.acc``; a shorter one is the
     **melody** — a solo line, a counter-melody, a fill — and becomes
-    ``<stem>.lead``.  Only :attr:`~stemscribe.transcription.NoteEvent.stem` is
+    ``<stem>.lead``.  Only :attr:`~sunomidi_stemscribe.transcription.NoteEvent.stem` is
     rewritten: nothing is deleted or moved in time, so ``off`` puts the two halves
     back together exactly.
 
@@ -2670,7 +2670,7 @@ def split_by_simultaneity(
     ×1.5 is the melody played over the accompaniment and goes to lead even inside a
     chord.
 
-    Only :attr:`~stemscribe.transcription.NoteEvent.stem` is rewritten: no note is
+    Only :attr:`~sunomidi_stemscribe.transcription.NoteEvent.stem` is rewritten: no note is
     deleted, moved or stretched, and a run that finds only one of the two sources
     changes nothing at all (the stem stays whole and the report says which half is
     missing) — an empty track would lie about the material.
@@ -2884,7 +2884,7 @@ class RawFeatureIndex:
 
     Built at the very start of :func:`humanize`, before MERGE folds a fragment into
     its neighbour, before LEGATO carries a tail and before MIN_DUR stretches a short
-    note.  Every later step keeps the :class:`~stemscribe.transcription.NoteEvent`
+    note.  Every later step keeps the :class:`~sunomidi_stemscribe.transcription.NoteEvent`
     objects it edits, so the index finds a surviving note by identity and hands back
     the values it had on the raw text.
 
@@ -3227,9 +3227,9 @@ def _choose_clusters(
     """Pick the largest k whose clusters are actually heard as different parts.
 
     A cluster is added only when the fit earns it: the closest two centroids must be
-    at least :attr:`~stemscribe.config.HumanizeSettings.split_gap_min` (0.15) apart
+    at least :attr:`~sunomidi_stemscribe.config.HumanizeSettings.split_gap_min` (0.15) apart
     **in Euclidean distance of the weighted feature space**, and every cluster must
-    own at least :attr:`~stemscribe.config.HumanizeSettings.split_group_share_min`
+    own at least :attr:`~sunomidi_stemscribe.config.HumanizeSettings.split_group_share_min`
     (8 %) of the notes.  Otherwise the smaller k stays — down to one track, which is
     the answer for a stem whose feature vectors form one blob.  The third return value
     explains a k = 1 decision for the sidecar and the report; the fourth records the
@@ -3835,7 +3835,7 @@ def stem_plans(
     holding every stem and the global settings — exactly the stage before the table
     existed, which is what makes the flag a switch and not a second code path.  With
     the table on, the stems are grouped by the four knobs a policy may set
-    (:data:`~stemscribe.config.STEM_POLICY_FIELDS`), so two stems described the same
+    (:data:`~sunomidi_stemscribe.config.STEM_POLICY_FIELDS`), so two stems described the same
     way share a pass and two stems described differently do not.
 
     The plan's thresholds are resolved **from its own settings**, not from the global
@@ -3998,7 +3998,7 @@ class HumanizeStats:
     thresholds: dict[str, Any] = field(default_factory=dict)
     reference_stem: str | None = None
     #: the chosen ``--preset`` and what it meant; see
-    #: :func:`stemscribe.config.preset_block`.  Empty for a bare
+    #: :func:`sunomidi_stemscribe.config.preset_block`.  Empty for a bare
     #: :class:`HumanizeSettings` call: a direct call has no preset to name.
     preset: dict[str, Any] = field(default_factory=dict)
     #: stem -> counters, offsets and role; see :meth:`as_dict`.
@@ -4335,8 +4335,8 @@ def humanize(
     default, which deletes a melodic note still shorter than half a unit once every
     other rule had its chance to save it.
 
-    ``settings`` may be the whole :class:`~stemscribe.config.Settings`, and then the
-    per-stem policies of :class:`~stemscribe.config.StemPolicySettings` decide the
+    ``settings`` may be the whole :class:`~sunomidi_stemscribe.config.Settings`, and then the
+    per-stem policies of :class:`~sunomidi_stemscribe.config.StemPolicySettings` decide the
     profile of the hands, the key filter, the short-note sweep and the split base of
     **each instrument**: ``other`` and the pads get the strictest of everything,
     ``guitar`` and ``piano`` keep their ornaments, ``bass`` is slow but filtered
@@ -4395,7 +4395,7 @@ def humanize(
 
     melodic = sorted({note.stem for note in notes if note.stem not in PERCUSSION_STEMS})
     # Per-stem policies (``--stem-policies``, on by default): the table of
-    # :data:`~stemscribe.config.DEFAULT_STEM_POLICIES` decides the profile of the
+    # :data:`~sunomidi_stemscribe.config.DEFAULT_STEM_POLICIES` decides the profile of the
     # hands, the key filter, the short-note sweep and the split base of every stem,
     # so ``other`` runs with the strictest of everything while a guitar keeps its
     # ornaments.  The stems are grouped into plans — one per distinct combination —
@@ -4911,7 +4911,7 @@ def humanize(
     #     lengths — an arpeggio is a chord, a long melody note over short stabs is not.
     #     The row of the policy table decides *which* stem (``guitar`` under ``--preset
     #     two``; no other row asks), and the numbers come from
-    #     :class:`~stemscribe.config.GuitarSplitSettings`.  Length never decides here —
+    #     :class:`~sunomidi_stemscribe.config.GuitarSplitSettings`.  Length never decides here —
     #     the median base above already divides by length and ``track2`` showed why it
     #     cannot tell a comped chord from a solo line.  Nothing is deleted, moved or
     #     stretched: the stem is only renamed, so a run that finds one source keeps the

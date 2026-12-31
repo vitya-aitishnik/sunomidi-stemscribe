@@ -13,8 +13,8 @@ import librosa
 import numpy as np
 import soundfile as sf
 
-from stemscribe.config import Settings
-from stemscribe.drums import _scores, band_masks, classify, features_at
+from sunomidi_stemscribe.config import Settings
+from sunomidi_stemscribe.drums import _scores, band_masks, classify, features_at
 
 STEM = Path("out_t5/track5/stems/htdemucs_ft/drums.wav")
 

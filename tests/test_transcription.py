@@ -18,11 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from stemscribe import drums, transcription
-from stemscribe.config import Settings, StemGateSettings
-from stemscribe.errors import TranscriptionError
-from stemscribe.separation import SeparationResult, Stem
-from stemscribe.transcription import (
+from sunomidi_stemscribe import drums, transcription
+from sunomidi_stemscribe.config import Settings, StemGateSettings
+from sunomidi_stemscribe.errors import TranscriptionError
+from sunomidi_stemscribe.separation import SeparationResult, Stem
+from sunomidi_stemscribe.transcription import (
     SILENCE_DB,
     StemLevel,
     TranscriptionResult,

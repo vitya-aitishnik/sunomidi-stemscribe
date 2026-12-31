@@ -1,7 +1,7 @@
-"""Command line interface for stemscribe.
+"""Command line interface for sunomidi_stemscribe.
 
 Subcommands: ``analyze`` (M2), ``stems`` (M1), ``midi`` (M3-M6), ``run`` (all).
-Only the standard library is used, so ``stemscribe --help`` works before the
+Only the standard library is used, so ``sunomidi_stemscribe --help`` works before the
 heavy audio stack is installed.
 """
 
@@ -429,7 +429,7 @@ def _print_analysis(analysis: AnalysisResult) -> None:
 
 
 def _print_stems(separation: SeparationResult) -> None:
-    """Print the stems of a :class:`~stemscribe.separation.SeparationResult`."""
+    """Print the stems of a :class:`~sunomidi_stemscribe.separation.SeparationResult`."""
     source = "из кэша" if separation.cached else "рассчитаны"
     print(f"Стемы: {len(separation.stems)} ({source}, модель {separation.model})")
     for stem in separation.stems:

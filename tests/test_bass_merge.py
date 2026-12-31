@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from stemscribe.config import STEM_POLICY_FIELDS, Settings
-from stemscribe.humanize import humanize
-from stemscribe.transcription import NoteEvent
+from sunomidi_stemscribe.config import STEM_POLICY_FIELDS, Settings
+from sunomidi_stemscribe.humanize import humanize
+from sunomidi_stemscribe.transcription import NoteEvent
 
 
 def _note(start: float, end: float, velocity: int = 90) -> NoteEvent:
@@ -12,7 +12,7 @@ def _note(start: float, end: float, velocity: int = 90) -> NoteEvent:
 
 
 def _analysis():
-    from stemscribe.rhythm import AnalysisResult, KeyEstimate
+    from sunomidi_stemscribe.rhythm import AnalysisResult, KeyEstimate
 
     return AnalysisResult(
         bpm=120.0,

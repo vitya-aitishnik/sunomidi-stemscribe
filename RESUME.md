@@ -26,9 +26,9 @@
 `sample.mp3` (2:43, 88.24 BPM, C major), `track2.mp3` (2:07, 96.77 BPM, G# minor, плотный микс с вокалом), `track3.mp3` (0:55, 157.89 BPM, B minor).
 
 ## Что работает
-- `stemscribe stems FILE` — 4 или 6 стемов (`htdemucs` / `htdemucs_ft` / `htdemucs_6s`) + `instrumental.wav`, кэш по sha256.
-- `stemscribe analyze FILE` — BPM, размер, тональность Krumhansl, `meta.json`.
-- `stemscribe midi FILE` / `run FILE` — multitrack `.mid`, **карта темпа** по тактам (дрейф 5 мс вместо 876), `--markers`.
+- `sunomidi-stemscribe stems FILE` — 4 или 6 стемов (`htdemucs` / `htdemucs_ft` / `htdemucs_6s`) + `instrumental.wav`, кэш по sha256.
+- `sunomidi-stemscribe analyze FILE` — BPM, размер, тональность Krumhansl, `meta.json`.
+- `sunomidi-stemscribe midi FILE` / `run FILE` — multitrack `.mid`, **карта темпа** по тактам (дрейф 5 мс вместо 876), `--markers`.
 - Потоки: все ядра по умолчанию; ограничить — `STEMSCRIBE_THREADS=2`.
 
 ## Пресеты
@@ -99,6 +99,6 @@
   «верная» транскрипция не определена — есть пригодная для цели.
 
 ## Среда
-venv: `/opt/data/venvs/stemscribe/bin/python` (Python 3.12.16, torch 2.9.1+cpu, demucs 4.1.0, librosa, beat-this,
+venv: `/opt/data/venvs/sunomidi-stemscribe/bin/python` (Python 3.12.16, torch 2.9.1+cpu, demucs 4.1.0, librosa, beat-this,
 basic-pitch через ONNX, transkun 2.0.1, pretty_midi, mido, pytest, onnxruntime, mir_eval, resampy).
 Кэш uv: `/opt/data/cache/uv-cache`. Веса demucs: HF-кэш, `htdemucs_ft` 336 МБ скачан.

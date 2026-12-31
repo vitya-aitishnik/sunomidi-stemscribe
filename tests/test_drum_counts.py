@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from stemscribe.drums import DRUM_KINDS, drum_counts
-from stemscribe.transcription import NoteEvent
+from sunomidi_stemscribe.drums import DRUM_KINDS, drum_counts
+from sunomidi_stemscribe.transcription import NoteEvent
 
 
 def _note(pitch: int) -> NoteEvent:

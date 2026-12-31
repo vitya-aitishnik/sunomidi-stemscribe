@@ -21,14 +21,14 @@ a bass.  Four rules turn that into a playable line, in this order:
    attack, a fragment inside a longer note is dropped, and consecutive
    same-pitch fragments are merged back into one note;
 4. **velocity** — the model's own ``amplitude`` goes through the song's p5..p95
-   onto ``min_velocity..max_velocity`` (:func:`stemscribe.velocity.
+   onto ``min_velocity..max_velocity`` (:func:`sunomidi_stemscribe.velocity.
    velocity_from_percentiles`), because ``127 * amplitude`` is a loudness guess,
    not an attack.
 
 Vocals are not transcribed at all: the owner sings them himself, and the
 ``vocals`` stem only exists so that it can be subtracted (PLAN.md, intro).
 
-Heavy imports stay inside the functions, so ``stemscribe --help`` still starts
+Heavy imports stay inside the functions, so ``sunomidi_stemscribe --help`` still starts
 on a bare interpreter and the tests never load a model.
 """
 
@@ -155,7 +155,7 @@ def transcribe_melodic_stem(
     if stem.path is None:
         raise TranscriptionError(
             f"у стема {stem.name!r} нет файла: нечего транскрибировать",
-            hint="сначала запустите разделение: stemscribe stems <файл>",
+            hint="сначала запустите разделение: sunomidi_stemscribe stems <файл>",
         )
     run = predictor or build_predictor(settings.melodic)
     _emit(progress, f"{stem.name}: basic-pitch по {Path(stem.path).name}")
@@ -204,7 +204,7 @@ def predict_notes(
     except Exception as exc:  # noqa: BLE001 - onnxruntime/soundfile raise many types
         raise TranscriptionError(
             f"basic-pitch не смог прочитать {Path(path).name}: {_first_line(exc)}",
-            hint="стем должен быть wav; пересоберите его командой stemscribe stems",
+            hint="стем должен быть wav; пересоберите его командой sunomidi_stemscribe stems",
         ) from exc
     notes = [
         NoteEvent(
@@ -227,7 +227,7 @@ def build_predictor(settings: MelodicSettings) -> Predictor:
     ONNX is the shipped path; the package prints its TensorFlow/CoreML warnings
     at import time, which is why the import happens here and not at module scope.
     Its own ``Predicting MIDI for ...`` line is pushed to stderr so that
-    ``stemscribe melodic`` keeps stdout for file paths.
+    ``sunomidi_stemscribe melodic`` keeps stdout for file paths.
     """
 
     def run(path: Path) -> Sequence[Sequence[Any]]:
@@ -443,7 +443,7 @@ def write_melodic_midi(
     """Write ``notes`` as one melodic track and return the file path.
 
     Melodic tracks are not drum tracks: no channel 9, and the General MIDI
-    program comes from :func:`stemscribe.export.program_for` so that M6 and the
+    program comes from :func:`sunomidi_stemscribe.export.program_for` so that M6 and the
     per-stem files agree — including the ``.acc``/``.lead`` halves of a stem
     divided by ``--split-duration``.  Rejected notes are skipped, flagged ones
     are not — a flagged note is one the owner should look at, not one to hide.

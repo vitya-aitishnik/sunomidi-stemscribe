@@ -2,8 +2,8 @@
 
 Этап закрывает главную ценность проекта: velocity из атаки в полосе инструмента,
 а не из громкости микса, и отсутствие нот, которых инструмент не играет.
-Код — `stemscribe/velocity.py`, пороги — `ConflictSettings` и `VelocitySettings`
-в `stemscribe/config.py`, команда — `stemscribe refine`, вход в общий пайплайн —
+Код — `sunomidi-stemscribe/velocity.py`, пороги — `ConflictSettings` и `VelocitySettings`
+в `sunomidi-stemscribe/config.py`, команда — `sunomidi-stemscribe refine`, вход в общий пайплайн —
 `Pipeline.refine`.
 
 ## Пять шагов по порядку
@@ -61,7 +61,7 @@ confidence, поэтому «до/после» можно пересчитать
 
 ## Замеры на `testdata/sample.mp3`, модель `htdemucs`
 
-Прогон `stemscribe refine testdata/sample.mp3 --out out_test --model htdemucs`:
+Прогон `sunomidi-stemscribe refine testdata/sample.mp3 --out out_test --model htdemucs`:
 30 с целиком (разделение из кэша, basic-pitch по bass и other, librosa по
 drums), сам этап M5 — 1.9 с на 2426 нотах.
 

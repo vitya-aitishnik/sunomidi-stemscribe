@@ -1,6 +1,6 @@
 """Пути времени выполнения: где лежит приложение, где искать вложенные бинарники и куда писать лог.
 
-В собранном exe (PyInstaller one-dir) рядом с ``stemscribe.exe`` лежит ``ffmpeg.exe``.
+В собранном exe (PyInstaller one-dir) рядом с ``sunomidi_stemscribe.exe`` лежит ``ffmpeg.exe``.
 torch, demucs и librosa зовут ffmpeg как внешний процесс и ищут его в ``PATH``,
 поэтому каталог приложения добавляется в начало ``PATH`` до того, как стартует
 любая стадия. В обычной установке из исходников функция ничего не делает:
@@ -22,7 +22,7 @@ import traceback
 from pathlib import Path
 
 FFMPEG_NAME = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
-LOG_NAME = "stemscribe.log"
+LOG_NAME = "sunomidi-stemscribe.log"
 
 
 def app_dir() -> Path:
@@ -88,8 +88,8 @@ def log_path() -> Path:
     candidates: list[Path] = [app_dir()]
     local = os.environ.get("LOCALAPPDATA")
     if local:
-        candidates.append(Path(local) / "stemscribe")
-    candidates.append(Path.home() / ".stemscribe")
+        candidates.append(Path(local) / "sunomidi_stemscribe")
+    candidates.append(Path.home() / ".sunomidi_stemscribe")
     for folder in candidates:
         if _writable(folder):
             return folder / LOG_NAME
@@ -134,7 +134,7 @@ def install_crash_handler() -> Path:
     def hook(exc_type, exc, tb):
         detail = "".join(traceback.format_exception(exc_type, exc, tb))
         log_line("НЕОБРАБОТАННАЯ ОШИБКА\n" + detail)
-        show_error("stemscribe: ошибка запуска",
+        show_error("sunomidi_stemscribe: ошибка запуска",
                    f"{exc_type.__name__}: {exc}\n\nЛог: {path}")
 
     sys.excepthook = hook

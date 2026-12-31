@@ -11,8 +11,8 @@ import numpy as np
 import pretty_midi
 import soundfile as sf
 
-from stemscribe.candidates import candidate_notes
-from stemscribe.config import Settings
+from sunomidi_stemscribe.candidates import candidate_notes
+from sunomidi_stemscribe.config import Settings
 
 STEM = Path("out_t5/track5/stems/htdemucs_ft/other.wav")
 MIDI = [

@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from stemscribe.candidates import candidate_notes
-from stemscribe.config import Settings
+from sunomidi_stemscribe.candidates import candidate_notes
+from sunomidi_stemscribe.config import Settings
 
 SR = 22050
 

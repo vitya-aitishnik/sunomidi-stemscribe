@@ -4,7 +4,7 @@ Transcription is chosen per stem type, not with one model for everything:
 monophonic stems (bass, vocals, lead) go through a single-line model plus a
 "one note at a time" rule, polyphonic stems (piano, guitars) through a
 multi-instrument model, and drums through onset detection on the drum stem
-with a GM drum map (M3 — see :mod:`stemscribe.drums`).
+with a GM drum map (M3 — see :mod:`sunomidi_stemscribe.drums`).
 
 A stage that is only half implemented must not throw away the half that works,
 so :func:`transcribe_stems` returns what it could transcribe and lists the rest
@@ -178,10 +178,10 @@ def transcribe_stems(
     all — they land in :attr:`TranscriptionResult.skipped` with the reason, not
     in :attr:`TranscriptionResult.pending`, because nothing is missing there.
     ``include_drums=False`` leaves the drum stem alone, which is what the M4
-    ``stemscribe melodic`` command needs: the drum track is already M3's job.
+    ``sunomidi_stemscribe melodic`` command needs: the drum track is already M3's job.
 
     Before any model runs, every stem is measured (:func:`measure_stem`) and a
-    stem below either floor of :class:`~stemscribe.config.StemGateSettings` is
+    stem below either floor of :class:`~sunomidi_stemscribe.config.StemGateSettings` is
     skipped with ``стем пуст (RMS …, peak …), пропущен`` instead of paying for a
     full pass that would end in an empty track.  That is what the 6-source model
     needs: it always returns ``piano`` and ``guitar``, and a mix without a piano
@@ -264,7 +264,7 @@ def transcribe_drum_stem(
         if stem.path is None:
             raise TranscriptionError(
                 f"у стема {stem.name!r} нет файла: барабаны не транскрибируются",
-                hint="сначала запустите разделение: stemscribe stems <файл>",
+                hint="сначала запустите разделение: sunomidi_stemscribe stems <файл>",
             )
         notes = transcribe_drums_ml(stem.path, settings, stem_name=stem.name,
                                     progress=progress)
@@ -294,7 +294,7 @@ def measure_stem(path: Path | str | None) -> StemLevel | None:
     ``None`` means "not measured", never "empty": a missing or broken wav must
     reach the transcriber, which turns it into a failure with the hint the user
     needs.  ``numpy`` and ``soundfile`` are imported here, not at module scope,
-    so ``stemscribe --help`` keeps starting on a bare interpreter.
+    so ``sunomidi_stemscribe --help`` keeps starting on a bare interpreter.
     """
     if path is None:
         return None
@@ -338,7 +338,7 @@ def transcribe_drums(
 ) -> list[NoteEvent]:
     """Onset detection on the drum stem, mapped to GM drum notes (M3).
 
-    Thin delegate to :func:`stemscribe.drums.transcribe_drums`: the import is
+    Thin delegate to :func:`sunomidi_stemscribe.drums.transcribe_drums`: the import is
     local so this module stays free of numpy/librosa at import time.
     """
     from .drums import transcribe_drums as _transcribe_drums  # noqa: PLC0415
@@ -355,7 +355,7 @@ def transcribe_monophonic(
 ) -> list[NoteEvent]:
     """Single-line transcription (``settings.models.mono_transcriber``, M4).
 
-    basic-pitch plus the monophonic rule of :mod:`stemscribe.melodic`: one note
+    basic-pitch plus the monophonic rule of :mod:`sunomidi_stemscribe.melodic`: one note
     at a time, the bass register E1..C4 flagged rather than pruned, notes under
     50 ms dropped as debris, velocity from the model amplitude calibrated over
     the song's percentiles.

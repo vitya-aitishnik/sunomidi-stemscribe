@@ -1,4 +1,4 @@
-"""Entry point for ``python -m stemscribe``."""
+"""Entry point for ``python -m sunomidi_stemscribe``."""
 
 from __future__ import annotations
 

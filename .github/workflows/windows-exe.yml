@@ -1,6 +1,6 @@
 name: Windows EXE
 
-# Собирает stemscribe.exe на настоящей Windows: PyInstaller не умеет
+# Собирает sunomidi-stemscribe.exe на настоящей Windows: PyInstaller не умеет
 # кросс-компиляцию, поэтому сборка живёт в облаке, а не на машине владельца.
 # Запуск: вкладка Actions → Windows EXE → Run workflow; готовый архив
 # появляется в Artifacts этого прогона.
@@ -46,7 +46,7 @@ jobs:
 
       - name: Сборка exe
         shell: pwsh
-        run: pyinstaller packaging/stemscribe.spec --noconfirm --clean
+        run: pyinstaller packaging/sunomidi-stemscribe.spec --noconfirm --clean
 
       - name: ffmpeg в поставку
         shell: pwsh
@@ -57,15 +57,15 @@ jobs:
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg -Force
           $bin = Get-ChildItem -Path ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           if (-not $bin) { throw "ffmpeg.exe не найден в архиве" }
-          Copy-Item $bin.FullName dist/stemscribe/ffmpeg.exe
-          Get-Item dist/stemscribe/ffmpeg.exe | Select-Object Name, Length
+          Copy-Item $bin.FullName dist/sunomidi-stemscribe/ffmpeg.exe
+          Get-Item dist/sunomidi-stemscribe/ffmpeg.exe | Select-Object Name, Length
 
       - name: Архив
         shell: pwsh
-        run: Compress-Archive -Path dist/stemscribe/* -DestinationPath stemscribe-windows.zip
+        run: Compress-Archive -Path dist/sunomidi-stemscribe/* -DestinationPath sunomidi-stemscribe-windows.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: stemscribe-windows
-          path: stemscribe-windows.zip
+          name: sunomidi-stemscribe-windows
+          path: sunomidi-stemscribe-windows.zip
           retention-days: 14

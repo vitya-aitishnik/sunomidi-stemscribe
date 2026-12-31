@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:  # на Linux без libGL PySide6 не грузится — там тест просто пропускается
     from PySide6.QtWidgets import QApplication
 
-    from stemscribe.gui.window import MainWindow
+    from sunomidi_stemscribe.gui.window import MainWindow
 except ImportError as exc:  # noqa: BLE001 - причина попадает в отчёт
     pytest.skip(f"PySide6 недоступен: {exc}", allow_module_level=True)
 

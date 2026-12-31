@@ -21,6 +21,6 @@ def _optional_models_off(monkeypatch: pytest.MonkeyPatch) -> None:
     на другой, а один тест тянул бы torch. Тест, которому модель нужна, включает
     её сам, подменяя ``adtof_available``.
     """
-    from stemscribe import drums_ml
+    from sunomidi_stemscribe import drums_ml
 
     monkeypatch.setattr(drums_ml, "adtof_available", lambda: False)

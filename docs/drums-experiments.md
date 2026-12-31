@@ -51,7 +51,7 @@
 ## ADTOF: обученная модель вместо правил (30.12)
 
 Поставлен `xavriley/ADTOF-pytorch` (клон в `/opt/data/projects/adtof`, веса 3.6 МБ внутри,
-зависимости torch/librosa/pretty_midi уже были; `pip install --no-deps -e .` в venv stemscribe).
+зависимости torch/librosa/pretty_midi уже были; `pip install --no-deps -e .` в venv sunomidi-stemscribe).
 
 Прогон на том же стеме (`out_t5/track5/stems/htdemucs_ft/drums.wav`, 3:14), 659 нот:
 
@@ -71,7 +71,7 @@
 
 ## ADTOF встроен в пайплайн (30.12)
 
-Модуль `stemscribe/drums_ml.py`, движок выбирается `settings.drums.engine`:
+Модуль `sunomidi-stemscribe/drums_ml.py`, движок выбирается `settings.drums.engine`:
 `auto` — модель при наличии пакета, иначе правила; `adtof` — только модель;
 `classic` — только правила. Прогон по встроенному пути на стеме трека 3:14
 (`tools/adtof_integration_check.py`):

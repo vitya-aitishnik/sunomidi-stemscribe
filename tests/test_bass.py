@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from stemscribe.bass import segment_notes, split_at_onsets, transcribe_bass_f0
-from stemscribe.config import Settings
+from sunomidi_stemscribe.bass import segment_notes, split_at_onsets, transcribe_bass_f0
+from sunomidi_stemscribe.config import Settings
 
 SR = 22050
 

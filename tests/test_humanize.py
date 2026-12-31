@@ -15,8 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from stemscribe.cli import EXIT_USAGE, build_parser, main
-from stemscribe.config import (
+from sunomidi_stemscribe.cli import EXIT_USAGE, build_parser, main
+from sunomidi_stemscribe.config import (
     DROP_SHORT_MODES,
     KEY_FILTER_MODES,
     QUANTIZE_MODES,
@@ -27,7 +27,7 @@ from stemscribe.config import (
     StemPolicySettings,
     preset_block,
 )
-from stemscribe.humanize import (
+from sunomidi_stemscribe.humanize import (
     GM_HIHAT_CYMBAL_NOTES,
     GM_KICK_SNARE_NOTES,
     PAIR_WINDOW_S,
@@ -80,8 +80,8 @@ from stemscribe.humanize import (
     SPLIT_FEATURES,
     top_voice_flags,
 )
-from stemscribe.rhythm import AnalysisResult, KeyEstimate
-from stemscribe.transcription import NoteEvent
+from sunomidi_stemscribe.rhythm import AnalysisResult, KeyEstimate
+from sunomidi_stemscribe.transcription import NoteEvent
 
 BPM = 88.24
 BEAT = 60.0 / BPM  # 680 ms
@@ -1647,7 +1647,7 @@ def test_settings_reject_an_unknown_percussion_mode(tmp_path: Path) -> None:
 
 def test_the_percussion_mode_reaches_the_pipeline_sidecar(tmp_path: Path) -> None:
     """The flag travels: CLI -> Settings -> humanize -> humanize.json."""
-    from stemscribe.pipeline import Pipeline
+    from sunomidi_stemscribe.pipeline import Pipeline
 
     song = tmp_path / "sample.mp3"
     song.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")
@@ -1665,7 +1665,7 @@ def test_the_percussion_mode_reaches_the_pipeline_sidecar(tmp_path: Path) -> Non
 
 def test_humanize_stage_runs_in_the_pipeline(tmp_path: Path) -> None:
     """The stage is wired between refine and export and writes its sidecar."""
-    from stemscribe.pipeline import Pipeline
+    from sunomidi_stemscribe.pipeline import Pipeline
 
     song = tmp_path / "sample.mp3"
     song.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")
@@ -1828,7 +1828,7 @@ def test_a_bad_play_speed_is_a_usage_error(tmp_path: Path, capsys: pytest.Captur
 
 def test_the_profile_reaches_the_pipeline_sidecar(tmp_path: Path) -> None:
     """The flag travels: CLI -> Settings -> humanize -> humanize.json."""
-    from stemscribe.pipeline import Pipeline
+    from sunomidi_stemscribe.pipeline import Pipeline
 
     song = tmp_path / "sample.mp3"
     song.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00")

@@ -3,7 +3,7 @@
 Моделей дробления барабанов в проекте нет и не будет: LarsNet — веса CC BY-NC и
 в репозитории вообще нет файла лицензии на код, drumsep отдаёт 4 стема без hi-hat
 (`docs/model-notes.md` §6). Поэтому drums-стем разбирается напрямую, своим кодом в
-`stemscribe/drums.py`: три шага, ни одного обученного веса.
+`sunomidi-stemscribe/drums.py`: три шага, ни одного обученного веса.
 
 ## 1. Атаки
 
@@ -72,7 +72,7 @@
 ## 5. Прогон на `testdata/sample.mp3`
 
 2:44, инструментал, 88.24 BPM, 4/4, C major. Стемы `htdemucs` уже в кэше,
-`stemscribe drums testdata/sample.mp3 --out out_test --model htdemucs`:
+`sunomidi-stemscribe drums testdata/sample.mp3 --out out_test --model htdemucs`:
 
 | Что | Значение |
 |---|---|

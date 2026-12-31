@@ -185,7 +185,7 @@ deleted 27, drop_short 14 — на входе 381, на выходе 211. Скл
 
 ## 12. Кандидатный проход встроен (30.12)
 
-Модуль `stemscribe/candidates.py`, флаг `--candidates` для `melodic`, `midi` и `run`.
+Модуль `sunomidi-stemscribe/candidates.py`, флаг `--candidates` для `melodic`, `midi` и `run`.
 Рядом с `<стем>.mid` пишется `<стем>.candidates.mid`: basic-pitch на пороге
 0.3/0.2, отфильтрованный по поддержке в аудио.
 

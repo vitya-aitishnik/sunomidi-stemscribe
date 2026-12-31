@@ -2,7 +2,7 @@
 
 Раскладка повторяет выбранный макет: слева дорожки с галочками «оставить»,
 в центре пианоролл, снизу прогресс. Логика распознавания живёт в
-:mod:`stemscribe.pipeline`, логика записи файла — в :mod:`stemscribe.gui.export`;
+:mod:`sunomidi_stemscribe.pipeline`, логика записи файла — в :mod:`sunomidi_stemscribe.gui.export`;
 окно их только вызывает.
 """
 from __future__ import annotations
@@ -332,7 +332,7 @@ class MainWindow(QMainWindow):
             return
 
         settings = Settings.from_cli(
-            out=self._song.parent / "stemscribe-out",
+            out=self._song.parent / "sunomidi_stemscribe-out",
             candidates=self.candidates_check.isChecked(),
             vibrato_ratio=self.vibrato_slider.value() / 10,
         )

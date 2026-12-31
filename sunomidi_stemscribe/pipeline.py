@@ -6,9 +6,9 @@ function, which keeps the stages independently testable and lets the GUI call
 them one by one (M7).
 
 A stage that is still a placeholder raises
-:class:`~stemscribe.errors.NotImplementedStep`; the orchestrator records it in
+:class:`~sunomidi_stemscribe.errors.NotImplementedStep`; the orchestrator records it in
 :attr:`RunReport.blocked` and carries on with the stages that do not depend on
-it, so ``stemscribe run`` produces the stems (M1) even while transcription
+it, so ``sunomidi_stemscribe run`` produces the stems (M1) even while transcription
 (M3/M4) and export (M6) are stubs.
 """
 
@@ -51,7 +51,7 @@ _T = TypeVar("_T")
 
 @dataclass(slots=True)
 class RunReport:
-    """Everything one ``stemscribe run`` produced.
+    """Everything one ``sunomidi_stemscribe run`` produced.
 
     Stages that are not implemented yet leave their field ``None`` and appear in
     :attr:`blocked` with the milestone that will fill them in.
@@ -89,7 +89,7 @@ class RunReport:
 
 @dataclass(slots=True)
 class DrumRunReport:
-    """What ``stemscribe drums`` produced for one song (M3)."""
+    """What ``sunomidi_stemscribe drums`` produced for one song (M3)."""
 
     song: Path
     out_dir: Path
@@ -108,7 +108,7 @@ class DrumRunReport:
 
 @dataclass(slots=True)
 class MelodicRunReport:
-    """What ``stemscribe melodic`` produced for one song (M4)."""
+    """What ``sunomidi_stemscribe melodic`` produced for one song (M4)."""
 
     song: Path
     out_dir: Path
@@ -137,7 +137,7 @@ class MelodicRunReport:
 
 @dataclass(slots=True)
 class RefineRunReport:
-    """What ``stemscribe refine`` produced for one song (M5).
+    """What ``sunomidi_stemscribe refine`` produced for one song (M5).
 
     Keeps both sides of the A/B the plan asks for: ``before`` is what the
     transcribers alone accepted, ``stats`` what survived M5, split by reason.
@@ -150,7 +150,7 @@ class RefineRunReport:
     notes: dict[str, list[NoteEvent]] = field(default_factory=dict)
     #: accepted notes per stem before M5, for the "before/after" line.
     before: dict[str, int] = field(default_factory=dict)
-    #: :func:`stemscribe.velocity.refine_stats` output.
+    #: :func:`sunomidi_stemscribe.velocity.refine_stats` output.
     stats: dict[str, object] = field(default_factory=dict)
     midi_paths: dict[str, Path] = field(default_factory=dict)
     #: stem name -> per-note sidecar with confidence, energy and reasons.
@@ -352,7 +352,7 @@ class Pipeline:
         the drum stem is left alone (M3 owns it), vocals are not transcribed at
         all (the owner sings them), and each melodic stem gets its own
         ``<stem>.mid`` with the General MIDI program from
-        :data:`stemscribe.export.GM_PROGRAMS`.  The multitrack file, the conflict
+        :data:`sunomidi_stemscribe.export.GM_PROGRAMS`.  The multitrack file, the conflict
         resolver and the harmonic filter stay in M5/M6.
         """
         path = self.validate_song(song)
@@ -365,7 +365,7 @@ class Pipeline:
 
         for name in DRUM_STEM_NAMES:
             if name in report.separation.names():
-                report.skipped[name] = "барабаны — этап M3, отдельная команда stemscribe drums"
+                report.skipped[name] = "барабаны — этап M3, отдельная команда sunomidi_stemscribe drums"
 
         stage_started = time.perf_counter()
         result = transcribe_stems(
@@ -413,7 +413,7 @@ class Pipeline:
     def cached_bpm(self, song: Path) -> float:
         """Tempo from ``meta.json`` if the analysis has already run, else 120.
 
-        Reading the sidecar keeps ``stemscribe drums`` at a few seconds instead
+        Reading the sidecar keeps ``sunomidi_stemscribe drums`` at a few seconds instead
         of re-running the 47-second beat tracker just to set the bar ruler.
         """
         meta = self.settings.meta_path(Path(song).expanduser())
@@ -450,7 +450,7 @@ class Pipeline:
     def refine_to_midi(self, song: Path) -> RefineRunReport:
         """Full M5 path: stems -> notes -> velocity/conflicts -> per-stem MIDI.
 
-        This is the stage's own deliverable, the way ``stemscribe melodic`` was
+        This is the stage's own deliverable, the way ``sunomidi_stemscribe melodic`` was
         M4's: every transcribed stem gets ``<stem>.mid`` plus
         ``<stem>.notes.json`` (confidence, measured energy, reject reason) and
         ``refine.json`` carries the before/after counts.  The multitrack file and

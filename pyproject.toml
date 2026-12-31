@@ -3,8 +3,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "stemscribe"
-version = "0.1.0"
+name = "sunomidi-stemscribe"
+version = "0.1.2"
 description = "MP3/WAV to per-stem MIDI with honest velocity, tempo and key metadata"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -19,7 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Topic :: Multimedia :: Sound/Audio :: Analysis",
 ]
-# The importable core is dependency free on purpose: `stemscribe --help` must
+# The importable core is dependency free on purpose: `sunomidi-stemscribe --help` must
 # work on a bare interpreter. Heavy stacks are opt-in extras below.
 dependencies = []
 
@@ -54,15 +54,15 @@ all = [
 ]
 
 [project.scripts]
-stemscribe = "stemscribe.cli:main"
+sunomidi-stemscribe = "sunomidi_stemscribe.cli:main"
 
 [tool.setuptools]
-packages = ["stemscribe"]
+packages = ["sunomidi_stemscribe"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-filterwarnings = ["error::DeprecationWarning:stemscribe.*"]
+filterwarnings = ["error::DeprecationWarning:sunomidi_stemscribe.*"]
 
 [tool.ruff]
 line-length = 100

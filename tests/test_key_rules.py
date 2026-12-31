@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from stemscribe.config import Settings
-from stemscribe.humanize import filter_by_key
-from stemscribe.rhythm import KeyEstimate, parse_key
-from stemscribe.transcription import NoteEvent
+from sunomidi_stemscribe.config import Settings
+from sunomidi_stemscribe.humanize import filter_by_key
+from sunomidi_stemscribe.rhythm import KeyEstimate, parse_key
+from sunomidi_stemscribe.transcription import NoteEvent
 
 A_SHARP_MINOR = KeyEstimate(tonic="A#", mode="minor", confidence=0.9)
 

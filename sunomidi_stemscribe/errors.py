@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 class StemscribeError(Exception):
-    """Base class for every error raised by stemscribe itself."""
+    """Base class for every error raised by sunomidi_stemscribe itself."""
 
 
 class UsageError(StemscribeError):

@@ -36,7 +36,7 @@ from .errors import (
 #: Checkpoints this stage can drive; all three ship with demucs 4.1.0.
 SUPPORTED_MODELS: Final[tuple[str, ...]] = ("htdemucs", "htdemucs_ft", "htdemucs_6s")
 
-#: Stems of the 6-source model on top of :data:`~stemscribe.config.DEFAULT_STEMS`.
+#: Stems of the 6-source model on top of :data:`~sunomidi_stemscribe.config.DEFAULT_STEMS`.
 EXTRA_6S_STEMS: Final[tuple[str, ...]] = ("guitar", "piano")
 
 #: Name of the cache manifest written next to the wav files.
@@ -213,13 +213,13 @@ def separate_drums(
     *,
     progress: ProgressCallback | None = None,
 ) -> list[Stem]:
-    """Split the drum stem into :data:`~stemscribe.config.DRUM_STEMS`.
+    """Split the drum stem into :data:`~sunomidi_stemscribe.config.DRUM_STEMS`.
 
     Not implemented on purpose: no licence-clean drum separator exists for this
     project (LarsNet is CC BY-NC without a code licence, drumsep has no hi-hat —
     docs/model-notes.md §6).  M3 classifies the whole stem instead
-    (:mod:`stemscribe.drums`), and this hook stays for a classifier trained on
-    StemGMD.  :attr:`~stemscribe.config.Settings.split_drums` is therefore off
+    (:mod:`sunomidi_stemscribe.drums`), and this hook stays for a classifier trained on
+    StemGMD.  :attr:`~sunomidi_stemscribe.config.Settings.split_drums` is therefore off
     by default, and the pipeline treats this as an optional improvement rather
     than a failure.
     """
@@ -444,7 +444,7 @@ def _run_model(
 
 
 def _translate_error(exc: BaseException, *, model: str) -> Exception:
-    """Map a demucs/torch failure onto the stemscribe error hierarchy."""
+    """Map a demucs/torch failure onto the sunomidi_stemscribe error hierarchy."""
     text = str(exc)
     label = type(exc).__name__
     if label == "OutOfMemoryError" or any(marker in text.lower() for marker in _OOM_MARKERS):
@@ -484,7 +484,7 @@ def _save_sources(
     _write_manifest(
         stems_dir,
         {
-            "app": "stemscribe",
+            "app": "sunomidi_stemscribe",
             "input": {"name": song.name, "sha256": digest, "bytes": song.stat().st_size},
             "model": model,
             "device": device,
