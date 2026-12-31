@@ -129,6 +129,7 @@ the sidecar keeps the evidence and the owner can put a single note back by hand.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from bisect import bisect_left, bisect_right
@@ -2202,6 +2203,19 @@ class SplitReport:
     basis: str = ""
     #: weighted base: the seven weights the features were scaled with.
     weights: dict[str, float] = field(default_factory=dict)
+    #: weighted base: version of the feature transforms (see
+    #: :data:`SPLIT_FEATURE_VERSION`), so two sidecars can be compared honestly.
+    feature_version: str = ""
+    #: weighted base: the thresholds the k decision used — the gap between centroids
+    #: and the smallest share a cluster may own.
+    gap_min: float | None = None
+    group_share_min: float | None = None
+    #: weighted base: fingerprint of the notes the split actually saw. Two runs of the
+    #: same song with the same hash must produce the same tracks.
+    notes_hash: str = ""
+    #: weighted base: the notes and the seven features each of them carried, so a
+    #: clustering report can be reproduced (``stem -> [row, ...]``).
+    features: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     #: weighted base: new track name -> notes in it (``other.pad``: 171, ...).
     tracks: dict[str, int] = field(default_factory=dict)
     #: weighted base: overlap polyphony of every candidate note, song-wide, measured
@@ -2224,7 +2238,14 @@ class SplitReport:
             "threshold_ms": self.threshold_ms,
             "harmony_ms": self.harmony_ms,
             "basis": self.basis,
+            "feature_version": self.feature_version,
             "weights": self.weights,
+            "thresholds": {
+                "centroid_gap_min": self.gap_min,
+                "min_cluster_share": self.group_share_min,
+            },
+            "notes_hash": self.notes_hash,
+            "features": self.features,
             "acc": self.acc,
             "lead": self.lead,
             "tracks": self.tracks,
@@ -2801,7 +2822,13 @@ def split_by_simultaneity(
 #: compounds (9, 14, 15, 16 semitones = a ninth, a tenth, an eleventh, a twelfth).
 HARMONIC_INTERVALS: Final[frozenset[int]] = frozenset({3, 4, 5, 7, 8, 9, 12, 14, 15, 16})
 
-#: Order of the seven coordinates of the ``--split-basis weights`` feature vector;
+#: Version of the feature transforms the weighted split uses. Bump it whenever the
+#: transform or the weights change: the sidecar then says which numbers produced the
+#: cluster report, and two runs from different builds can be compared honestly.
+SPLIT_FEATURE_VERSION: Final[str] = "percentile-v1"
+
+#: Weights of the seven feature axes; they sum to 1.0 and are read as contributions to
+#: the **squared** distance, so an axis is scaled by ``sqrt(w)``.
 #: the sidecar writes every centroid under these names.
 SPLIT_FEATURES: Final[tuple[str, ...]] = (
     "duration",
@@ -3398,6 +3425,23 @@ def cluster_kinds(centroids: Sequence[Sequence[float]]) -> list[str]:
     return named
 
 
+def notes_fingerprint(notes: Sequence[NoteEvent]) -> str:
+    """Short stable hash of the notes a split saw: stem, pitch, start, end, velocity.
+
+    Two runs of the same song that produce the same fingerprint must produce the same
+    tracks — that is the check the owner asked for after the same file came back as
+    ``k = 2`` in one build and ``k = 3`` in another. Rounding to milliseconds keeps the
+    hash stable against float noise far below anything the transcription can resolve.
+    """
+    digest = hashlib.sha256()
+    for note in sorted(notes, key=lambda item: (item.stem, item.start, item.pitch, item.velocity)):
+        digest.update(
+            f"{note.stem}|{note.pitch}|{round(note.start * 1000)}|"
+            f"{round(note.end * 1000)}|{note.velocity}\n".encode()
+        )
+    return digest.hexdigest()[:16]
+
+
 def split_by_weights(
     notes: Sequence[NoteEvent],
     *,
@@ -3458,6 +3502,9 @@ def split_by_weights(
         harmony_ms=_ms(harmony_s),
         weights=weights.as_dict(),
         basis=SPLIT_BASIS_RAW,
+        feature_version=SPLIT_FEATURE_VERSION,
+        gap_min=settings.split_gap_min,
+        group_share_min=settings.split_group_share_min,
     )
     index = (
         features
@@ -3533,6 +3580,20 @@ def split_by_weights(
         ]
 
         labels, centroids, reason, candidates = _choose_clusters(vectors, settings)
+        report.notes_hash = notes_fingerprint(ordered)
+        report.features[stem] = [
+            {
+                "pitch": note.pitch,
+                "start_s": round(note.start, 3),
+                "duration_ms": round((note.end - note.start) * 1000, 1),
+                "velocity": note.velocity,
+                **{
+                    name: round(row[position], 4)
+                    for position, name in enumerate(SPLIT_FEATURES)
+                },
+            }
+            for note, row in zip(ordered, rows)
+        ]
         clusters = len(centroids)
         members_by_cluster = [
             [index for index, label in enumerate(labels) if label == index_of_cluster]
