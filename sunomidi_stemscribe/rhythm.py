@@ -49,6 +49,13 @@ ProgressCallback = Callable[[str], None]
 #: beat_this checkpoint. ``final0`` is trained on everything except GTZAN seed 0.
 RHYTHM_CHECKPOINT: Final[str] = "final0"
 
+#: короче 0.12 с (500 BPM) долей не бывает: это дребезг трекера, а не ритм.
+MIN_BEAT_INTERVAL: Final[float] = 0.12
+#: длиннее 2 с (30 BPM) — пропуск доли или фермата, для темпа не годится.
+MAX_BEAT_INTERVAL: Final[float] = 2.0
+#: интервалы в пределах 4 % считаем одной и той же долей.
+CLUSTER_TOLERANCE: Final[float] = 0.04
+
 #: file name the checkpoint has inside the Windows build (81 МБ, качается при сборке).
 RHYTHM_CHECKPOINT_FILE: Final[str] = "beat_this-final0.ckpt"
 
@@ -281,6 +288,8 @@ def analyze(
         f"устройство {resolved})",
     )
     beats, downbeats = _track_beats(song, resolved)
+    beats = _clean_beats(beats)
+    downbeats = _clean_beats(downbeats)
     bpm = _bpm_from_beats(beats)
     bpm_mean = _bpm_mean_from_beats(beats)
     meter, meter_confidence = _estimate_meter(beats, downbeats)
@@ -589,10 +598,13 @@ def _sorted_floats(values: Any) -> list[float]:
 
 
 def _bpm_from_beats(beats: list[float]) -> float:
-    """Median inter-beat tempo, rounded to 0.01 BPM.
+    """Tempo of the dominant inter-beat period, rounded to 0.01 BPM.
 
-    The median rather than the mean: one skipped beat or one held fermata
-    should not move the tempo of the whole song.
+    Медиана всех интервалов подводит, когда трекер вставил лишние доли: на
+    заготовке владельца (DAW 120 BPM) половина интервалов была 0.50 с, но
+    рядом стояли 0.42 с и дубли по 0.08 с — и медиана уехала на 0.44 с,
+    то есть 136 BPM вместо 120. Поэтому период берётся не из всей выборки,
+    а из самой населённой группы интервалов (см. :func:`_dominant_period`).
     """
     if len(beats) < 2:
         raise AnalysisError(
@@ -605,8 +617,44 @@ def _bpm_from_beats(beats: list[float]) -> float:
             "доли идут не по возрастанию: темп определить нельзя",
             hint="попробуйте перекодировать файл — возможно, он повреждён",
         )
-    period = statistics.median(intervals)
-    return round(60.0 / period, 2)
+    return round(60.0 / _dominant_period(intervals), 2)
+
+
+def _clean_beats(beats: list[float]) -> list[float]:
+    """Drop beats placed closer than a real beat can be.
+
+    beat_this иногда ставит две доли почти вплотную (на заготовке владельца —
+    80 мс). Для 500 BPM и выше это уже не музыка, а дребезг: такая пара тянет
+    вниз и медиану, и средний темп, и ломает сетку при квантизации.
+    """
+    cleaned: list[float] = []
+    for beat in beats:
+        if not cleaned or beat - cleaned[-1] >= MIN_BEAT_INTERVAL:
+            cleaned.append(beat)
+    return cleaned
+
+
+def _dominant_period(intervals: list[float]) -> float:
+    """Return the period of the most populated cluster of intervals.
+
+    Невозможные интервалы отбрасываются, затем ищется группа, в которую
+    попадает больше всего интервалов (±4 %), и внутри неё берётся медиана.
+    При равном размере выигрывает более длинный период: 120 BPM полезнее,
+    чем 240, если трекер колебался между уровнями.
+    """
+    sane = [value for value in intervals if MIN_BEAT_INTERVAL <= value <= MAX_BEAT_INTERVAL]
+    if not sane:
+        return statistics.median(intervals)
+
+    best: list[float] = []
+    for centre in sane:
+        low, high = centre * (1 - CLUSTER_TOLERANCE), centre * (1 + CLUSTER_TOLERANCE)
+        cluster = [value for value in sane if low <= value <= high]
+        if len(cluster) > len(best):
+            best = cluster
+        elif len(cluster) == len(best) and cluster and statistics.median(cluster) > statistics.median(best):
+            best = cluster
+    return statistics.median(best) if best else statistics.median(sane)
 
 
 def _bpm_mean_from_beats(beats: list[float]) -> float:
