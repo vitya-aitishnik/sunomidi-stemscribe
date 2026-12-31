@@ -988,6 +988,12 @@ class HumanizeSettings:
     split_gap_min: float = 0.25
     #: SPLIT BASIS: every group must own at least this share of the stem's notes.
     split_group_share_min: float = 0.08
+    #: SPLIT BASIS: how many perturbed re-fits decide whether a split is stable.
+    #: Zero switches the check off.
+    split_stability_runs: int = 5
+    #: SPLIT BASIS: the share of notes that must keep their role under those
+    #: perturbations; below it the stem stays one track and the sidecar says why.
+    split_stability_min: float = 0.90
     #: SPLIT BASIS: most tracks a stem is divided into (1–3).
     split_max_groups: int = 3
     #: SPLIT BASIS ``median``: the **short** half is stretched to this share of the
@@ -1165,6 +1171,15 @@ class HumanizeSettings:
             raise ValueError(
                 "split_group_share_min must be in (0, 1), got "
                 f"{self.split_group_share_min}"
+            )
+        if self.split_stability_runs < 0:
+            raise ValueError(
+                f"split_stability_runs must be >= 0, got {self.split_stability_runs}"
+            )
+        if not 0.0 < self.split_stability_min <= 1.0:
+            raise ValueError(
+                "split_stability_min must be in (0, 1], got "
+                f"{self.split_stability_min}"
             )
         if not 1 <= self.split_max_groups <= 3:
             raise ValueError(

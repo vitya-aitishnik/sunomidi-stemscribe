@@ -21,13 +21,13 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QProgressBar,
     QPushButton,
-    QSlider,
     QVBoxLayout,
     QWidget,
 )
 
 from . import export
 from .pianoroll import PianoRoll, RollNote
+from .settings_dialog import SettingsDialog
 from .theme import ACCENT, BORDER, TEXT_DIM, track_color
 from ..config import Settings
 from ..runtime import log_line
@@ -119,6 +119,8 @@ class MainWindow(QMainWindow):
         self._midi: Path | None = None
         self._rows: list[TrackRow] = []
         self._worker: RunWorker | None = None
+        #: настройки, выбранные в диалоге: аргументы ``Settings.from_cli``.
+        self._settings_values: dict = {}
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -152,6 +154,11 @@ class MainWindow(QMainWindow):
 
         self.open_button = QPushButton("Выбрать файл")
         self.open_button.clicked.connect(self.pick_file)
+        self.settings_button = QPushButton("Настройки…")
+        self.settings_button.setToolTip(
+            "Все параметры распознавания: пресет, модель, чистка нот, деление стема, вибрато"
+        )
+        self.settings_button.clicked.connect(self.open_settings)
         self.run_button = QPushButton("Запустить")
         self.run_button.setObjectName("primary")
         self.run_button.setEnabled(False)
@@ -163,6 +170,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.bpm_chip)
         layout.addWidget(self.key_chip)
         layout.addStretch(1)
+        layout.addWidget(self.settings_button)
         layout.addWidget(self.open_button)
         layout.addWidget(self.run_button)
         return bar
@@ -190,17 +198,15 @@ class MainWindow(QMainWindow):
         left_layout.addStretch(1)
 
         self.candidates_check = QCheckBox("Кандидатный файл")
-        self.vibrato_label = QLabel("Вибрато 2.0×")
-        self.vibrato_label.setStyleSheet(f"color: {TEXT_DIM};")
-        self.vibrato_slider = QSlider(Qt.Orientation.Horizontal)
-        self.vibrato_slider.setRange(10, 80)
-        self.vibrato_slider.setValue(20)
-        self.vibrato_slider.valueChanged.connect(
-            lambda value: self.vibrato_label.setText(f"Вибрато {value / 10:.1f}×")
-        )
+        self.settings_summary = QLabel("пресет full · модель htdemucs_ft")
+        self.settings_summary.setWordWrap(True)
+        self.settings_summary.setStyleSheet(f"color: {TEXT_DIM};")
+        self.settings_panel_button = QPushButton("Все настройки…")
+        self.settings_panel_button.clicked.connect(self.open_settings)
         left_layout.addWidget(self.candidates_check)
-        left_layout.addWidget(self.vibrato_label)
-        left_layout.addWidget(self.vibrato_slider)
+        left_layout.addSpacing(6)
+        left_layout.addWidget(self.settings_summary)
+        left_layout.addWidget(self.settings_panel_button)
 
         right = QFrame()
         right.setObjectName("panel")
@@ -323,6 +329,16 @@ class MainWindow(QMainWindow):
 
     # --- запуск распознавания -------------------------------------------
 
+    def open_settings(self) -> None:
+        """Открыть диалог со всеми настройками распознавания."""
+        dialog = SettingsDialog(self._settings_values, self)
+        if dialog.exec():
+            self._settings_values = dialog.values()
+            self.candidates_check.setChecked(bool(self._settings_values.get("candidates", False)))
+            self.settings_summary.setText(dialog.summary())
+            self.log.setText("Настройки применены")
+            log_line(f"настройки: {dialog.summary()}")
+
     def start_run(self) -> None:
         """Погнали распознавание в отдельном потоке."""
         if self._song is None:
@@ -331,11 +347,18 @@ class MainWindow(QMainWindow):
         if self._worker is not None and self._worker.isRunning():
             return
 
-        settings = Settings.from_cli(
-            out=self._song.parent / "sunomidi_stemscribe-out",
-            candidates=self.candidates_check.isChecked(),
-            vibrato_ratio=self.vibrato_slider.value() / 10,
-        )
+        values = dict(self._settings_values)
+        # Галочка на панели — быстрый доступ к тому же ключу, что и в диалоге.
+        values["candidates"] = self.candidates_check.isChecked()
+        try:
+            settings = Settings.from_cli(
+                out=self._song.parent / "sunomidi_stemscribe-out", **values
+            )
+        except ValueError as exc:
+            # Кривое значение в диалоге не должно молча превращаться в прогон по умолчанию.
+            self.set_progress(0, f"Настройки не приняты: {exc}")
+            log_line(f"настройки отклонены: {exc}")
+            return
         log_line(f"запуск: {self._song.name} -> {settings.out_dir}")
         self.run_button.setEnabled(False)
         self.progress.setRange(0, 0)  # бегущая полоса, пока стадия не отчиталась

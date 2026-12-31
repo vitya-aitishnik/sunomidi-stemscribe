@@ -132,6 +132,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -2216,6 +2217,10 @@ class SplitReport:
     #: weighted base: the notes and the seven features each of them carried, so a
     #: clustering report can be reproduced (``stem -> [row, ...]``).
     features: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    #: weighted base: how much of the split survived a perturbation of the note set
+    #: (``stem -> {runs, role_flip_share, roles_lost}``); an unstable split falls back
+    #: to one track with a warning instead of silently merging a line into the chords.
+    stability: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: weighted base: new track name -> notes in it (``other.pad``: 171, ...).
     tracks: dict[str, int] = field(default_factory=dict)
     #: weighted base: overlap polyphony of every candidate note, song-wide, measured
@@ -2246,6 +2251,7 @@ class SplitReport:
             },
             "notes_hash": self.notes_hash,
             "features": self.features,
+            "stability": self.stability,
             "acc": self.acc,
             "lead": self.lead,
             "tracks": self.tracks,
@@ -3501,6 +3507,73 @@ def cluster_kinds(centroids: Sequence[Sequence[float]]) -> list[str]:
     return named
 
 
+#: A split is only re-fitted under perturbation when the stem carries at least this many
+#: notes: below it the perturbation itself is one note and the verdict is noise.
+SPLIT_STABILITY_MIN_NOTES: Final[int] = 60
+
+
+def _role_stability(
+    rows: Sequence[Sequence[float]],
+    labels: Sequence[int],
+    kinds: Sequence[str],
+    settings: HumanizeSettings,
+    clusters: int,
+) -> dict[str, Any]:
+    """How much of the split survives a small perturbation of the note set.
+
+    Two builds of the same song never agree note for note (268 against 274 in the case
+    that started this): a decoder or an inference path differs by a few hundredths and
+    a handful of notes appear or vanish. A split that only exists for one exact set is
+    not a split, it is a coin flip — so the same clustering is repeated on perturbed
+    sets and the share of notes that keep their role is measured.
+
+    Perturbations are the ones the transcription actually produces: a few percent of the
+    *weakest* notes (the shortest and the quietest — the ones a decoder disagreement
+    adds or drops) are removed, and every feature is jittered by a hundredth of its
+    axis. Seeds are fixed, so the verdict is reproducible.
+    """
+    count = len(rows)
+    # На сорока нотах сама оценка — шум: возмущение в 3 % там это одна нота, и доля
+    # переехавших ролей ничего не говорит о треке. Гейт включается на реальных стемах.
+    if clusters < 2 or count < SPLIT_STABILITY_MIN_NOTES or settings.split_stability_runs <= 0:
+        return {"runs": 0, "role_flip_share": 0.0, "roles_lost": []}
+    drop = max(1, round(0.03 * count))
+    flips = 0
+    compared = 0
+    lost: set[str] = set()
+    for seed in range(settings.split_stability_runs):
+        rng = random.Random(seed)
+        weakest = sorted(range(count), key=lambda index: (rows[index][0], rows[index][4], index))
+        pool = weakest[: max(drop * 4, drop)]
+        removed = set(rng.sample(pool, min(drop, len(pool))))
+        kept = [index for index in range(count) if index not in removed]
+        perturbed = [
+            [value + rng.uniform(-0.01, 0.01) for value in rows[index]] for index in kept
+        ]
+        new_labels, _ = kmeans_vectors(perturbed, clusters)
+        members = [
+            [position for position, label in enumerate(new_labels) if label == cluster]
+            for cluster in range(clusters)
+        ]
+        new_centres = [
+            _mean_vector([perturbed[position] for position in group])
+            if group
+            else [0.0] * len(SPLIT_FEATURES)
+            for group in members
+        ]
+        new_kinds = cluster_kinds(new_centres)
+        for position, index in enumerate(kept):
+            compared += 1
+            if new_kinds[new_labels[position]] != kinds[labels[index]]:
+                flips += 1
+        lost |= set(kinds) - set(new_kinds)
+    return {
+        "runs": settings.split_stability_runs,
+        "role_flip_share": round(flips / compared, 3) if compared else 0.0,
+        "roles_lost": sorted(lost),
+    }
+
+
 def notes_fingerprint(notes: Sequence[NoteEvent]) -> str:
     """Short stable hash of the notes a split saw: stem, pitch, start, end, velocity.
 
@@ -3689,6 +3762,22 @@ def split_by_weights(
             for members in members_by_cluster
         ]
         kinds = cluster_kinds(normalised)
+        stability = _role_stability(rows, labels, kinds, settings, clusters)
+        if clusters > 1 and stability["role_flip_share"] > 1.0 - settings.split_stability_min:
+            # Неустойчивое разбиение не отдаём как уверенный результат: смешать соло с
+            # аккордами молча хуже, чем оставить одну дорожку и сказать об этом.
+            report.warnings.append(
+                f"{stem}: разбиение неустойчиво — роли меняются у "
+                f"{stability['role_flip_share']:.0%} нот при возмущении набора, "
+                f"оставлена одна дорожка"
+            )
+            labels = [0] * len(labels)
+            centroids = [_mean_vector(vectors)]
+            clusters = 1
+            members_by_cluster = [list(range(len(labels)))]
+            normalised = [_mean_vector(rows)]
+            kinds = ["single"]
+        report.stability[stem] = stability
         # Diagnostic only: the weighted sum of the same seven features, never the base
         # of the split.  It lets the owner compare a cluster with the old score model.
         scores = [
