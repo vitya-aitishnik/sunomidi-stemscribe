@@ -60,26 +60,36 @@ def bundled_dir(name: str) -> Path | None:
     return None
 
 
-#: папка с весами в поставке: ``torch-hub/hub/checkpoints/*.th``
+#: папки с весами в поставке
 TORCH_HUB_DIR = "torch-hub"
+HF_HOME_DIR = "hf-home"
 
 
 def ensure_model_cache() -> Path | None:
-    """Point torch at the weights shipped in the build.
+    """Point torch and Hugging Face at the weights shipped in the build.
 
-    demucs берёт чекпойнты через ``torch.hub.load_state_dict_from_url``, а тот
-    ищет их в ``$TORCH_HOME/hub/checkpoints``. Если положить веса туда и выставить
-    ``TORCH_HOME`` до импорта torch, первый запуск работает без сети. Уже
-    заданный пользователем ``TORCH_HOME`` не перетирается.
+    demucs 4.1 берёт чекпойнты двумя путями: старые модели через
+    ``torch.hub`` (``$TORCH_HOME/hub/checkpoints``), новые — с Hugging Face
+    (``$HF_HOME/hub``). Обе папки кладутся в сборку, обе переменные
+    выставляются до импорта torch/demucs. Уже заданные пользователем значения
+    не перетираются.
     """
-    root = bundled_dir(TORCH_HUB_DIR)
-    if root is None:
-        return None
-    checkpoints = root / "hub" / "checkpoints"
-    if not checkpoints.is_dir():
-        return None
-    os.environ.setdefault("TORCH_HOME", str(root))
-    return checkpoints
+    found: Path | None = None
+
+    torch_root = bundled_dir(TORCH_HUB_DIR)
+    if torch_root is not None:
+        checkpoints = torch_root / "hub" / "checkpoints"
+        if checkpoints.is_dir():
+            os.environ.setdefault("TORCH_HOME", str(torch_root))
+            found = checkpoints
+
+    hf_root = bundled_dir(HF_HOME_DIR)
+    if hf_root is not None and (hf_root / "hub").is_dir():
+        os.environ.setdefault("HF_HOME", str(hf_root))
+        if found is None:
+            found = hf_root / "hub"
+
+    return found
 
 
 def ensure_ffmpeg_on_path() -> Path | None:
