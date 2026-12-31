@@ -50,3 +50,48 @@ def test_pick_enables_run_and_worker_is_lazy(app, tmp_path: Path) -> None:
     window.set_song(song)
     assert window.run_button.isEnabled() is True
     assert window._worker is None  # поток не создаётся до нажатия
+
+
+def test_settings_dialog_covers_every_cli_option(app) -> None:
+    """Диалог отдаёт ровно те ключи, что понимает `Settings.from_cli`."""
+    from sunomidi_stemscribe.config import Settings
+    from sunomidi_stemscribe.gui.settings_dialog import SettingsDialog
+    from sunomidi_stemscribe.gui.settings_schema import SETTING_FIELDS
+
+    dialog = SettingsDialog()
+    values = dialog.values()
+
+    assert set(values) <= set(SETTING_FIELDS)
+    settings = Settings.from_cli(out=None, **values)
+    assert settings.humanize.quantize in {"off", "1/16", "1/8"}
+
+
+def test_settings_dialog_keeps_what_the_user_chose(app, tmp_path: Path) -> None:
+    from sunomidi_stemscribe.gui.settings_dialog import SettingsDialog
+
+    dialog = SettingsDialog()
+    dialog.quantize_combo.setCurrentText("1/16")
+    dialog.preset_combo.setCurrentText("simple")
+    dialog.jobs_spin.setValue(3)
+
+    values = dialog.values()
+    assert values["quantize"] == "1/16"
+    assert values["preset"] == "simple"
+    assert values["jobs"] == 3
+
+    again = SettingsDialog(values).values()
+    assert again["quantize"] == "1/16"
+    assert again["preset"] == "simple"
+
+
+def test_broken_settings_do_not_start_a_run(app, tmp_path: Path) -> None:
+    song = tmp_path / "song.mp3"
+    song.write_bytes(b"ID3")
+    window = MainWindow()
+    window.set_song(song)
+    window._settings_values = {"key_override": "не лад"}
+
+    window.start_run()
+
+    assert "не приняты" in window.log.text().lower()
+    assert window._worker is None

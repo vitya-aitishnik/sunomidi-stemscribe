@@ -41,12 +41,13 @@ from ..config import (
     SPLIT_BASIS_MODES,
 )
 
-#: Значение «как в командной строке по умолчанию»: поле не передаётся в настройки,
-#: и работает то, что записано в конфиге.
-UNSET = ""
+#: Пункт «не трогать»: поле остаётся за пресетом и таблицей политик стемов. Если поле
+#: не передать в ``Settings.from_cli`` совсем, флаг не заберёт его у политики стема —
+#: иначе «по пресету» молча выключило бы, например, медленный бас.
+UNSET_LABEL: str = "по пресету"
 
-#: Профили скорости игры плюс ручное число.
-SPEED_CHOICES: tuple[str, ...] = (*PLAY_SPEED_PROFILES, "число")
+#: Профили скорости игры плюс ручное число и «как в пресете».
+SPEED_CHOICES: tuple[str, ...] = (UNSET_LABEL, *PLAY_SPEED_PROFILES, "число")
 
 
 def _combo(values: tuple[str, ...], current: str) -> QComboBox:
@@ -118,7 +119,7 @@ class SettingsDialog(QDialog):
         cleanup = QGroupBox("Чистка нот")
         cleanup_form = QFormLayout(cleanup)
 
-        self.speed_combo = _combo(SPEED_CHOICES, str(current.get("play_speed", "normal")))
+        self.speed_combo = _combo(SPEED_CHOICES, str(current.get("play_speed", UNSET_LABEL)))
         self.speed_combo.setToolTip(
             "Во сколько раз исполнитель медленнее «ровной» игры: short/normal/fast "
             "или своё число 0.5–2.5"
@@ -131,7 +132,7 @@ class SettingsDialog(QDialog):
         self.speed_combo.currentTextChanged.connect(
             lambda text: self.speed_value.setEnabled(text == "число")
         )
-        self.quantize_combo = _combo(QUANTIZE_MODES, str(current.get("quantize", "off")))
+        self.quantize_combo = _combo(QUANTIZE_MODES, str(current.get("quantize", "1/16")))
         self.quantize_combo.setToolTip("Притягивать ноты к сетке: off, 1/16 или 1/8")
         self.percussion_combo = _combo(
             QUANTIZE_PERCUSSION_MODES, str(current.get("quantize_percussion", "kick_snare"))
@@ -139,7 +140,9 @@ class SettingsDialog(QDialog):
         self.percussion_combo.setToolTip(
             "Бочка и снейр — к сетке; хэты и тарелки не трогаем, иначе теряется грув"
         )
-        self.key_filter_combo = _combo(KEY_FILTER_MODES, str(current.get("key_filter", "off")))
+        self.key_filter_combo = _combo(
+            (UNSET_LABEL, *KEY_FILTER_MODES), str(current.get("key_filter", UNSET_LABEL))
+        )
         self.key_filter_combo.setToolTip(
             "Убирать ноты вне лада: safe — только явные промахи, smart — по уверенности, "
             "strict — жёстко"
@@ -148,12 +151,14 @@ class SettingsDialog(QDialog):
         self.key_from_stems_check.setChecked(bool(current.get("key_from_stems", False)))
         self.key_override_edit = QLineEdit(str(current.get("key_override", "") or ""))
         self.key_override_edit.setPlaceholderText("пусто = авто, иначе Dm, F# major")
-        self.drop_short_combo = _combo(DROP_SHORT_MODES, str(current.get("drop_short", "safe")))
+        self.drop_short_combo = _combo(
+            (UNSET_LABEL, *DROP_SHORT_MODES), str(current.get("drop_short", UNSET_LABEL))
+        )
         self.drop_short_combo.setToolTip(
             "Выкидывать слишком короткие ноты: safe — только мусор, strict — жёстко"
         )
         self.split_basis_combo = _combo(
-            SPLIT_BASIS_MODES, str(current.get("split_basis", "off"))
+            (UNSET_LABEL, *SPLIT_BASIS_MODES), str(current.get("split_basis", UNSET_LABEL))
         )
         self.split_basis_combo.setToolTip(
             "Делить стем на партии: weights — по семи признакам, median — по длине"
@@ -185,8 +190,12 @@ class SettingsDialog(QDialog):
         # --- вибрато -------------------------------------------------------
         vibrato = QGroupBox("Вибрато")
         vibrato_form = QFormLayout(vibrato)
-        self.vibrato_check = QCheckBox("Схлопывать вибрато в одну ноту")
-        self.vibrato_check.setChecked(bool(current.get("vibrato_filter", False)))
+        # Три состояния: у гитары в пресете вибрато включено, и «выключить» здесь —
+        # это уже решение владельца, а не молчаливое значение по умолчанию.
+        self.vibrato_combo = _combo(
+            (UNSET_LABEL, "включить", "выключить"),
+            str(current.get("vibrato_filter", UNSET_LABEL)),
+        )
         self.vibrato_ratio = QDoubleSpinBox()
         self.vibrato_ratio.setRange(1.0, 3.0)
         self.vibrato_ratio.setSingleStep(0.1)
@@ -203,7 +212,7 @@ class SettingsDialog(QDialog):
         self.vibrato_max_short.setValue(int(current.get("vibrato_max_short_ms", 300)))
         self.vibrato_max_short.setToolTip("Самая длинная нота, которую считаем волной вибрато")
 
-        vibrato_form.addRow("", self.vibrato_check)
+        vibrato_form.addRow("Вибрато", self.vibrato_combo)
         vibrato_form.addRow("Отношение", self.vibrato_ratio)
         vibrato_form.addRow("Перекрытие", self.vibrato_overlap)
         vibrato_form.addRow("Волна до, мс", self.vibrato_max_short)
@@ -221,7 +230,12 @@ class SettingsDialog(QDialog):
     # --- значения -------------------------------------------------------
 
     def values(self) -> dict[str, Any]:
-        """Аргументы ``Settings.from_cli``: пустые поля в словарь не попадают."""
+        """Аргументы ``Settings.from_cli``.
+
+        Пункт «по пресету» в словарь не попадает: оставленное на пресет поле не должно
+        приезжать в настройки явным значением — иначе флаг забирает поле у таблицы
+        политик стемов и, например, бас перестаёт играть «медленно».
+        """
         values: dict[str, Any] = {
             "preset": self.preset_combo.currentText(),
             "model": self.model_combo.currentText(),
@@ -231,19 +245,29 @@ class SettingsDialog(QDialog):
             "candidates": self.candidates_check.isChecked(),
             "quantize": self.quantize_combo.currentText(),
             "quantize_percussion": self.percussion_combo.currentText(),
-            "key_filter": self.key_filter_combo.currentText(),
             "key_from_stems": self.key_from_stems_check.isChecked(),
-            "drop_short": self.drop_short_combo.currentText(),
-            "split_basis": self.split_basis_combo.currentText(),
-            "vibrato_filter": "on" if self.vibrato_check.isChecked() else "off",
             "vibrato_ratio": self.vibrato_ratio.value(),
             "vibrato_overlap": self.vibrato_overlap.value(),
             "vibrato_max_short_ms": float(self.vibrato_max_short.value()),
         }
-        if self.speed_combo.currentText() == "число":
+        speed = self.speed_combo.currentText()
+        if speed == "число":
             values["play_speed"] = self.speed_value.value()
-        else:
-            values["play_speed"] = self.speed_combo.currentText()
+        elif speed != UNSET_LABEL:
+            values["play_speed"] = speed
+        for name, widget in (
+            ("key_filter", self.key_filter_combo),
+            ("drop_short", self.drop_short_combo),
+            ("split_basis", self.split_basis_combo),
+        ):
+            chosen = widget.currentText()
+            if chosen != UNSET_LABEL:
+                values[name] = chosen
+        vibrato = self.vibrato_combo.currentText()
+        if vibrato == "включить":
+            values["vibrato_filter"] = "on"
+        elif vibrato == "выключить":
+            values["vibrato_filter"] = "off"
         segment = self.segment_edit.text().strip()
         if segment:
             values["segment"] = int(segment)
@@ -264,11 +288,10 @@ class SettingsDialog(QDialog):
         parts = [
             f'пресет {values["preset"]}',
             f'модель {values["model"]}',
-            f'лад {values["key_filter"]}',
+            f'лад {values.get("key_filter", UNSET_LABEL)}',
             f'квант {values["quantize"]}',
+            f'деление {values.get("split_basis", UNSET_LABEL)}',
         ]
-        if values["split_basis"] != "off":
-            parts.append(f'деление {values["split_basis"]}')
-        if values["vibrato_filter"] == "on":
-            parts.append("вибрато")
+        if values.get("vibrato_filter"):
+            parts.append("вибрато " + values["vibrato_filter"])
         return " · ".join(parts)
