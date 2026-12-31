@@ -126,6 +126,7 @@ def fake_tracker(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_bpm_is_the_median_beat_interval(fake_tracker, song: Path, tmp_path: Path) -> None:
+    """Сетка ровная, поэтому медиана и доминирующая доля совпадают."""
     fake_tracker(*_grid(per_bar=4))
 
     result = rhythm.analyze(song, out_dir=tmp_path / "out")
@@ -139,7 +140,7 @@ def test_bpm_is_the_median_beat_interval(fake_tracker, song: Path, tmp_path: Pat
 def test_bpm_mean_spans_the_grid_instead_of_picking_one_interval(
     fake_tracker, song: Path, tmp_path: Path
 ) -> None:
-    """The mean is what a DAW needs: the median of a quantised grid is biased."""
+    """Средний темп нужен DAW: медиана квантованной сетки смещена, среднее — нет."""
     beats, downbeats = _grid(per_bar=4)
     # One dropped detection near the end: the median cannot see it, the mean can.
     beats = [*beats[:25], *(value + BEAT_PERIOD for value in beats[25:])]

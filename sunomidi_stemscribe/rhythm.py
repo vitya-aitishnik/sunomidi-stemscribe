@@ -207,6 +207,12 @@ class AnalysisResult:
     meta_path: Path | None = None
     #: mean inter-beat tempo (``bpm`` keeps the median); ``0.0`` when unknown.
     bpm_mean: float = 0.0
+    #: tempo measured on the percussive layer; ``0.0`` when the check did not run
+    bpm_percussive: float = 0.0
+    #: which measurement the reported ``bpm`` came from: ``mix``/``both``/``percussion``
+    tempo_source: str = "mix"
+    #: human-readable note when the two measurements disagreed
+    tempo_note: str = ""
 
     @property
     def beat_period(self) -> float:
@@ -235,6 +241,9 @@ class AnalysisResult:
             duration=result.duration,
             meta_path=meta_path,
             bpm_mean=result.bpm_mean,
+            bpm_percussive=result.bpm_percussive,
+            tempo_source=result.tempo_source,
+            tempo_note=result.tempo_note,
         )
 
 

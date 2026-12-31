@@ -52,11 +52,11 @@ def _percussive_pass(
         except Exception:  # noqa: BLE001 - сверка не должна ронять анализ
             return 0.0, [], []
 
-    beats = _clean_beats(list(beats))
-    downbeats = _clean_beats(list(downbeats))
-    if len(beats) < 4:
+    perc_beats = _clean_beats(list(beats))
+    perc_downbeats = _clean_beats(list(downbeats))
+    if len(perc_beats) < 4:
         return 0.0, [], []
-    return _bpm_from_beats(beats), beats, downbeats
+    return _bpm_from_beats(perc_beats), perc_beats, perc_downbeats
 
 
 def _reconcile_tempo(mix_bpm: float, percussive_bpm: float) -> tuple[float, str, str]:
