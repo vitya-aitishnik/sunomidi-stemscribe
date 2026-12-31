@@ -16,7 +16,7 @@ from typing import Any, Final
 from .errors import UsageError
 
 APP_NAME: Final[str] = "sunomidi-stemscribe"
-APP_VERSION: Final[str] = "0.1.5"
+APP_VERSION: Final[str] = "0.1.6"
 
 SUPPORTED_EXTENSIONS: Final[frozenset[str]] = frozenset({".mp3", ".wav"})
 DEVICES: Final[tuple[str, ...]] = ("auto", "cpu", "cuda", "mps")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sunomidi-stemscribe"
-version = "0.1.5"
+version = "0.1.6"
 description = "MP3/WAV to per-stem MIDI with honest velocity, tempo and key metadata"
 readme = "README.md"
 requires-python = ">=3.12"
