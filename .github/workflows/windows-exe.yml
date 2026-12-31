@@ -67,6 +67,15 @@ jobs:
           Get-ChildItem $dst | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB)}}
           Write-Host ("суммарно, МБ: " + [math]::Round(((Get-ChildItem $dst | Measure-Object Length -Sum).Sum)/1MB))
 
+      - name: ADTOF из репозитория
+        shell: pwsh
+        run: |
+          # Модель барабанов — отдельный репозиторий рядом с нашим. Клонируем его и
+          # ставим пакет, чтобы PyInstaller подхватил adtof_pytorch и его веса.
+          git clone --depth 1 https://github.com/vitya-aitishnik/adtof.git ..\adtof
+          pip install --no-deps -e ..\adtof
+          python -c "import adtof_pytorch, pathlib; print('ADTOF:', pathlib.Path(adtof_pytorch.__file__).parent)"
+
       - name: Сборка exe
         shell: pwsh
         run: |

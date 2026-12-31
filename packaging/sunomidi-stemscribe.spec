@@ -15,7 +15,7 @@ ROOT = Path(SPECPATH).parent  # noqa: F821 - SPECPATH задаёт PyInstaller
 datas, binaries, hiddenimports = [], [], []
 
 for package in ("demucs", "librosa", "torch", "torchaudio", "soundfile", "onnxruntime",
-                "basic_pitch", "beat_this", "pretty_midi", "mido"):
+                "basic_pitch", "beat_this", "pretty_midi", "mido", "adtof_pytorch"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
     except Exception:  # пакета может не быть (ADTOF необязателен)
