@@ -27,9 +27,8 @@ for package in ("demucs", "librosa", "torch", "torchaudio", "soundfile", "onnxru
 hiddenimports += collect_submodules("sunomidi_stemscribe")
 hiddenimports += ["PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets"]
 
-# Веса ADTOF лежат в соседнем репозитории (необязательная зависимость).
-# Путь «../adtof» работает одинаково в контейнере (/opt/data/projects/…) и на хосте.
-adtof_weights = ROOT.parent / "adtof" / "src" / "adtof_pytorch" / "data"
+# Веса ADTOF лежат внутри вендоренного пакета adtof_pytorch (папка data).
+adtof_weights = ROOT / "adtof_pytorch" / "data"
 if adtof_weights.is_dir():
     datas.append((str(adtof_weights), "adtof_pytorch/data"))
 

@@ -57,7 +57,7 @@ all = [
 sunomidi-stemscribe = "sunomidi_stemscribe.cli:main"
 
 [tool.setuptools]
-packages = ["sunomidi_stemscribe"]
+packages = ["sunomidi_stemscribe", "adtof_pytorch"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
