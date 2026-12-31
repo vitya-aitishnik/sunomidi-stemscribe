@@ -752,7 +752,7 @@ def test_the_median_base_is_a_named_split_basis() -> None:
 def test_every_instrument_states_the_register_it_can_play() -> None:
     """Guitar E2..E6, bass E1..C4, piano A0..C8; ``other`` is a synth and stays open."""
     assert DEFAULT_STEM_POLICIES["guitar"].pitch_range == (40, 88)    # E2..E6
-    assert DEFAULT_STEM_POLICIES["bass"].pitch_range == (28, 60)      # E1..C4
+    assert DEFAULT_STEM_POLICIES["bass"].pitch_range == (24, 60)      # C1..C4
     assert DEFAULT_STEM_POLICIES["piano"].pitch_range == (21, 108)    # A0..C8
     # A pad can be any synth, and a kit has no pitch to speak of.
     assert DEFAULT_STEM_POLICIES["other"].pitch_range is None
@@ -766,7 +766,7 @@ def test_the_register_is_physics_and_survives_every_preset() -> None:
     for preset in PRESET_MODES:
         table = preset_stem_policies(preset)
         assert table["guitar"].pitch_range == (40, 88)
-        assert table["bass"].pitch_range == (28, 60)
+        assert table["bass"].pitch_range == (24, 60)
         assert table["piano"].pitch_range == (21, 108)
         assert table["other"].pitch_range is None
 

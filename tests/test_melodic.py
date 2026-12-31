@@ -93,7 +93,7 @@ def test_melodic_settings_defaults_match_the_plan() -> None:
     settings = MelodicSettings()
 
     assert settings.min_note_s == 0.05
-    assert settings.bass_low_pitch == 28          # E1
+    assert settings.bass_low_pitch == 24          # C1 (drop-D бас играет D1)
     assert settings.bass_high_pitch == 60         # C4
     assert settings.onset_threshold == 0.5
     assert settings.frame_threshold == 0.3
@@ -102,7 +102,7 @@ def test_melodic_settings_defaults_match_the_plan() -> None:
 def test_register_is_only_defined_for_bass() -> None:
     settings = MelodicSettings()
 
-    assert settings.register_of("bass") == (28, 60)
+    assert settings.register_of("bass") == (24, 60)
     assert settings.register_of("other") is None
     assert settings.register_of("piano") is None
 

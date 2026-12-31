@@ -465,6 +465,31 @@ def estimate_key_from_stems(
     return KeyEstimate(tonic=root, mode=mode, confidence=confidence)
 
 
+def rewrite_meta_key(meta_path: Path, key: KeyEstimate) -> bool:
+    """Обновить блок ``key`` в уже записанном ``meta.json``.
+
+    Анализ пишет сайдкар по миксу, а тональность потом уточняется по
+    гармоническим стемам. Без этой функции в ``meta.json`` оставался ключ по
+    миксу (D major), а фильтр лада работал по стемному (D minor) — владелец
+    видел в файле одну тональность, а получал ноты, отфильтрованные другой.
+    """
+    try:
+        payload = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(payload, dict) or "key" not in payload:
+        return False
+    payload["key"] = {
+        "tonic": key.tonic,
+        "mode": key.mode,
+        "label": key.label(),
+        "confidence": round(key.confidence, 4),
+    }
+    payload.setdefault("analysis", {})["key_source"] = "stems"
+    Path(meta_path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return True
+
+
 def analysis_payload(
     result: RhythmResult,
     *,

@@ -3563,7 +3563,7 @@ def test_the_register_of_a_stem_is_read_off_the_policy_table() -> None:
     assert ranges == {
         "guitar": (40, 88),
         "guitar.lead": (40, 88),
-        "bass": (28, 60),
+        "bass": (24, 60),
         "piano": (21, 108),
         "other": None,
         "kazoo": None,          # a stem the table does not know: never cut
@@ -3593,7 +3593,7 @@ def test_the_stage_cuts_the_impossible_notes_and_writes_them_down(tmp_path: Path
     assert block["removed_total"] == 3
     assert block["per_stem"] == {"bass": 1, "guitar": 2}
     assert block["ranges"]["guitar"] == [40, 88]
-    assert block["ranges"]["bass"] == [28, 60]
+    assert block["ranges"]["bass"] == [24, 60]
     assert block["ranges"]["other"] is None
     assert [(entry["stem"], entry["pitch"]) for entry in block["removed"]] == [
         ("bass", 65),

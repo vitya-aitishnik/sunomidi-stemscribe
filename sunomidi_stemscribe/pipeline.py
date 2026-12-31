@@ -27,7 +27,7 @@ from .errors import NotImplementedStep, UsageError
 from .export import ExportResult, export
 from .humanize import HumanizeStats, humanize as humanize_notes_stage, write_stats
 from .melodic import MelodicSummary, summarize, write_melodic_midi, write_melodic_notes_json
-from .rhythm import AnalysisResult, estimate_rhythm
+from .rhythm import AnalysisResult, estimate_rhythm, rewrite_meta_key
 from .separation import SeparationResult, separate_drums, separate_stems
 from .transcription import (
     DRUM_STEM_NAMES,
@@ -659,6 +659,10 @@ class Pipeline:
             key = self._key_from_stems(report.separation)
             if key is not None:
                 report.analysis.key = key
+                # Сайдкар уже написан по миксу: обновляем его, иначе в meta.json
+                # останется одна тональность, а фильтр лада сработает по другой.
+                if report.analysis.meta_path is not None:
+                    rewrite_meta_key(report.analysis.meta_path, key)
 
         if report.separation is not None:
             report.transcription = stage(

@@ -525,7 +525,7 @@ class MelodicSettings:
     #: bass register: E1..C4.  A bass stem above C4 is a harmonic of the same
     #: note or a leaking guitar, not a bass line — those notes stay in the track
     #: but carry the ``above_register`` flag, so M5 can decide about them.
-    bass_low_pitch: int = 28
+    bass_low_pitch: int = 24
     bass_high_pitch: int = 60
     #: everything below the register is flagged the same way.
     flag_out_of_register: bool = True
@@ -1481,7 +1481,7 @@ STRICT_STEM_POLICY: Final[StemPolicy] = StemPolicy(
 #: it with ``out_of_range`` instead of exporting it.
 GUITAR_PITCH_RANGE: Final[tuple[int, int]] = (40, 88)   # E2..E6
 PIANO_PITCH_RANGE: Final[tuple[int, int]] = (21, 108)   # A0..C8
-BASS_PITCH_RANGE: Final[tuple[int, int]] = (28, 60)     # E1..C4, as M4 flags it
+BASS_PITCH_RANGE: Final[tuple[int, int]] = (24, 60)     # C1..C4: drop-D бас играет D1 (26)
 
 SOFT_STEM_POLICY: Final[StemPolicy] = StemPolicy(
     "soft",
