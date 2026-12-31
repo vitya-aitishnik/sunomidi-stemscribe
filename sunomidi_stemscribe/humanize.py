@@ -3716,19 +3716,26 @@ def split_by_weights(
 
         labels, centroids, reason, candidates = _choose_clusters(vectors, settings)
         report.notes_hash = notes_fingerprint(ordered)
-        report.features[stem] = [
-            {
-                "pitch": note.pitch,
-                "start_s": round(note.start, 3),
-                "duration_ms": round((note.end - note.start) * 1000, 1),
-                "velocity": note.velocity,
-                **{
-                    name: round(row[position], 4)
-                    for position, name in enumerate(SPLIT_FEATURES)
-                },
-            }
-            for note, row in zip(ordered, rows)
-        ]
+        # The per-note feature matrix is diagnostics only and costs hundreds of KB on a
+        # long dense stem, so the setting decides whether it is written at all.  The key
+        # stays in the sidecar as an empty list: one shape for every run.
+        report.features[stem] = (
+            [
+                {
+                    "pitch": note.pitch,
+                    "start_s": round(note.start, 3),
+                    "duration_ms": round((note.end - note.start) * 1000, 1),
+                    "velocity": note.velocity,
+                    **{
+                        name: round(row[position], 4)
+                        for position, name in enumerate(SPLIT_FEATURES)
+                    },
+                }
+                for note, row in zip(ordered, rows)
+            ]
+            if settings.split_write_features
+            else []
+        )
         clusters = len(centroids)
         members_by_cluster = [
             [index for index, label in enumerate(labels) if label == index_of_cluster]

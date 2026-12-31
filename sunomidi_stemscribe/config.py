@@ -996,6 +996,9 @@ class HumanizeSettings:
     split_stability_min: float = 0.90
     #: SPLIT BASIS: most tracks a stem is divided into (1–3).
     split_max_groups: int = 3
+    #: писать матрицу признаков по нотам стема в humanize.json; блок split.features —
+    #: диагностика, на длинном плотном треке это сотни КБ.
+    split_write_features: bool = True
     #: SPLIT BASIS ``median``: the **short** half is stretched to this share of the
     #: stem's own minimum note.  The owner's second listening: "+20 %, чтобы обрубки
     #: стали нотами, а не исчезли" — a note that just missed the median is lengthened

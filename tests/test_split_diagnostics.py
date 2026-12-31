@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, "/opt/data/projects/stemscribe/tests")
@@ -54,3 +55,26 @@ def test_fingerprint_moves_when_a_note_moves() -> None:
     notes[0].start += 0.25
 
     assert notes_fingerprint(notes) != before
+
+
+def test_features_block_is_written_by_default_and_can_be_switched_off() -> None:
+    """``split_write_features``: the feature matrix is written unless it is turned off.
+
+    The block is diagnostics — hundreds of KB on a long dense stem — so a run may skip
+    it, and the sidecar then keeps the key as an empty list instead of a missing one.
+    """
+    notes = weighted_mix()
+    assert weights_settings().split_write_features is True
+
+    off = split_by_weights(
+        notes,
+        bpm=BPM,
+        settings=replace(weights_settings(), split_write_features=False),
+    )
+    # A split renames the stems of the notes it divides (``other.pad``, ``other.lead``),
+    # so the second run needs its own copy of the mix.
+    on = split_by_weights(weighted_mix(), bpm=BPM, settings=weights_settings())
+
+    assert off.features["other"] == []
+    assert off.as_dict()["features"] == {"other": []}
+    assert len(on.features["other"]) == len(weighted_mix())
