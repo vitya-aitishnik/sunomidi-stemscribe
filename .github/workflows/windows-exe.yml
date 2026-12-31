@@ -50,9 +50,11 @@ jobs:
           # Скачиваем все три модели разом и складываем в поставку: первый запуск
           # не должен зависеть от сети (у владельца скачивание уже падало).
           python -c "from demucs.pretrained import get_model; [get_model(m) for m in ('htdemucs','htdemucs_ft','htdemucs_6s')]"
-          $src = Join-Path $env:USERPROFILE ".cache\torch\hub\checkpoints"
+          # На Windows кэш torch живёт в %LOCALAPPDATA%\torch\hub, а не в ~/.cache
+          $hub = python -c "import torch; print(torch.hub.get_dir())"
+          Write-Host "кэш torch: $hub"
           New-Item -ItemType Directory -Force -Path packaging/torch-hub/hub/checkpoints | Out-Null
-          Copy-Item "$src\*.th" packaging/torch-hub/hub/checkpoints/
+          Copy-Item (Join-Path $hub "checkpoints\*.th") packaging/torch-hub/hub/checkpoints/
           Get-ChildItem packaging/torch-hub/hub/checkpoints | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB)}}
 
       - name: Сборка exe
