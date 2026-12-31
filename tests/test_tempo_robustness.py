@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from sunomidi_stemscribe.rhythm import (
@@ -65,3 +67,55 @@ def test_one_beat_raises() -> None:
 
     with pytest.raises(AnalysisError):
         _bpm_from_beats([1.0])
+
+
+# ---------- сверка с перкуссией ----------
+
+def test_reconcile_agreement_prefers_percussion() -> None:
+    from sunomidi_stemscribe.tempo_check import _reconcile_tempo
+
+    bpm, source, note = _reconcile_tempo(120.4, 120.0)
+    assert bpm == pytest.approx(120.0)
+    assert source == "both"
+    assert note == ""
+
+
+def test_reconcile_disagreement_takes_percussion() -> None:
+    """Реальный случай: микс 136.36, перкуссия 120 — верим перкуссии."""
+    from sunomidi_stemscribe.tempo_check import _reconcile_tempo
+
+    bpm, source, note = _reconcile_tempo(136.36, 120.0)
+    assert bpm == pytest.approx(120.0)
+    assert source == "percussion"
+    assert "не совпали" in note
+
+
+def test_reconcile_double_time_stays_in_range() -> None:
+    """Микс 260 (вне разумного), перкуссия 130 — берём 130 и помечаем уровень."""
+    from sunomidi_stemscribe.tempo_check import _reconcile_tempo
+
+    bpm, source, note = _reconcile_tempo(260.0, 130.0)
+    assert bpm == pytest.approx(130.0)
+    assert source == "percussion"
+    assert "double-time" in note
+
+
+def test_reconcile_without_percussion_keeps_mix() -> None:
+    from sunomidi_stemscribe.tempo_check import _reconcile_tempo
+
+    bpm, source, note = _reconcile_tempo(95.0, 0.0)
+    assert bpm == pytest.approx(95.0)
+    assert source == "mix"
+    assert note == ""
+
+
+def test_percussive_pass_on_silence_is_empty() -> None:
+    """Тишина не должна ломать анализ: возвращаются нули, темп остаётся по миксу."""
+    import numpy as np
+
+    from sunomidi_stemscribe.tempo_check import _percussive_pass
+
+    samples = np.zeros(22050, dtype=np.float32)
+    bpm, beats, downbeats = _percussive_pass(samples, 22050, "cpu", Path("/tmp"), None)
+    assert bpm == 0.0
+    assert beats == [] and downbeats == []

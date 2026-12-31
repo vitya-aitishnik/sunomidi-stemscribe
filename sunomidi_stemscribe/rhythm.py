@@ -43,6 +43,7 @@ from typing import Any, Final
 from .config import APP_NAME, APP_VERSION, SUPPORTED_EXTENSIONS, Settings
 from .errors import AnalysisError, UsageError
 from .separation import file_sha256, resolve_device
+from .tempo_check import _percussive_pass, _reconcile_tempo
 
 ProgressCallback = Callable[[str], None]
 
@@ -55,6 +56,13 @@ MIN_BEAT_INTERVAL: Final[float] = 0.12
 MAX_BEAT_INTERVAL: Final[float] = 2.0
 #: интервалы в пределах 4 % считаем одной и той же долей.
 CLUSTER_TOLERANCE: Final[float] = 0.04
+
+#: насколько темп по миксу и по перкуссии должен совпасть, чтобы считаться одним.
+TEMPO_AGREEMENT: Final[float] = 0.02
+#: разумный диапазон «настоящего» темпа: за его пределами чаще half/double-time.
+PLAUSIBLE_BPM: Final[tuple[float, float]] = (60.0, 190.0)
+#: жёсткость маски HPSS: больше — чище перкуссия, но тише мелодика.
+PERCUSSION_MARGIN: Final[float] = 4.0
 
 #: file name the checkpoint has inside the Windows build (81 МБ, качается при сборке).
 RHYTHM_CHECKPOINT_FILE: Final[str] = "beat_this-final0.ckpt"
@@ -153,6 +161,12 @@ class RhythmResult:
     meter_confidence: float = 0.0
     #: mean inter-beat tempo, full precision; ``0.0`` when it cannot be measured
     bpm_mean: float = 0.0
+    #: tempo measured on the percussive layer; ``0.0`` when the check did not run
+    bpm_percussive: float = 0.0
+    #: which measurement the reported ``bpm`` came from: ``mix``/``both``/``percussion``
+    tempo_source: str = "mix"
+    #: human-readable note when the two measurements disagreed
+    tempo_note: str = ""
 
     @property
     def beat_period(self) -> float:
@@ -292,6 +306,21 @@ def analyze(
     downbeats = _clean_beats(downbeats)
     bpm = _bpm_from_beats(beats)
     bpm_mean = _bpm_mean_from_beats(beats)
+
+    # Второй голос: тот же трекер по перкуссионной составляющей. В миксе долю
+    # размывают бас, гитара и вокал, и трекер вставляет phantom-доли; на
+    # перкуссии их нет — на заготовке владельца это дало 120.00 вместо 136.36.
+    bpm_percussive, perc_beats, perc_downbeats = _percussive_pass(
+        samples, sample_rate, resolved, Path(out_dir or Settings().out_dir), progress
+    )
+    if perc_beats:
+        bpm, tempo_source, tempo_note = _reconcile_tempo(bpm, bpm_percussive)
+        if tempo_source != "mix":
+            beats, downbeats = perc_beats, perc_downbeats
+            bpm_mean = _bpm_mean_from_beats(beats)
+    else:
+        tempo_source, tempo_note = "mix", ""
+
     meter, meter_confidence = _estimate_meter(beats, downbeats)
 
     _emit(progress, "анализ: тональность (chroma_cens + профили Крумхансля)")
@@ -308,6 +337,9 @@ def analyze(
         duration=duration,
         meter_confidence=meter_confidence,
         bpm_mean=bpm_mean,
+        bpm_percussive=bpm_percussive,
+        tempo_source=tempo_source,
+        tempo_note=tempo_note,
     )
 
     meta_path = settings.meta_path(song)
@@ -450,6 +482,9 @@ def analysis_payload(
         "tempo": {
             "bpm": result.bpm,
             "bpm_mean": round(result.bpm_mean, 3),
+            "bpm_percussive": round(result.bpm_percussive, 2),
+            "tempo_source": result.tempo_source,
+            "tempo_note": result.tempo_note,
             "meter": result.meter,
             "time_signature": [numerator, denominator],
             "beat_period": round(result.beat_period, 4),
