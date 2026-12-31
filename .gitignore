@@ -42,6 +42,8 @@ weights/
 *.pt
 *.safetensors
 *.bin
+# исключение: веса ADTOF едут вместе с пакетом (3.5 МБ, нужны офлайн)
+!adtof_pytorch/data/*.pth
 
 # --- audio / MIDI produced locally (keep explicit test fixtures) ---
 # out/ already covers pipeline output; ignore stray exports at the root:
