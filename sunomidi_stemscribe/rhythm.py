@@ -360,6 +360,9 @@ def analyze(
         device=resolved,
         elapsed_s=time.perf_counter() - started,
     )
+    from .hashes import canonical_decode_hash  # noqa: PLC0415 - диагностика
+
+    payload["hashes"] = {"canonical_decode": canonical_decode_hash(song, settings)}
     _write_json(meta_path, payload)
     _emit(progress, f"анализ: meta.json → {meta_path}")
     return result

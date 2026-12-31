@@ -665,6 +665,14 @@ class Pipeline:
                     rewrite_meta_key(report.analysis.meta_path, key)
 
         if report.separation is not None:
+            if report.analysis is not None and report.analysis.meta_path is not None:
+                # Хэши стемов: если два прогона разошлись, первое расхождение видно
+                # здесь, а не по разным числам нот в конце.
+                from .hashes import add_meta_hashes, stems_hashes  # noqa: PLC0415
+
+                add_meta_hashes(
+                    report.analysis.meta_path, stems=stems_hashes(report.separation.stems)
+                )
             report.transcription = stage(
                 "transcribe", lambda: self.transcribe(path, report.separation)
             )
