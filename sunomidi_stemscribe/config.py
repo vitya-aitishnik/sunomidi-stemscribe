@@ -981,8 +981,11 @@ class HumanizeSettings:
     split_harmony_min_s: float = 0.020
     split_harmony_max_s: float = 0.250
     #: SPLIT BASIS: the smallest distance between two group centres that is heard
-    #: as a different part; below it the stem stays one track.
-    split_gap_min: float = 0.15
+    #: as a different part; below it the stem stays one track. The axis weights are
+    #: read as contributions to the squared distance (``sqrt(w)`` scaling), so the
+    #: distances are roughly twice the old ``w``-scaled ones: 0.25 here plays the role
+    #: 0.15 played before the switch (the owner's song went 0.217 → 0.322 at k = 3).
+    split_gap_min: float = 0.25
     #: SPLIT BASIS: every group must own at least this share of the stem's notes.
     split_group_share_min: float = 0.08
     #: SPLIT BASIS: most tracks a stem is divided into (1–3).

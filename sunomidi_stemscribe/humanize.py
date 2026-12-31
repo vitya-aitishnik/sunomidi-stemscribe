@@ -2825,7 +2825,7 @@ HARMONIC_INTERVALS: Final[frozenset[int]] = frozenset({3, 4, 5, 7, 8, 9, 12, 14,
 #: Version of the feature transforms the weighted split uses. Bump it whenever the
 #: transform or the weights change: the sidecar then says which numbers produced the
 #: cluster report, and two runs from different builds can be compared honestly.
-SPLIT_FEATURE_VERSION: Final[str] = "percentile-v1"
+SPLIT_FEATURE_VERSION: Final[str] = "fixed-v2"
 
 #: Weights of the seven feature axes; they sum to 1.0 and are read as contributions to
 #: the **squared** distance, so an axis is scaled by ``sqrt(w)``.
@@ -3095,6 +3095,11 @@ def _percentile(values: Sequence[float], q: float) -> float:
 def _normalise_percentiles(values: Sequence[float]) -> list[float]:
     """Map ``values`` onto ``0..1`` with the stem's p10 and p90, clamped.
 
+    Kept for the diagnostics that still want a set-relative view. **Not** used by the
+    split any more: normalising on the current note set means one extra long note
+    rescales the whole feature matrix and flips a stable ``k`` into another one — that
+    is exactly how the same song got ``k = 2`` in one build and ``k = 3`` in another.
+
     A degenerate feature (every note identical) carries no information, so it maps
     to ``0.5`` instead of dividing by zero; a constant feature shifts every score by
     the same amount and cannot change the clustering.
@@ -3106,6 +3111,49 @@ def _normalise_percentiles(values: Sequence[float]) -> list[float]:
     if high - low <= 1e-12:
         return [0.5] * len(values)
     return [min(1.0, max(0.0, (float(value) - low) / (high - low))) for value in values]
+
+
+#: Half-range of the log2 duration axis, in beats: from a quarter of a beat to four.
+#: Fixed on purpose — the transform must not move when the note set changes.
+DURATION_LOG2_LIMIT: Final[float] = 2.0
+#: Half-range of the register axis, in semitones from the stem's median pitch.
+REGISTER_SEMITONES_LIMIT: Final[float] = 24.0
+#: Half-range of the velocity axis, in robust sigmas (IQR / 1.349).
+VELOCITY_SIGMA_LIMIT: Final[float] = 3.0
+
+
+def _clamp_unit(value: float) -> float:
+    """Squash ``-1..1`` onto ``0..1``, clamping the ends."""
+    return 0.5 + 0.5 * max(-1.0, min(1.0, value))
+
+
+def _duration_feature(seconds: float, beat_period: float) -> float:
+    """Length relative to the beat on a log2 axis, ``0..1``.
+
+    ``1/4`` beat maps to ``0``, the beat itself to ``0.5``, four beats to ``1``. The
+    anchor is the beat, so the axis means the same thing in every song and does not
+    depend on which notes the transcription happened to return.
+    """
+    if beat_period <= 0.0 or seconds <= 0.0:
+        return 0.5
+    ratio = math.log2(seconds / beat_period)
+    return _clamp_unit(ratio / DURATION_LOG2_LIMIT)
+
+
+def _register_feature(semitones_from_median: float) -> float:
+    """Pitch distance from the stem's median on a fixed semitone axis, ``0..1``."""
+    return _clamp_unit(semitones_from_median / REGISTER_SEMITONES_LIMIT)
+
+
+def _velocity_feature(value: float, median: float, sigma: float) -> float:
+    """Loudness as a robust z-score, ``0..1``, clamped at three sigmas.
+
+    ``sigma`` comes from the IQR, so a handful of extra notes move it by a hair —
+    unlike min/max, which one outlier rewrites completely.
+    """
+    if sigma <= 1e-9:
+        return 0.5
+    return _clamp_unit((value - median) / (VELOCITY_SIGMA_LIMIT * sigma))
 
 
 def _mean(values: Sequence[float]) -> float:
@@ -3210,26 +3258,39 @@ def kmeans_vectors(
 ) -> tuple[list[int], list[list[float]]]:
     """Deterministic k-means in the weighted feature space.
 
-    Initialisation: the points at the ``(i + 0.5) / k`` quantiles of the **duration**
-    axis (the heaviest scale), so the same notes always produce the same clusters —
-    no random seed, no run-to-run drift.  The owner allowed the first principal
-    component or duration; duration is the simpler and stable choice, and the other
-    five axes still decide every assignment.  Lloyd iterations move each centroid to
-    the component-wise mean; centroids are kept sorted by duration and the labels are
-    relabelled with them for a stable, diffable sidecar.  The iteration count is
-    fixed (100) so two runs cannot diverge by stopping at different points; the
-    arithmetic is a few million operations on a stem of a thousand notes.
+    Initialisation: **farthest-point seeding** — the first centre is the point
+    farthest from the mean of the stem, every next one is the point farthest from the
+    centres already chosen.  It is deterministic (no random seed) and spreads the
+    centres over the whole feature space, so a k = 3 fit cannot spend its third centre
+    on cutting the longest cluster in half while the lead line sits untouched — which
+    is exactly what duration-quantile seeding did on the owner's song (the third
+    cluster came back as two halves of the pad, both 1.2 s long, and the short high
+    lead line stayed inside ``chords``).
+
+    Lloyd iterations move each centroid to the component-wise mean; centroids are kept
+    sorted by duration and the labels are relabelled with them for a stable, diffable
+    sidecar.  The iteration count is fixed (100) so two runs cannot diverge by stopping
+    at different points; the arithmetic is a few million operations on a stem of a
+    thousand notes.
     """
     count = len(vectors)
     if count == 0:
         return [], []
     if k <= 1 or count <= 1:
         return [0] * count, [_mean_vector(vectors)]
-    order = sorted(range(count), key=lambda index: (vectors[index][0], index))
-    centres = [
-        list(vectors[order[min(count - 1, int((step + 0.5) * count / k))]])
-        for step in range(k)
-    ]
+    mean = _mean_vector(vectors)
+    first = max(range(count), key=lambda index: (_distance_squared(vectors[index], mean), -index))
+    centres = [list(vectors[first])]
+    while len(centres) < k:
+        farthest = None
+        farthest_distance = -1.0
+        for index in range(count):
+            distance = min(_distance_squared(vectors[index], centre) for centre in centres)
+            if distance > farthest_distance + 1e-15:
+                farthest, farthest_distance = index, distance
+        if farthest is None:  # все точки совпали с центрами
+            farthest = 0
+        centres.append(list(vectors[farthest]))
     labels = [0] * count
     for _ in range(max_iterations):
         new_labels = [_nearest_vector(vector, centres) for vector in vectors]
@@ -3387,13 +3448,19 @@ def cluster_kinds(centroids: Sequence[Sequence[float]]) -> list[str]:
     """Unique automatic names of the clusters, read from their seven-feature centroids.
 
     ``centroids`` are in :data:`SPLIT_FEATURES` order and normalised ``0..1``, so the
-    axes are read by :data:`FEATURE_INDEX` and not by position.  The line is named
-    first (``top_voice`` picks it, ``register`` breaks a tie), then the body
-    (``duration`` on a cluster that is *not* the line), and whatever is left is
-    ``chords``; k = 2 falls back to :func:`_pair_kinds` when both centroids read the
-    same.  A name that is already taken is replaced by the first unused one, so a
-    two-cluster stem never gets two tracks with one name and a single cluster is not
-    renamed.  The order of the returned names matches ``centroids``.
+    axes are read by :data:`FEATURE_INDEX` and not by position.  Names are assigned,
+    not classified one by one: the most **line-like** cluster becomes ``lead``
+    (upper voice of its stacks, high register, short), the longest cluster that is
+    *not* the upper voice becomes ``pad``, and whatever is left is ``chords``.
+
+    Assigning beats classifying because two clusters can both look like a line: on the
+    owner's song the upper notes of a 1.2 s chord stack carry the same ``top_voice``
+    vote as the short high melody, and a per-cluster rule named *both* ``lead`` — the
+    tie-break then handed the name to the long cluster and the melody was exported as
+    ``chords``.  The score below keeps ``lead`` for the cluster that is actually a
+    line: register beats length, so the short high part wins.
+
+    The order of the returned names matches ``centroids``.
     """
     count = len(centroids)
     if count == 1:
@@ -3402,26 +3469,35 @@ def cluster_kinds(centroids: Sequence[Sequence[float]]) -> list[str]:
     top_voice = [float(c[FEATURE_INDEX["top_voice"]]) for c in centroids]
     register = [float(c[FEATURE_INDEX["register"]]) for c in centroids]
 
-    kinds = [
-        _cluster_kind(duration[index], top_voice[index], register[index])
+    if count == 2:
+        kinds = [
+            _cluster_kind(duration[index], top_voice[index], register[index])
+            for index in range(count)
+        ]
+        return kinds if kinds[0] != kinds[1] else _pair_kinds(duration, top_voice, register)
+
+    # Line-like: the upper voice of its stacks, weighted by how high it sits and how
+    # short it is — a long upper voice is a chord tone, a short high one is a melody.
+    lead_score = [
+        (top_voice[index] * (1.0 + register[index]) - 0.5 * duration[index])
+        if top_voice[index] >= 0.5
+        else float("-inf")
         for index in range(count)
     ]
-    if count == 2 and kinds[0] == kinds[1]:
-        kinds = _pair_kinds(duration, top_voice, register)
-
-    # A duplicate name goes to the cluster with the weaker claim (the shortest, the
-    # lowest voice), and the first unused name keeps the sidecar diffable.
-    claim = [duration[index] + top_voice[index] for index in range(count)]
-    used: set[str] = set()
-    named = [""] * count
-    for index in sorted(range(count), key=lambda item: (-claim[item], item)):
-        kind = kinds[index]
-        if kind in used:
-            kind = next(
-                name for name in ("chords", "pad", "lead") if name not in used
-            )
-        named[index] = kind
-        used.add(kind)
+    named = ["chords"] * count
+    taken: set[int] = set()
+    lead = max(range(count), key=lambda index: (lead_score[index], -index))
+    if lead_score[lead] > 0.0:
+        named[lead] = "lead"
+        taken.add(lead)
+    # Body: a long cluster that is not the line.
+    body_score = [
+        duration[index] * (1.0 - top_voice[index]) if index not in taken else float("-inf")
+        for index in range(count)
+    ]
+    body = max(range(count), key=lambda index: (body_score[index], -index))
+    if body_score[body] > 0.0:
+        named[body] = "pad"
     return named
 
 
@@ -3497,6 +3573,7 @@ def split_by_weights(
     """
     weights = settings.split_weights
     harmony_s = settings.split_harmony_s(bpm)
+    beat_period = 60.0 / bpm if bpm > 0 else 0.5
     report = SplitReport(
         mode="weights",
         harmony_ms=_ms(harmony_s),
@@ -3544,15 +3621,19 @@ def split_by_weights(
 
         velocity_median = median(velocities)
         iqr = _percentile(velocities, 75.0) - _percentile(velocities, 25.0)
-        velocity_raw = [
-            (value - velocity_median) / iqr if iqr > 1e-9 else 0.0 for value in velocities
-        ]
+        velocity_sigma = iqr / 1.349 if iqr > 1e-9 else 0.0
         pitch_median = median(pitches)
         register_raw = [value - pitch_median for value in pitches]
 
-        duration_feature = _normalise_percentiles(durations)
-        velocity_feature = _normalise_percentiles(velocity_raw)
-        register_feature = _normalise_percentiles(register_raw)
+        # Fixed transforms: every axis is anchored to something that does not move when
+        # the note set changes (the beat, a semitone, a robust sigma). Normalising on
+        # the current set instead is what made one extra note flip k = 2 into k = 3
+        # between two builds of the same song.
+        duration_feature = [_duration_feature(value, beat_period) for value in durations]
+        velocity_feature = [
+            _velocity_feature(value, velocity_median, velocity_sigma) for value in velocities
+        ]
+        register_feature = [_register_feature(value) for value in register_raw]
         # The same cap as ``voices``, as the 0..1 feature: 1 voice (no other note) -> 0,
         # 4 voices (3 others) -> 1, and a pile of 5+ raw notes sounding together does
         # not push the axis past 1.
@@ -3572,10 +3653,12 @@ def split_by_weights(
             ]
             for index_of_note in range(len(ordered))
         ]
-        # The weights are the scale of each axis, not a coefficient of a score: the
-        # vector is weighted first and only then clustered.
+        # The weights are contributions to d², so an axis is scaled by sqrt(w). A plain
+        # Euclidean k-means on w·x would square them instead: duration (0.30) and
+        # top_voice (0.25) alone would own 76 % of the distance and the 0.05 features
+        # would vanish.
         vectors = [
-            [scale[position] * value for position, value in enumerate(row)]
+            [math.sqrt(scale[position]) * value for position, value in enumerate(row)]
             for row in rows
         ]
 
