@@ -31,7 +31,7 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio
           pip install demucs librosa soundfile scipy numpy pretty_midi mido beat-this
           pip install PySide6-Essentials
-          pip install pyinstaller
+          pip install pyinstaller pytest
           pip install -e .
 
       - name: basic-pitch без TensorFlow
