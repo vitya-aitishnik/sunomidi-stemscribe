@@ -386,8 +386,3 @@ def transcribe_polyphonic(
     return transcribe_melodic_stem(
         stem, settings, monophonic=False, progress=progress, predictor=predictor
     )
-
-
-def monophonic_stems(names: Sequence[str]) -> list[str]:
-    """Which of ``names`` must be transcribed as a single line (M4 rule)."""
-    return [name for name in names if name in MONOPHONIC_STEM_NAMES]

@@ -3098,27 +3098,6 @@ def _percentile(values: Sequence[float], q: float) -> float:
     return ordered[low] * (1.0 - share) + ordered[high] * share
 
 
-def _normalise_percentiles(values: Sequence[float]) -> list[float]:
-    """Map ``values`` onto ``0..1`` with the stem's p10 and p90, clamped.
-
-    Kept for the diagnostics that still want a set-relative view. **Not** used by the
-    split any more: normalising on the current note set means one extra long note
-    rescales the whole feature matrix and flips a stable ``k`` into another one — that
-    is exactly how the same song got ``k = 2`` in one build and ``k = 3`` in another.
-
-    A degenerate feature (every note identical) carries no information, so it maps
-    to ``0.5`` instead of dividing by zero; a constant feature shifts every score by
-    the same amount and cannot change the clustering.
-    """
-    if not values:
-        return []
-    low = _percentile(values, 10.0)
-    high = _percentile(values, 90.0)
-    if high - low <= 1e-12:
-        return [0.5] * len(values)
-    return [min(1.0, max(0.0, (float(value) - low) / (high - low))) for value in values]
-
-
 #: Half-range of the log2 duration axis, in beats: from a quarter of a beat to four.
 #: Fixed on purpose — the transform must not move when the note set changes.
 DURATION_LOG2_LIMIT: Final[float] = 2.0

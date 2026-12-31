@@ -25,7 +25,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Final
 
-from .config import DEFAULT_STEMS, DRUM_STEMS, SUPPORTED_EXTENSIONS, Settings, slugify
+from .config import DEFAULT_STEMS, SUPPORTED_EXTENSIONS, Settings, slugify
 from .errors import (
     NotImplementedStep,
     SeparationError,
@@ -224,11 +224,6 @@ def separate_drums(
     than a failure.
     """
     raise NotImplementedStep("drum separation", "M6+")
-
-
-def drum_stem_names() -> tuple[str, ...]:
-    """Return the drum pieces this stage will produce once implemented."""
-    return DRUM_STEMS
 
 
 # --- devices, hashing, cache --------------------------------------------------

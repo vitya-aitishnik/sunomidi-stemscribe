@@ -65,3 +65,6 @@ desktop.ini
 packaging/*.ckpt
 packaging/torch-hub/
 packaging/hf-home/
+
+# сырые выгрузки диагностических скриптов из tools/
+cache_scratch_*.json

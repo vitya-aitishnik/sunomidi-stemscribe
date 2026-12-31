@@ -2014,10 +2014,6 @@ class Settings:
         """Cache root, keyed by input file hash inside each stage."""
         return self.cache_dir if self.cache_dir is not None else self.out_dir / ".cache"
 
-    def song_cache_dir(self, song: Path) -> Path:
-        """Cache folder for one song."""
-        return self.cache_root() / slugify(Path(song).stem)
-
     # --- construction ----------------------------------------------------------
 
     def with_overrides(self, **changes: Any) -> Settings:

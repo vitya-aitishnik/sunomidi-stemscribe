@@ -77,10 +77,6 @@ class PianoRoll(QWidget):
     def notes(self) -> list[RollNote]:
         return self._notes
 
-    def set_position(self, seconds: float) -> None:
-        self._position = max(0.0, min(seconds, self._duration))
-        self.update()
-
     def set_muted(self, stems: set[str]) -> None:
         self._muted = set(stems)
         self.update()
