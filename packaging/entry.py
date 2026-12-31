@@ -15,6 +15,8 @@ import traceback
 from sunomidi_stemscribe.runtime import (
     choose_mode,
     ensure_ffmpeg_on_path,
+    ensure_model_cache,
+    ensure_streams,
     install_crash_handler,
     log_line,
     show_error,
@@ -22,6 +24,10 @@ from sunomidi_stemscribe.runtime import (
 
 
 def main() -> int:
+    # до всего остального: в оконной сборке stdout/stderr — None, и любая
+    # библиотека, печатающая прогресс (torch.hub, tqdm), падает на этом
+    ensure_streams()
+    ensure_model_cache()
     ensure_ffmpeg_on_path()
     log_file = install_crash_handler()
     args = sys.argv[1:]

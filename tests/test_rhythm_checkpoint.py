@@ -31,3 +31,19 @@ def test_meipass_folder_is_checked(monkeypatch, tmp_path: Path) -> None:
 
     found = runtime.bundled_file("beat_this-final0.ckpt")
     assert found is not None and found.parent == internal
+
+
+# ---------- потоки в оконной сборке ----------
+
+def test_ensure_streams_replaces_none(monkeypatch, tmp_path: Path) -> None:
+    """В оконном exe sys.stdout == None; torch.hub падал на этом при скачивании."""
+    monkeypatch.setattr(runtime, "app_dir", lambda: tmp_path)
+    monkeypatch.setattr(runtime.sys, "stdout", None)
+    monkeypatch.setattr(runtime.sys, "stderr", None)
+
+    runtime.ensure_streams()
+
+    assert runtime.sys.stdout is not None
+    assert runtime.sys.stdout.write("Downloading: weights\n") == len("Downloading: weights\n")
+    assert "weights" in (tmp_path / runtime.LOG_NAME).read_text(encoding="utf-8")
+    assert runtime.sys.stdout.isatty() is False

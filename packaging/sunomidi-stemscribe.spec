@@ -39,6 +39,12 @@ rhythm_weights = ROOT / "packaging" / "beat_this-final0.ckpt"
 if rhythm_weights.is_file():
     datas.append((str(rhythm_weights), "."))
 
+# Веса demucs (все три модели) — тоже в поставку: TORCH_HOME выставляется на
+# эту папку при старте, и первый запуск не ходит в сеть.
+demucs_cache = ROOT / "packaging" / "torch-hub"
+if demucs_cache.is_dir():
+    datas.append((str(demucs_cache), "torch-hub"))
+
 a = Analysis(
     [str(ROOT / "packaging" / "entry.py")],
     pathex=[str(ROOT)],

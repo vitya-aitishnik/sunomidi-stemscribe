@@ -44,12 +44,42 @@ def bundled_file(name: str) -> Path | None:
     in ``_internal`` (``sys._MEIPASS``), so both places are checked. From the
     sources there is nothing to find and the caller falls back to its default.
     """
-    candidates = [Path(getattr(sys, "_MEIPASS", app_dir())), app_dir()]
-    for folder in candidates:
+    for folder in (Path(getattr(sys, "_MEIPASS", app_dir())), app_dir()):
         candidate = folder / name
         if candidate.is_file():
             return candidate
     return None
+
+
+def bundled_dir(name: str) -> Path | None:
+    """Same search as :func:`bundled_file`, but for a folder."""
+    for folder in (Path(getattr(sys, "_MEIPASS", app_dir())), app_dir()):
+        candidate = folder / name
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+#: папка с весами в поставке: ``torch-hub/hub/checkpoints/*.th``
+TORCH_HUB_DIR = "torch-hub"
+
+
+def ensure_model_cache() -> Path | None:
+    """Point torch at the weights shipped in the build.
+
+    demucs берёт чекпойнты через ``torch.hub.load_state_dict_from_url``, а тот
+    ищет их в ``$TORCH_HOME/hub/checkpoints``. Если положить веса туда и выставить
+    ``TORCH_HOME`` до импорта torch, первый запуск работает без сети. Уже
+    заданный пользователем ``TORCH_HOME`` не перетирается.
+    """
+    root = bundled_dir(TORCH_HUB_DIR)
+    if root is None:
+        return None
+    checkpoints = root / "hub" / "checkpoints"
+    if not checkpoints.is_dir():
+        return None
+    os.environ.setdefault("TORCH_HOME", str(root))
+    return checkpoints
 
 
 def ensure_ffmpeg_on_path() -> Path | None:
@@ -148,11 +178,45 @@ def install_crash_handler() -> Path:
     def hook(exc_type, exc, tb):
         detail = "".join(traceback.format_exception(exc_type, exc, tb))
         log_line("НЕОБРАБОТАННАЯ ОШИБКА\n" + detail)
-        show_error("sunomidi_stemscribe: ошибка запуска",
+        show_error("sunomidi-stemscribe: ошибка запуска",
                    f"{exc_type.__name__}: {exc}\n\nЛог: {path}")
 
     sys.excepthook = hook
     return path
+
+
+class _LogStream:
+    """Минимальный поток, который пишет в лог.
+
+    В оконной сборке ``sys.stdout`` и ``sys.stderr`` — это ``None``. Любая
+    библиотека, которая печатает прогресс (torch.hub перед скачиванием весов,
+    tqdm у demucs), падает на ``None.write`` — и падение выглядит как «модель
+    не загрузилась». Подменяем их на этот поток.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def write(self, text: str) -> int:  # noqa: D401 - контракт потока
+        if text.strip():
+            log_line(f"[вывод] {text.rstrip()}")
+        return len(text)
+
+    def flush(self) -> None:
+        """Nothing is buffered."""
+
+    def isatty(self) -> bool:
+        """tqdm рисует полосу только на терминале; в лог она не нужна."""
+        return False
+
+
+def ensure_streams() -> None:
+    """Give the windowed build real stdout/stderr so libraries can print."""
+    path = log_path()
+    if sys.stdout is None:
+        sys.stdout = _LogStream(path)  # type: ignore[assignment]
+    if sys.stderr is None:
+        sys.stderr = _LogStream(path)  # type: ignore[assignment]
 
 
 __all__ = [
@@ -162,6 +226,9 @@ __all__ = [
     "bundled_ffmpeg",
     "bundled_file",
     "ensure_ffmpeg_on_path",
+    "ensure_model_cache",
+    "bundled_dir",
+    "ensure_streams",
     "install_crash_handler",
     "log_line",
     "log_path",
