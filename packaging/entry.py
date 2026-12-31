@@ -31,7 +31,12 @@ def main() -> int:
     ensure_ffmpeg_on_path()
     log_file = install_crash_handler()
     args = sys.argv[1:]
-    log_line(f"старт: аргументы {args!r}, python {sys.version.split()[0]}")
+    from sunomidi_stemscribe import __version__
+
+    log_line(
+        f"старт: версия {__version__}, файл {sys.executable if getattr(sys, 'frozen', False) else __file__}, "
+        f"аргументы {args!r}, python {sys.version.split()[0]}"
+    )
     try:
         # Без аргументов — окно. Флаги окна (--midi, --screenshot) тоже ведут в окно,
         # всё остальное — командная строка.
