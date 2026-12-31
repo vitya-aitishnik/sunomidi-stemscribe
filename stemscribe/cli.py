@@ -606,6 +606,24 @@ def _progress_to_stderr(message: str) -> None:
     print(f"{APP_NAME}: {message}", file=sys.stderr, flush=True)
 
 
+def _force_utf8_output() -> None:
+    """Make stdout/stderr speak UTF-8 on Windows.
+
+    The help text and progress lines are Russian, and a Windows console defaults
+    to cp1252/cp866: ``print`` then dies with ``UnicodeEncodeError`` before the
+    CLI has done anything. ``reconfigure`` keeps the stream object but swaps the
+    codec, so redirects and the PyInstaller console build both behave.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (LookupError, OSError, ValueError):  # pragma: no cover - exotic streams
+            pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point. Returns the process exit code.
 
@@ -613,6 +631,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     and for malformed arguments, which is the expected behaviour for a console
     script.
     """
+    _force_utf8_output()
     args = build_parser().parse_args(argv)
     song = Path(args.song).expanduser()
 
