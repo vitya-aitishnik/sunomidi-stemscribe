@@ -34,8 +34,22 @@ def app_dir() -> Path:
 
 def bundled_ffmpeg() -> Path | None:
     """Return the path to a bundled ffmpeg, or ``None`` when it is not shipped."""
-    candidate = app_dir() / FFMPEG_NAME
-    return candidate if candidate.is_file() else None
+    return bundled_file(FFMPEG_NAME)
+
+
+def bundled_file(name: str) -> Path | None:
+    """Find a data file shipped with the build.
+
+    PyInstaller one-dir keeps the exe in the top folder and the collected data
+    in ``_internal`` (``sys._MEIPASS``), so both places are checked. From the
+    sources there is nothing to find and the caller falls back to its default.
+    """
+    candidates = [Path(getattr(sys, "_MEIPASS", app_dir())), app_dir()]
+    for folder in candidates:
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def ensure_ffmpeg_on_path() -> Path | None:
@@ -146,6 +160,7 @@ __all__ = [
     "LOG_NAME",
     "app_dir",
     "bundled_ffmpeg",
+    "bundled_file",
     "ensure_ffmpeg_on_path",
     "install_crash_handler",
     "log_line",

@@ -33,6 +33,12 @@ adtof_weights = ROOT.parent / "adtof" / "src" / "adtof_pytorch" / "data"
 if adtof_weights.is_dir():
     datas.append((str(adtof_weights), "adtof_pytorch/data"))
 
+# Веса beat_this: качаются в workflow перед сборкой. Без них первый запуск
+# лезет на сервер JKU, и при недоступной сети анализ падает.
+rhythm_weights = ROOT / "packaging" / "beat_this-final0.ckpt"
+if rhythm_weights.is_file():
+    datas.append((str(rhythm_weights), "."))
+
 a = Analysis(
     [str(ROOT / "packaging" / "entry.py")],
     pathex=[str(ROOT)],

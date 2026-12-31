@@ -49,6 +49,23 @@ ProgressCallback = Callable[[str], None]
 #: beat_this checkpoint. ``final0`` is trained on everything except GTZAN seed 0.
 RHYTHM_CHECKPOINT: Final[str] = "final0"
 
+#: file name the checkpoint has inside the Windows build (81 МБ, качается при сборке).
+RHYTHM_CHECKPOINT_FILE: Final[str] = "beat_this-final0.ckpt"
+
+
+def rhythm_checkpoint_path() -> str:
+    """Return the checkpoint to hand to beat_this.
+
+    In the Windows build the weights lie next to the exe: без них beat_this
+    лезет на сервер JKU, и в офлайне (или если сервер недоступен) запуск
+    падает с «Could not load the checkpoint». Из исходников имени хватает —
+    beat_this сам скачает файл в свой кэш.
+    """
+    from .runtime import bundled_file
+
+    found = bundled_file(RHYTHM_CHECKPOINT_FILE)
+    return str(found) if found is not None else RHYTHM_CHECKPOINT
+
 #: Sample rate for chroma: 22050 is librosa's default and halves decode time.
 KEY_SAMPLE_RATE: Final[int] = 22_050
 
@@ -538,7 +555,7 @@ def _track_beats(song: Path, device: str) -> tuple[list[float], list[float]]:
     its CC BY-NC-SA weights, which this project does not ship.
     """
     tracker = _file2beats_class()(
-        checkpoint_path=RHYTHM_CHECKPOINT, device=device, dbn=False
+        checkpoint_path=rhythm_checkpoint_path(), device=device, dbn=False
     )
     try:
         first, second = tracker(str(song))

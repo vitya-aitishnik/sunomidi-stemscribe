@@ -46,7 +46,13 @@ jobs:
 
       - name: Сборка exe
         shell: pwsh
-        run: pyinstaller packaging/sunomidi-stemscribe.spec --noconfirm --clean
+        run: |
+          # Веса beat_this кладём в поставку: иначе первый анализ в офлайне падает
+          # с «Could not load the checkpoint given the provided name final0».
+          $url = "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt"
+          Invoke-WebRequest -Uri $url -OutFile packaging/beat_this-final0.ckpt
+          Get-Item packaging/beat_this-final0.ckpt | Select-Object Name, Length
+          pyinstaller packaging/sunomidi-stemscribe.spec --noconfirm --clean
 
       - name: ffmpeg в поставку
         shell: pwsh
