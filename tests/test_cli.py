@@ -194,6 +194,8 @@ def test_modules_import_without_heavy_dependencies() -> None:
         cwd=ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     assert result.returncode == EXIT_OK, result.stderr
@@ -206,6 +208,8 @@ def test_python_dash_m_help_runs() -> None:
         cwd=ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     assert result.returncode == EXIT_OK, result.stderr
@@ -298,6 +302,8 @@ def test_python_dash_m_run_help_runs() -> None:
         cwd=ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     assert result.returncode == EXIT_OK, result.stderr
