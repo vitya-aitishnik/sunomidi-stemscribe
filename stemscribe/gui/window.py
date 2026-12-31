@@ -7,10 +7,11 @@
 """
 from __future__ import annotations
 
+import traceback
 from pathlib import Path
 
 import pretty_midi
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -28,6 +29,8 @@ from PySide6.QtWidgets import (
 from . import export
 from .pianoroll import PianoRoll, RollNote
 from .theme import ACCENT, BORDER, TEXT_DIM, track_color
+from ..config import Settings
+from ..runtime import log_line
 
 
 class ToggleDot(QCheckBox):
@@ -78,6 +81,33 @@ class TrackRow(QWidget):
         layout.addWidget(self.count)
 
 
+class RunWorker(QThread):
+    """Пайплайн в отдельном потоке: окно не замирает, прогресс идёт в GUI.
+
+    Тяжёлые стадии (Demucs, basic-pitch) занимают минуты, поэтому запуск из
+    обработчика кнопки напрямую подвесил бы окно. Сигналы Qt доставляются в
+    поток интерфейса, оттуда и обновляются полоса и подпись.
+    """
+
+    progress = Signal(str)
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, song: Path, settings: Settings, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._song = song
+        self._settings = settings
+
+    def run(self) -> None:  # noqa: D401 - тело потока
+        try:
+            from ..pipeline import Pipeline
+
+            pipeline = Pipeline(self._settings, progress=self.progress.emit)
+            self.done.emit(pipeline.run(self._song))
+        except BaseException:  # noqa: BLE001 - поток не должен молча умирать
+            self.failed.emit(traceback.format_exc())
+
+
 class MainWindow(QMainWindow):
     """Окно приложения: выбор файла, настройки, пианоролл, правка и экспорт."""
 
@@ -88,6 +118,7 @@ class MainWindow(QMainWindow):
         self._song: Path | None = None
         self._midi: Path | None = None
         self._rows: list[TrackRow] = []
+        self._worker: RunWorker | None = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -124,6 +155,7 @@ class MainWindow(QMainWindow):
         self.run_button = QPushButton("Запустить")
         self.run_button.setObjectName("primary")
         self.run_button.setEnabled(False)
+        self.run_button.clicked.connect(self.start_run)
 
         layout.addWidget(title)
         layout.addSpacing(6)
@@ -288,6 +320,62 @@ class MainWindow(QMainWindow):
         self.progress.setValue(max(0, min(100, value)))
         if message:
             self.log.setText(message)
+
+    # --- запуск распознавания -------------------------------------------
+
+    def start_run(self) -> None:
+        """Погнали распознавание в отдельном потоке."""
+        if self._song is None:
+            self.set_progress(0, "Сначала выберите файл")
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+
+        settings = Settings.from_cli(
+            out=self._song.parent / "stemscribe-out",
+            candidates=self.candidates_check.isChecked(),
+            vibrato_ratio=self.vibrato_slider.value() / 10,
+        )
+        log_line(f"запуск: {self._song.name} -> {settings.out_dir}")
+        self.run_button.setEnabled(False)
+        self.progress.setRange(0, 0)  # бегущая полоса, пока стадия не отчиталась
+        self.log.setText("Запускаю: загружаю модели, это самая долгая часть…")
+
+        self._worker = RunWorker(self._song, settings, self)
+        self._worker.progress.connect(self._on_progress)
+        self._worker.done.connect(self._on_done)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.start()
+
+    def _on_progress(self, message: str) -> None:
+        self.log.setText(message)
+        log_line(f"стадия: {message}")
+
+    def _on_done(self, report) -> None:
+        self.progress.setRange(0, 100)
+        self.run_button.setEnabled(True)
+        analysis = getattr(report, "analysis", None)
+        if analysis is not None:
+            self.set_analysis(analysis.bpm, str(analysis.key))
+        exported = getattr(report, "exported", None)
+        midi_path = getattr(exported, "midi_path", None) if exported else None
+        if midi_path is not None and Path(midi_path).is_file():
+            self.load_midi(Path(midi_path))
+            self._midi = Path(midi_path)
+            self.set_progress(100, f"Готово за {report.elapsed_s:.0f} с: {Path(midi_path).name}")
+        elif getattr(report, "blocked", None):
+            self.set_progress(100, "Готово частично: " + ", ".join(sorted(report.blocked)))
+        else:
+            self.set_progress(100, f"Готово за {report.elapsed_s:.0f} с")
+        log_line(f"готово: {getattr(report, 'out_dir', '')}")
+
+    def _on_failed(self, detail: str) -> None:
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.run_button.setEnabled(True)
+        last = detail.strip().splitlines()[-1] if detail.strip() else "неизвестная ошибка"
+        self.set_progress(0, f"Ошибка: {last}")
+        log_line("ОШИБКА ПАЙПЛАЙНА\n" + detail)
 
     # --- правка и экспорт ----------------------------------------------
 

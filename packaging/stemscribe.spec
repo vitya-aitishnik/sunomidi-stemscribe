@@ -28,7 +28,8 @@ hiddenimports += collect_submodules("stemscribe")
 hiddenimports += ["PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets"]
 
 # Веса ADTOF лежат в соседнем репозитории (необязательная зависимость).
-adtof_weights = Path("/opt/data/projects/adtof/src/adtof_pytorch/data")
+# Путь «../adtof» работает одинаково в контейнере (/opt/data/projects/…) и на хосте.
+adtof_weights = ROOT.parent / "adtof" / "src" / "adtof_pytorch" / "data"
 if adtof_weights.is_dir():
     datas.append((str(adtof_weights), "adtof_pytorch/data"))
 
@@ -54,4 +55,17 @@ exe = EXE(
     console=False,
     icon=None,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="stemscribe")
+
+# Второй exe — тот же код, но с консолью: по нему видно, что происходит,
+# когда оконная сборка молчит. Запуск: stemscribe-cli.exe run song.mp3
+exe_cli = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="stemscribe-cli",
+    console=True,
+    icon=None,
+)
+
+coll = COLLECT(exe, exe_cli, a.binaries, a.datas, name="stemscribe")

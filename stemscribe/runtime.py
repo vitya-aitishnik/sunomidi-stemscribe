@@ -1,0 +1,154 @@
+"""Пути времени выполнения: где лежит приложение, где искать вложенные бинарники и куда писать лог.
+
+В собранном exe (PyInstaller one-dir) рядом с ``stemscribe.exe`` лежит ``ffmpeg.exe``.
+torch, demucs и librosa зовут ffmpeg как внешний процесс и ищут его в ``PATH``,
+поэтому каталог приложения добавляется в начало ``PATH`` до того, как стартует
+любая стадия. В обычной установке из исходников функция ничего не делает:
+рядом с пакетом ffmpeg не лежит, и в PATH его должен положить пользователь.
+
+Второе дело этого модуля — объяснить молчаливый запуск. Сборка оконная
+(``console=False``), и любой сбой на старте раньше уходил в никуда: окно не
+появлялось, консоли нет, следов нет. Теперь старт пишет строку в лог, а
+необработанное исключение попадает и в лог, и в окно с сообщением.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import faulthandler
+import os
+import sys
+import traceback
+from pathlib import Path
+
+FFMPEG_NAME = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+LOG_NAME = "stemscribe.log"
+
+
+def app_dir() -> Path:
+    """Return the directory that holds the running application."""
+    if getattr(sys, "frozen", False):  # PyInstaller: sys.executable — наш exe
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def bundled_ffmpeg() -> Path | None:
+    """Return the path to a bundled ffmpeg, or ``None`` when it is not shipped."""
+    candidate = app_dir() / FFMPEG_NAME
+    return candidate if candidate.is_file() else None
+
+
+def ensure_ffmpeg_on_path() -> Path | None:
+    """Put the bundled ffmpeg first in ``PATH`` so every stage finds it.
+
+    Safe to call more than once: the directory is added only if missing, and
+    ``FFMPEG_BINARY`` is set only when nothing has set it before.
+    """
+    ffmpeg = bundled_ffmpeg()
+    if ffmpeg is None:
+        return None
+    folder = str(ffmpeg.parent)
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    if folder not in parts:
+        os.environ["PATH"] = os.pathsep.join([folder, *parts])
+    os.environ.setdefault("FFMPEG_BINARY", str(ffmpeg))
+    return ffmpeg
+
+
+GUI_FLAGS = ("--midi", "--screenshot")
+
+
+def choose_mode(args: list[str]) -> str:
+    """Pick ``"gui"`` or ``"cli"`` for the arguments the exe was started with.
+
+    No arguments means a double click, so the window opens. The window's own
+    flags also route there; everything else is a command for the CLI.
+    """
+    if not args or any(flag in args for flag in GUI_FLAGS):
+        return "gui"
+    return "cli"
+
+
+# ---------- лог и сообщение о сбое ----------
+
+def _writable(folder: Path) -> bool:
+    """Tell whether we may write files into ``folder``."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / ".write-probe"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def log_path() -> Path:
+    """Pick a log file: next to the exe, else the per-user app data folder."""
+    candidates: list[Path] = [app_dir()]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "stemscribe")
+    candidates.append(Path.home() / ".stemscribe")
+    for folder in candidates:
+        if _writable(folder):
+            return folder / LOG_NAME
+    return Path.home() / LOG_NAME
+
+
+def log_line(message: str) -> Path:
+    """Append one timestamped line to the log and return the log path."""
+    path = log_path()
+    stamp = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp}  {message}\n")
+    except OSError:
+        pass
+    return path
+
+
+def show_error(title: str, text: str) -> None:
+    """Show a native message box on Windows, print to stderr elsewhere."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)
+            return
+        except Exception:  # noqa: BLE001 - окно это удобство, не логика
+            pass
+    print(f"{title}: {text}", file=sys.stderr)
+
+
+def install_crash_handler() -> Path:
+    """Log native faults and unhandled exceptions, and show them to the user."""
+    path = log_path()
+    try:
+        stream = open(path, "a", encoding="utf-8")  # noqa: SIM115 - живёт весь процесс
+        faulthandler.enable(stream)
+    except OSError:
+        pass
+
+    def hook(exc_type, exc, tb):
+        detail = "".join(traceback.format_exception(exc_type, exc, tb))
+        log_line("НЕОБРАБОТАННАЯ ОШИБКА\n" + detail)
+        show_error("stemscribe: ошибка запуска",
+                   f"{exc_type.__name__}: {exc}\n\nЛог: {path}")
+
+    sys.excepthook = hook
+    return path
+
+
+__all__ = [
+    "FFMPEG_NAME",
+    "LOG_NAME",
+    "app_dir",
+    "bundled_ffmpeg",
+    "ensure_ffmpeg_on_path",
+    "install_crash_handler",
+    "log_line",
+    "log_path",
+    "show_error",
+]

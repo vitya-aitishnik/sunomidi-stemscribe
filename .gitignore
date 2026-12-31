@@ -31,6 +31,7 @@ out/
 out*/
 .stemscribe/
 *.stemscribe-cache
+stemscribe.log
 
 # --- model weights (downloaded, never committed) ---
 models/

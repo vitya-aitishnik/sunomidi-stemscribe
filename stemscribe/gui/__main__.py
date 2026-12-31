@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
+from ..runtime import log_line
 from .theme import apply_theme
 from .window import MainWindow
 
@@ -24,6 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     if "--screenshot" in argv:
         screenshot = Path(argv[argv.index("--screenshot") + 1])
 
+    log_line("окно: Qt загружен, создаю приложение")
     app = QApplication(sys.argv[:1])
     apply_theme(app)
     window = MainWindow()
@@ -31,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
         window.load_midi(midi)
         window.set_analysis(75.0, "A# minor")
     window.show()
+    log_line("окно: показано")
 
     if screenshot is not None:
         app.processEvents()
