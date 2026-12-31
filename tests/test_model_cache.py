@@ -22,11 +22,13 @@ def test_bundled_cache_sets_torch_home(monkeypatch, tmp_path: Path) -> None:
     (checkpoints / "955717e8-8726e21a.th").write_bytes(b"w")
     monkeypatch.setattr(runtime, "app_dir", lambda: tmp_path)
     monkeypatch.delenv("TORCH_HOME", raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
 
     found = runtime.ensure_model_cache()
 
     assert found == checkpoints
     assert Path(os.environ["TORCH_HOME"]) == tmp_path / runtime.TORCH_HUB_DIR
+    assert os.environ["HF_HUB_OFFLINE"] == "1"  # веса рядом — в сеть не идём
 
 
 def test_user_torch_home_is_kept(monkeypatch, tmp_path: Path) -> None:

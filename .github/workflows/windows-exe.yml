@@ -47,31 +47,25 @@ jobs:
       - name: Веса Demucs в поставку
         shell: pwsh
         run: |
-          # Скачиваем все три модели разом и складываем в поставку: первый запуск
-          # не должен зависеть от сети (у владельца скачивание уже падало).
-          python -c "from demucs.pretrained import get_model; [get_model(m) for m in ('htdemucs','htdemucs_ft','htdemucs_6s')]"
-          # demucs 4.1 тянет веса двумя путями: torch.hub и Hugging Face. Копируем оба кэша,
-          # пути спрашиваем у самих библиотек — на Windows они не там, где на Linux.
-          $hub = python -c "import torch; print(torch.hub.get_dir())"
-          $hf = python -c "import huggingface_hub.constants as c; print(c.HF_HUB_CACHE)"
-          Write-Host "torch.hub: $hub"
-          Write-Host "HF cache:  $hf"
-          New-Item -ItemType Directory -Force -Path packaging/torch-hub/hub/checkpoints | Out-Null
-          if (Test-Path (Join-Path $hub "checkpoints")) {
-            Copy-Item (Join-Path $hub "checkpoints\*") packaging/torch-hub/hub/checkpoints/ -Recurse -Force
+          # demucs 4.1 по умолчанию тянет веса с Hugging Face, но понимает и обычный
+          # torch.hub-кэш. Берём вторую форму: в HF-кэше каждый файл лежит дважды
+          # (blob + snapshot), и архив раздувался до 1.9 ГБ.
+          $base = "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer"
+          $files = @(
+            "955717e8-8726e21a.th",  # htdemucs
+            "f7e0c4bc-ba3fe64a.th",  # htdemucs_ft
+            "d12395a8-e57c48e6.th",
+            "92cfc3b6-ef3bcb9c.th",
+            "04573f0d-f3cf25b2.th",
+            "5c90dfd2-34c22ccb.th"   # htdemucs_6s
+          )
+          $dst = "packaging/torch-hub/hub/checkpoints"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          foreach ($f in $files) {
+            Invoke-WebRequest -Uri "$base/$f" -OutFile (Join-Path $dst $f)
           }
-          New-Item -ItemType Directory -Force -Path packaging/hf-home/hub | Out-Null
-          if (Test-Path $hf) {
-            Copy-Item (Join-Path $hf "*") packaging/hf-home/hub/ -Recurse -Force
-          }
-          Write-Host "--- torch checkpoints:"
-          Get-ChildItem packaging/torch-hub/hub/checkpoints -File -ErrorAction SilentlyContinue |
-            Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB)}}
-          Write-Host "--- HF models:"
-          Get-ChildItem packaging/hf-home/hub -Directory -ErrorAction SilentlyContinue |
-            Select-Object Name
-          Write-Host ("суммарно, МБ: " + [math]::Round(((Get-ChildItem packaging/torch-hub,packaging/hf-home -Recurse -File |
-            Measure-Object Length -Sum).Sum)/1MB))
+          Get-ChildItem $dst | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB)}}
+          Write-Host ("суммарно, МБ: " + [math]::Round(((Get-ChildItem $dst | Measure-Object Length -Sum).Sum)/1MB))
 
       - name: Сборка exe
         shell: pwsh

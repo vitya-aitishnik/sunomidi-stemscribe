@@ -81,6 +81,9 @@ def ensure_model_cache() -> Path | None:
         checkpoints = torch_root / "hub" / "checkpoints"
         if checkpoints.is_dir():
             os.environ.setdefault("TORCH_HOME", str(torch_root))
+            # Веса уже лежат рядом: пусть demucs не ходит в Hugging Face за тем,
+            # что и так есть. Модель, которой в поставке нет, честно скажет об ошибке.
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
             found = checkpoints
 
     hf_root = bundled_dir(HF_HOME_DIR)
