@@ -297,7 +297,10 @@ k-means — farthest-point, детерминированная. Имена кл�
 
 Блок `split` в `midi/humanize.json` несёт `feature_version`, пороги (`thresholds`),
 `notes_hash` (отпечаток набора нот), `features` (все ноты с семью признаками) и
-`stability` — по ним два прогона сравниваются честно.
+`stability` — по ним два прогона сравниваются честно. Матрица `features` — диагностика
+(сотни КБ на длинном плотном стеме), её запись выключается полем
+`HumanizeSettings.split_write_features`; при выключенной записи ключ стема остаётся
+пустым списком, форма файла не меняется.
 
 ### Диагностика расхождений между сборками
 
@@ -326,7 +329,8 @@ sunomidi-stemscribe/
 ├── candidates.py       кандидатный проход: слабые ноты рядом с основными
 ├── transcription.py    M3/M4: диспетчер по стемам, стемы → NoteEvent
 ├── velocity.py         M5: energy в полосе, дубли, гармоники, velocity, confidence
-├── humanize.py         M5.5: чистка нот, вибрато, деление стема по весам, сайдкар
+├── humanize.py         M5.5: чистка нот, вибрато, сайдкар humanize.json
+├── humanize_split.py   M5.5: деление стема по весам — признаки, кластеризация, гейт
 ├── export.py           M6: MIDI + meta.json
 ├── hashes.py           отпечатки PCM: canonical decode и стемы для сравнения прогонов
 ├── runtime.py          логи, потоки, кэш моделей, поиск ffmpeg
