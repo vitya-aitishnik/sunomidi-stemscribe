@@ -51,6 +51,7 @@ weights/
 /*.wav
 /*.mp3
 /*.meta.json
+/*humanize.json
 
 # --- local test audio (owner-provided, never committed) ---
 testdata/
