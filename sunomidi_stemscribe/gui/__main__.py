@@ -14,7 +14,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 from ..runtime import log_line
-from .theme import apply_theme
+from .theme import app_icon, apply_theme
 from .window import MainWindow
 
 
@@ -45,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     log_line("окно: Qt загружен, создаю приложение")
     app = QApplication(sys.argv[:1])
     apply_theme(app)
+    app.setWindowIcon(app_icon())
     window = MainWindow()
     if midi is not None and midi.is_file():
         window.load_midi(midi)

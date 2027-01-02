@@ -33,7 +33,7 @@ from .export_dialog import ExportDialog
 from .grid import DEFAULT_BPM
 from .pianoroll import PianoRoll, RollNote
 from .settings_dialog import SettingsDialog
-from .theme import ACCENT, BORDER, TEXT_DIM, track_color
+from .theme import ACCENT, BORDER, TEXT_DIM, app_icon, logo_pixmap, track_color
 from ..config import Settings
 from ..runtime import log_line
 
@@ -195,6 +195,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("sunomidi — песня в MIDI")
+        self.setWindowIcon(app_icon())
         self.resize(1400, 880)
         self._song: Path | None = None
         self._midi: Path | None = None
@@ -239,8 +240,15 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        title = QLabel("sunomidi")
-        title.setObjectName("title")
+        brand = QLabel()
+        logo = logo_pixmap(34)
+        if logo is not None:
+            brand.setPixmap(logo)
+            brand.setObjectName("brand")
+            brand.setToolTip("sunomidi — песня в MIDI")
+        else:
+            brand.setText("sunomidi")
+            brand.setObjectName("title")
 
         self.file_chip = QLabel("файл не выбран")
         self.file_chip.setObjectName("badge")
@@ -261,7 +269,7 @@ class MainWindow(QMainWindow):
         self.run_button.setEnabled(False)
         self.run_button.clicked.connect(self.start_run)
 
-        layout.addWidget(title)
+        layout.addWidget(brand)
         layout.addSpacing(6)
         layout.addWidget(self.file_chip)
         layout.addWidget(self.bpm_chip)

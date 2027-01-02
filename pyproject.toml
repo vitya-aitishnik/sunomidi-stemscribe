@@ -59,6 +59,9 @@ sunomidi-stemscribe = "sunomidi_stemscribe.cli:main"
 [tool.setuptools]
 packages = ["sunomidi_stemscribe", "adtof_pytorch"]
 
+[tool.setuptools.package-data]
+"sunomidi_stemscribe.gui" = ["assets/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

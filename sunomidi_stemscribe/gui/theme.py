@@ -6,8 +6,14 @@
 """
 from __future__ import annotations
 
-from PySide6.QtGui import QColor, QFont
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import QApplication
+
+#: Логотип и иконка приложения лежат рядом с кодом окна (и попадают в exe как data).
+ASSETS = Path(__file__).resolve().parent / "assets"
 
 BACKGROUND = "#14161a"
 PANEL = "#1b1e24"
@@ -85,3 +91,25 @@ def apply_theme(app: QApplication) -> None:
                           border-radius: 8px; color: {TEXT_DIM}; }}
         """
     )
+
+
+def app_icon() -> QIcon:
+    """Иконка приложения: ``icon.png`` для окна, ``icon.ico`` — для exe."""
+    for name in ("icon.png", "icon.ico"):
+        path = ASSETS / name
+        if path.is_file():
+            icon = QIcon(str(path))
+            if not icon.isNull():
+                return icon
+    return QIcon()
+
+
+def logo_pixmap(height: int = 34) -> QPixmap | None:
+    """Логотип sunomidi для верхней панели; ``None``, если файла нет."""
+    path = ASSETS / "logo.png"
+    if not path.is_file():
+        return None
+    pixmap = QPixmap(str(path))
+    if pixmap.isNull():
+        return None
+    return pixmap.scaledToHeight(height, Qt.TransformationMode.SmoothTransformation)
