@@ -1,19 +1,22 @@
-"""Главное окно: верхняя полоса, дорожки, пианоролл, правка нот, экспорт.
+"""Главное окно: верхняя полоса, дорожки, транспорт, пианоролл, правка, экспорт.
 
-Раскладка повторяет выбранный макет: слева дорожки с галочками «оставить»,
-в центре пианоролл, снизу прогресс. Логика распознавания живёт в
-:mod:`sunomidi_stemscribe.pipeline`, логика записи файла — в :mod:`sunomidi_stemscribe.gui.export`;
-окно их только вызывает.
+Раскладка повторяет выбранный макет: слева дорожки с галочкой «оставить»,
+кнопками M/S и выбором GM-инструмента, в центре транспорт и пианоролл, снизу
+прогресс и лог.  Логика распознавания живёт в :mod:`sunomidi_stemscribe.pipeline`,
+запись файлов — в :mod:`sunomidi_stemscribe.gui.export`, звук — в
+:mod:`sunomidi_stemscribe.gui.playback`; окно их только связывает.
 """
 from __future__ import annotations
 
+import json
 import traceback
 from pathlib import Path
 
 import pretty_midi
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -25,7 +28,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import export
+from . import export, playback
+from .export_dialog import ExportDialog
+from .grid import DEFAULT_BPM
 from .pianoroll import PianoRoll, RollNote
 from .settings_dialog import SettingsDialog
 from .theme import ACCENT, BORDER, TEXT_DIM, track_color
@@ -41,6 +46,7 @@ class ToggleDot(QCheckBox):
         self.setChecked(checked)
         self.setFixedSize(16, 16)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Оставить дорожку: снятая галочка = mute (не звучит и не в экспорт)")
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
         from PySide6.QtGui import QColor, QPainter, QPen
@@ -58,14 +64,25 @@ class ToggleDot(QCheckBox):
 
 
 class TrackRow(QWidget):
-    """Строка дорожки: галочка «оставить», цветная точка, имя и число нот."""
+    """Строка дорожки: «оставить»/M, цвет, имя, S, GM-программа, число нот.
 
-    def __init__(self, stem: str, notes: int, parent: QWidget | None = None) -> None:
+    Mute один на всё окно: кнопка M — это та же галочка «оставить», только
+    нагляднее; снятая галочка убирает дорожку и из звука, и из экспорта.
+    Solo на экспорт не влияет — только на воспроизведение.
+    """
+
+    keep_changed = Signal(str, bool)
+    solo_changed = Signal(str, bool)
+    program_changed = Signal(str, int)
+
+    def __init__(self, stem: str, notes: int, program: int = 0, is_drum: bool = False,
+                 parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.stem = stem
+        self.is_drum = is_drum
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 4, 6, 4)
-        layout.setSpacing(8)
+        layout.setContentsMargins(6, 3, 6, 3)
+        layout.setSpacing(5)
 
         self.check = ToggleDot(True)
         dot = QLabel()
@@ -73,12 +90,76 @@ class TrackRow(QWidget):
         color = track_color(stem).name()
         dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
         name = QLabel(stem)
+        name.setToolTip(stem)
+        name.setMinimumWidth(52)
         self.count = QLabel(str(notes))
         self.count.setStyleSheet(f"color: {TEXT_DIM};")
+
+        self.mute = QPushButton("M")
+        self.mute.setObjectName("trackbtn")
+        self.mute.setCheckable(True)
+        self.mute.setFixedSize(22, 20)
+        self.mute.setToolTip("Mute: не звучит и не попадает в экспорт (та же галочка «оставить»)")
+        self.solo = QPushButton("S")
+        self.solo.setObjectName("trackbtn")
+        self.solo.setCheckable(True)
+        self.solo.setFixedSize(22, 20)
+        self.solo.setToolTip("Solo: слышны только соло-дорожки; на экспорт не влияет")
+
+        self.program = QComboBox()
+        self.program.setFixedWidth(148)
+        for index in range(len(playback.GM_NAMES)):
+            self.program.addItem(f"{index} · {playback.program_name(index)}")
+        self.program.setCurrentIndex(max(0, min(127, int(program))))
+        if is_drum:
+            self.program.setEnabled(False)
+            self.program.setToolTip("Ударные играют на канале 10; GM-программа не используется")
+        else:
+            self.program.setToolTip("GM-инструмент дорожки (0–127): влияет на звук и экспорт")
+
         layout.addWidget(self.check)
         layout.addWidget(dot)
         layout.addWidget(name, 1)
+        layout.addWidget(self.mute)
+        layout.addWidget(self.solo)
+        layout.addWidget(self.program)
         layout.addWidget(self.count)
+
+        self.check.stateChanged.connect(self._on_check)
+        self.mute.clicked.connect(self._on_mute)
+        self.solo.clicked.connect(self._on_solo)
+        self.program.currentIndexChanged.connect(self._on_program)
+
+    def is_muted(self) -> bool:
+        """Дорожка выключена (та же галочка «оставить»)."""
+        return not self.check.isChecked()
+
+    def is_solo(self) -> bool:
+        """Дорожка в solo."""
+        return self.solo.isChecked()
+
+    def _on_check(self, _state: int = 0) -> None:
+        self.mute.blockSignals(True)
+        self.mute.setChecked(self.is_muted())
+        self.mute.blockSignals(False)
+        self.keep_changed.emit(self.stem, self.check.isChecked())
+
+    def _on_mute(self, checked: bool) -> None:
+        if self.check.isChecked() == checked:
+            self.check.setChecked(not checked)
+
+    def _on_solo(self, checked: bool) -> None:
+        self.solo_changed.emit(self.stem, checked)
+
+    def _on_program(self, index: int) -> None:
+        if index >= 0:
+            self.program_changed.emit(self.stem, int(index))
+
+    def set_program(self, program: int) -> None:
+        """Выбрать программу без сигнала (при загрузке файла)."""
+        self.program.blockSignals(True)
+        self.program.setCurrentIndex(max(0, min(127, int(program))))
+        self.program.blockSignals(False)
 
 
 class RunWorker(QThread):
@@ -114,13 +195,24 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("sunomidi — песня в MIDI")
-        self.resize(1280, 840)
+        self.resize(1400, 880)
         self._song: Path | None = None
         self._midi: Path | None = None
         self._rows: list[TrackRow] = []
         self._worker: RunWorker | None = None
         #: настройки, выбранные в диалоге: аргументы ``Settings.from_cli``.
         self._settings_values: dict = {}
+        self._programs: dict[str, int] = {}
+        self._drum_stems: set[str] = set()
+        self._project_dir: Path | None = None
+        self._bpm: float = DEFAULT_BPM
+        self._loop_a: float | None = None
+        self._loop_b: float | None = None
+
+        self.player = playback.Player()
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._on_tick)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -133,6 +225,11 @@ class MainWindow(QMainWindow):
 
         self.roll.notes_changed.connect(self._refresh_stats)
         self.roll.selection_changed.connect(self._refresh_stats)
+        self.roll.position_changed.connect(self._on_roll_position)
+        self.roll.loop_changed.connect(self._on_roll_loop)
+        self.roll.zoom_changed.connect(self._refresh_snap)
+        self._refresh_snap()
+        self._update_position_label()
 
     # --- сборка ---------------------------------------------------------
 
@@ -183,7 +280,7 @@ class MainWindow(QMainWindow):
 
         left = QFrame()
         left.setObjectName("panel")
-        left.setFixedWidth(268)
+        left.setFixedWidth(392)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(10, 12, 10, 12)
         left_layout.setSpacing(6)
@@ -213,6 +310,7 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(10, 10, 10, 10)
         right_layout.setSpacing(8)
+        right_layout.addWidget(self._build_transport())
         right_layout.addWidget(self._build_toolbar())
 
         self.roll = PianoRoll()
@@ -222,6 +320,45 @@ class MainWindow(QMainWindow):
         layout.addWidget(left)
         layout.addWidget(right, 1)
         return body
+
+    def _build_transport(self) -> QWidget:
+        bar = QWidget()
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        self.play_button = QPushButton("▶ Играть")
+        self.play_button.setToolTip("Играть с позиции playhead (повторное нажатие — стоп)")
+        self.play_button.clicked.connect(self.toggle_playback)
+        self.position_label = QLabel("0:00.0 / 0:00.0")
+        self.position_label.setStyleSheet(f"color: {TEXT_DIM};")
+        self.snap_label = QLabel("шаг 1/4")
+        self.snap_label.setObjectName("badge")
+        self.snap_label.setToolTip("Шаг привязки к сетке; меняется с зумом колесика мыши")
+
+        self.loop_check = QCheckBox("Цикл")
+        self.loop_check.setToolTip("Повторять выбранный регион (A–B)")
+        self.loop_check.toggled.connect(self._apply_loop)
+        self.loop_a_button = QPushButton("A")
+        self.loop_a_button.setFixedWidth(30)
+        self.loop_a_button.setToolTip("Поставить начало цикла в позицию playhead")
+        self.loop_a_button.clicked.connect(self._set_loop_a)
+        self.loop_b_button = QPushButton("B")
+        self.loop_b_button.setFixedWidth(30)
+        self.loop_b_button.setToolTip("Поставить конец цикла в позицию playhead")
+        self.loop_b_button.clicked.connect(self._set_loop_b)
+        self.loop_label = QLabel("A — · B —")
+        self.loop_label.setStyleSheet(f"color: {TEXT_DIM};")
+
+        layout.addWidget(self.play_button)
+        layout.addWidget(self.position_label)
+        layout.addStretch(1)
+        layout.addWidget(self.loop_check)
+        layout.addWidget(self.loop_a_button)
+        layout.addWidget(self.loop_b_button)
+        layout.addWidget(self.loop_label)
+        layout.addWidget(self.snap_label)
+        return bar
 
     def _build_toolbar(self) -> QWidget:
         bar = QWidget()
@@ -233,11 +370,19 @@ class MainWindow(QMainWindow):
         self.status_label.setStyleSheet(f"color: {TEXT_DIM};")
 
         self.hide_button = QPushButton("Скрыть (H)")
-        self.hide_button.setToolTip("Скрытая нота остаётся видимой, но не попадает в MIDI")
+        self.hide_button.setToolTip(
+            "Скрытая нота остаётся видимой, но не звучит и не попадает в MIDI"
+        )
         self.hide_button.clicked.connect(self._on_hide)
 
         self.delete_button = QPushButton("Удалить (Del)")
         self.delete_button.clicked.connect(self._on_delete)
+
+        self.split_button = QPushButton("Разделить (D)")
+        self.split_button.setToolTip(
+            "Разделить выделенные ноты в позиции playhead; двойной клик по ноте — в точке клика"
+        )
+        self.split_button.clicked.connect(self._on_split)
 
         self.undo_button = QPushButton("Отменить")
         self.undo_button.setToolTip("Ctrl+Z")
@@ -251,6 +396,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.status_label, 1)
         layout.addWidget(self.hide_button)
         layout.addWidget(self.delete_button)
+        layout.addWidget(self.split_button)
         layout.addWidget(self.undo_button)
         layout.addWidget(self.save_button)
         return bar
@@ -290,18 +436,50 @@ class MainWindow(QMainWindow):
         self.bpm_chip.setText(f"{bpm:.2f} BPM")
         self.key_chip.setText(key)
 
+    @staticmethod
+    def _project_of(path: Path) -> Path:
+        """Каталог песни ``out/<song>`` по пути ``out/<song>/midi/<song>.mid``."""
+        parent = path.parent
+        return parent.parent if parent.name == "midi" else parent
+
+    @staticmethod
+    def _read_bpm(path: Path) -> float:
+        """BPM из ``meta.json`` рядом с открытым MIDI; без него — 120."""
+        meta = MainWindow._project_of(path) / "meta.json"
+        if not meta.is_file():
+            return DEFAULT_BPM
+        try:
+            payload = json.loads(meta.read_text(encoding="utf-8"))
+            bpm = float(payload["tempo"]["bpm"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return DEFAULT_BPM
+        return bpm if bpm > 0 else DEFAULT_BPM
+
     def load_midi(self, path: Path) -> None:
-        """Показать готовый MIDI: дорожки, ноты, длительность."""
+        """Показать готовый MIDI: дорожки, ноты, инструменты, длительность, сетку."""
+        if self.player.is_playing():
+            self.stop_playback()
         midi = pretty_midi.PrettyMIDI(str(path))
         notes: list[RollNote] = []
         counts: dict[str, int] = {}
+        programs: dict[str, int] = {}
+        drums: set[str] = set()
         for instrument in midi.instruments:
             stem = instrument.name or "track"
+            is_drum = bool(instrument.is_drum)
+            if is_drum:
+                drums.add(stem)
+            programs.setdefault(stem, int(instrument.program))
             for note in instrument.notes:
                 notes.append(RollNote(stem=stem, pitch=note.pitch,
                                       start=note.start, end=note.end,
                                       velocity=note.velocity))
             counts[stem] = len(instrument.notes)
+
+        self._programs = programs
+        self._drum_stems = drums
+        self._bpm = self._read_bpm(path)
+        self._project_dir = self._project_of(path)
 
         while self.track_box.count():
             item = self.track_box.takeAt(0)
@@ -310,15 +488,24 @@ class MainWindow(QMainWindow):
                 widget.deleteLater()
         self._rows = []
         for stem in sorted(counts):
-            row = TrackRow(stem, counts[stem])
-            row.check.stateChanged.connect(self._apply_muted)
+            row = TrackRow(stem, counts[stem], programs.get(stem, 0), stem in drums)
+            row.keep_changed.connect(self._on_keep_changed)
+            row.solo_changed.connect(self._on_solo_changed)
+            row.program_changed.connect(self._on_program_changed)
             self._rows.append(row)
             self.track_box.addWidget(row)
 
+        self.roll.set_tempo(self._bpm)
         self.roll.set_notes(notes, sorted(counts), midi.get_end_time())
+        self._reset_loop()
+        self.roll.set_position(0.0)
+        self.player.stop()
+        self._sync_player()
+        self._update_position_label()
         self.file_chip.setText(f"{path.name} · {len(notes)} нот")
         self._midi = path
         self.save_button.setEnabled(True)
+        self.bpm_chip.setText(f"{self._bpm:.2f} BPM")
         self.log.setText(f"{path.name}: {len(notes)} нот в {len(counts)} дорожках")
         self._refresh_stats()
 
@@ -326,6 +513,199 @@ class MainWindow(QMainWindow):
         self.progress.setValue(max(0, min(100, value)))
         if message:
             self.log.setText(message)
+
+    # --- транспорт и звук ----------------------------------------------
+
+    def _sync_player(self) -> None:
+        """Передать плееру текущие ноты, программы, mute/solo и loop."""
+        self.player.set_notes(
+            self.roll.notes(), self.roll.duration(),
+            programs=self._programs, drums=self._drum_stems,
+        )
+        self.player.set_muted(self.muted_stems())
+        self.player.set_solo(self.solo_stems())
+        a, b = self._loop_a, self._loop_b
+        enabled = self.loop_check.isChecked() and a is not None and b is not None and b > a
+        self.player.set_loop(a if enabled else None, b if enabled else None, enabled)
+
+    def toggle_playback(self) -> None:
+        """Кнопка Play/Stop."""
+        if self.player.is_playing():
+            self.stop_playback()
+        else:
+            self.start_playback()
+
+    def start_playback(self) -> None:
+        """Играть с текущей позиции playhead (с учётом loop, mute, solo)."""
+        if not self.roll.notes():
+            self.log.setText("Нет нот для воспроизведения")
+            return
+        self._sync_player()
+        if not self.player.play(self.roll.position()):
+            self.log.setText("Нет нот для воспроизведения")
+            return
+        self.play_button.setText("■ Стоп")
+        self._timer.start()
+        self.log.setText("Играю" + (" (цикл)" if self.player.loop()[2] else ""))
+
+    def stop_playback(self) -> None:
+        """Остановить звук, оставив playhead на месте остановки."""
+        self._timer.stop()
+        position = self.player.stop()
+        self.roll.set_position(position)
+        self._update_position_label()
+        self.play_button.setText("▶ Играть")
+
+    def _on_tick(self) -> None:
+        position = self.player.tick()
+        self.roll.set_position(position)
+        self._update_position_label()
+        if not self.player.is_playing():
+            self._timer.stop()
+            self.play_button.setText("▶ Играть")
+
+    def _on_roll_position(self, seconds: float) -> None:
+        """Клик по линейке/полю: переставить playhead и звук."""
+        if self.player.is_playing():
+            self._sync_player()
+            self.player.set_position(seconds)
+        else:
+            self.player.set_position(seconds)
+        self.roll.set_position(self.player.position())
+        self._update_position_label()
+
+    def _format_position(self, seconds: float) -> str:
+        seconds = max(0.0, float(seconds))
+        return f"{int(seconds // 60)}:{seconds % 60:04.1f}"
+
+    def _update_position_label(self) -> None:
+        self.position_label.setText(
+            f"{self._format_position(self.roll.position())} / "
+            f"{self._format_position(self.roll.duration())}"
+        )
+
+    # --- loop -----------------------------------------------------------
+
+    def _reset_loop(self) -> None:
+        self._loop_a = None
+        self._loop_b = None
+        self.loop_check.blockSignals(True)
+        self.loop_check.setChecked(False)
+        self.loop_check.blockSignals(False)
+        self.loop_label.setText("A — · B —")
+        self.roll.set_loop(None, None, False)
+        self.player.set_loop(None, None, False)
+
+    def _set_loop_a(self) -> None:
+        self._loop_a = self.roll.snap(self.roll.position())
+        self._after_loop_points()
+
+    def _set_loop_b(self) -> None:
+        self._loop_b = self.roll.snap(self.roll.position())
+        self._after_loop_points()
+
+    def _after_loop_points(self) -> None:
+        a, b = self._loop_a, self._loop_b
+        label_a = self._format_position(a) if a is not None else "—"
+        label_b = self._format_position(b) if b is not None else "—"
+        self.loop_label.setText(f"A {label_a} · B {label_b}")
+        if a is not None and b is not None:
+            if b > a:
+                self.loop_check.blockSignals(True)
+                self.loop_check.setChecked(True)
+                self.loop_check.blockSignals(False)
+            else:
+                self.log.setText("B должно быть правее A — регион не задан")
+        self._apply_loop()
+
+    def _on_roll_loop(self, start: float, end: float) -> None:
+        """Loop-регион выделен протяжкой по линейке."""
+        self._loop_a, self._loop_b = float(start), float(end)
+        self.loop_check.blockSignals(True)
+        self.loop_check.setChecked(True)
+        self.loop_check.blockSignals(False)
+        self._after_loop_points()
+        self.log.setText(
+            f"Цикл: {self._format_position(self._loop_a)} – {self._format_position(self._loop_b)}"
+        )
+
+    def _apply_loop(self, _checked: bool | None = None) -> None:
+        a, b = self._loop_a, self._loop_b
+        enabled = self.loop_check.isChecked()
+        valid = a is not None and b is not None and b > a
+        self.roll.set_loop(a if valid else None, b if valid else None, enabled and valid)
+        if self.player.is_playing():
+            self._sync_player()
+            self.player.play(self.roll.position())
+        else:
+            self.player.set_loop(a if valid else None, b if valid else None, enabled and valid)
+
+    def _refresh_snap(self) -> None:
+        self.snap_label.setText(f"шаг {self.roll.snap_label()}")
+
+    # --- дорожки: mute/solo/инструмент ---------------------------------
+
+    def muted_stems(self) -> set[str]:
+        """Дорожки, с которых снята галочка: не звучат и не попадут в файл."""
+        return {row.stem for row in self._rows if not row.check.isChecked()}
+
+    def solo_stems(self) -> set[str]:
+        """Дорожки в solo: слышны только они; на экспорт не влияет."""
+        return {row.stem for row in self._rows if row.solo.isChecked()}
+
+    def _on_keep_changed(self, _stem: str, _kept: bool) -> None:
+        self._apply_muted()
+
+    def _on_solo_changed(self, _stem: str, _solo: bool) -> None:
+        self._apply_solo()
+
+    def _on_program_changed(self, stem: str, program: int) -> None:
+        if stem in self._drum_stems:
+            return
+        self._programs[stem] = int(program)
+        self.player.set_programs(self._programs)
+        self.log.setText(f"{stem}: инструмент {program} · {playback.program_name(program)}")
+
+    def _apply_muted(self) -> None:
+        muted = self.muted_stems()
+        self.roll.set_muted(muted)
+        self.player.set_muted(muted)
+        self._refresh_stats()
+
+    def _apply_solo(self) -> None:
+        solo = self.solo_stems()
+        self.roll.set_solo(solo)
+        self.player.set_solo(solo)
+        self._refresh_stats()
+
+    def _refresh_stats(self) -> None:
+        stats = self.roll.stats()
+        self.status_label.setText(
+            f"всего {stats['всего']} · скрыто {stats['скрыто']} · выделено {stats['выделено']}"
+        )
+
+    def _on_hide(self) -> None:
+        changed = self.roll.toggle_hidden_selected()
+        if changed:
+            self.log.setText(f"Скрыто нот: {changed} (клик по ноте — по одной)")
+        else:
+            self.log.setText("Сначала выделите ноты рамкой или кликните по одной")
+
+    def _on_delete(self) -> None:
+        deleted = self.roll.delete_selected()
+        if deleted:
+            self.log.setText(f"Удалено нот: {deleted}")
+        else:
+            self.log.setText("Нечего удалять: ноты не выделены")
+
+    def _on_split(self) -> None:
+        split = self.roll.split_selected_at(self.roll.position())
+        if split:
+            self.log.setText(f"Разделено нот: {split}")
+        else:
+            self.log.setText(
+                "Выделите ноту, в которую попадает playhead, или дважды кликните по ноте"
+            )
 
     # --- запуск распознавания -------------------------------------------
 
@@ -402,49 +782,57 @@ class MainWindow(QMainWindow):
 
     # --- правка и экспорт ----------------------------------------------
 
-    def muted_stems(self) -> set[str]:
-        """Дорожки, с которых снята галочка: их ноты в файл не попадут."""
-        return {row.stem for row in self._rows if not row.check.isChecked()}
-
-    def _apply_muted(self) -> None:
-        self.roll.set_muted(self.muted_stems())
-        self._refresh_stats()
-
-    def _refresh_stats(self) -> None:
-        stats = self.roll.stats()
-        self.status_label.setText(
-            f"всего {stats['всего']} · скрыто {stats['скрыто']} · выделено {stats['выделено']}"
-        )
-
-    def _on_hide(self) -> None:
-        changed = self.roll.toggle_hidden_selected()
-        if changed:
-            self.log.setText(f"Скрыто нот: {changed} (клик по ноте — по одной)")
-        else:
-            self.log.setText("Сначала выделите ноты рамкой или кликните по одной")
-
-    def _on_delete(self) -> None:
-        deleted = self.roll.delete_selected()
-        if deleted:
-            self.log.setText(f"Удалено нот: {deleted}")
-        else:
-            self.log.setText("Нечего удалять: ноты не выделены")
-
     def export_notes(self) -> list[export.ExportNote]:
         return [export.ExportNote(stem=note.stem, pitch=note.pitch, start=note.start,
                                   end=note.end, velocity=note.velocity, hidden=note.hidden)
                 for note in self.roll.notes()]
 
     def save_midi(self) -> None:
-        """Записать MIDI: без скрытых нот и без дорожек со снятой галочкой."""
+        """Спросить вариант сохранения и путь, затем записать набор файлов."""
         if self._midi is None:
             return
+        dialog = ExportDialog(self)
+        if not dialog.exec():
+            return
+        options = dialog.options()
         suggested = self._midi.with_name(f"{self._midi.stem}-edited.mid")
         name, _ = QFileDialog.getSaveFileName(
             self, "Сохранить MIDI", str(suggested), "MIDI (*.mid)"
         )
         if not name:
             return
-        counts = export.write_midi(Path(name), self.export_notes(), self.muted_stems())
-        written = ", ".join(f"{stem} {count}" for stem, count in counts.items() if stem != "total")
-        self.log.setText(f"Сохранено {counts['total']} нот: {written}")
+        target = Path(name)
+        if target.suffix.lower() != ".mid":
+            target = target.with_suffix(".mid")
+        self.save_bundle(options, target)
+
+    def save_bundle(self, options: export.ExportOptions, target: Path) -> dict:
+        """Записать выбранный набор файлов и показать отчёт в логе."""
+        target = Path(target)
+        result = export.export_bundle(
+            target.parent,
+            target.name,
+            self.export_notes(),
+            muted_stems=self.muted_stems(),
+            tempo=self._bpm,
+            programs=self._programs,
+            drum_stems=self._drum_stems,
+            source_project=self._project_dir,
+            opened_midi=self._midi,
+            options=options,
+        )
+        counts = result["counts"]
+        tracks = ", ".join(f"{stem} {count}" for stem, count in counts.items() if stem != "total")
+        message = f"Сохранено {result['total']} нот: {tracks} → {target.parent}"
+        if result["skipped"]:
+            message += " · пропущено: " + "; ".join(result["skipped"])
+            log_line("экспорт, пропущено: " + "; ".join(result["skipped"]))
+        self.log.setText(message)
+        log_line(f"экспорт: {result['final']} ({len(result['written'])} файлов)")
+        return result
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        self._timer.stop()
+        self.player.stop()
+        self.player.cleanup()
+        super().closeEvent(event)

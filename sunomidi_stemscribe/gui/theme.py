@@ -59,6 +59,14 @@ def apply_theme(app: QApplication) -> None:
                                font-weight: 600; }}
         QPushButton#primary:hover {{ background: #ffa45c; }}
         QPushButton#primary:disabled {{ background: #5a4634; color: #9a8b7c; }}
+        QPushButton#trackbtn {{ background: {PANEL_ALT}; border: 1px solid {BORDER};
+                                border-radius: 5px; padding: 0; color: {TEXT_DIM};
+                                font-size: 10px; }}
+        QPushButton#trackbtn:checked {{ background: {ACCENT}; border: 1px solid {ACCENT};
+                                        color: #1a1208; font-weight: 600; }}
+        QComboBox {{ background: {PANEL_ALT}; border: 1px solid {BORDER};
+                     border-radius: 6px; padding: 2px 6px; color: {TEXT}; }}
+        QComboBox:disabled {{ color: {TEXT_DIM}; }}
         QCheckBox {{ spacing: 7px; }}
         QCheckBox::indicator {{ width: 15px; height: 15px; border-radius: 4px;
                                 border: 1px solid {BORDER};
