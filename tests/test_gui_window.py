@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pretty_midi
@@ -14,10 +15,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:  # на Linux без libGL PySide6 не грузится — там тест просто пропускается
     from PySide6.QtWidgets import QApplication
 
-    from sunomidi_stemscribe.gui import export, grid
+    from sunomidi_stemscribe.gui import export, grid, playback
     from sunomidi_stemscribe.gui.export import ExportOptions
     from sunomidi_stemscribe.gui.export_dialog import ExportDialog
-    from sunomidi_stemscribe.gui.window import MainWindow
+    from sunomidi_stemscribe.gui.window import (
+        MainWindow,
+        ensure_midi_suffix,
+        read_meta_analysis,
+    )
 except ImportError as exc:  # noqa: BLE001 - причина попадает в отчёт
     pytest.skip(f"PySide6 недоступен: {exc}", allow_module_level=True)
 
@@ -250,3 +255,134 @@ def test_export_dialog_defaults_and_options(app) -> None:
     assert chosen.per_track_midi is True
     again = ExportDialog(options=chosen).options()
     assert again == chosen
+
+
+# --- правки по ревью: поток, mute/solo/program в игре, ошибки, аргументы -------
+
+
+def test_mute_solo_program_while_playing_restart_audio(window: MainWindow) -> None:
+    """Mute/solo/инструмент во время игры перезапускают звук с новой позиции."""
+    window.roll.set_position(0.0)
+    window.play_button.click()
+    assert window.player.is_playing() is True
+    backend = window.player.backend
+    assert isinstance(backend, playback.NullBackend)
+    initial = len(backend.played)
+
+    _row(window, "drums").mute.click()
+    assert window.player.is_playing() is True
+    assert len(backend.played) == initial + 1
+    assert window.player._muted == {"drums"}
+
+    _row(window, "guitar").solo.click()
+    assert len(backend.played) == initial + 2
+    assert window.player._solo == {"guitar"}
+
+    _row(window, "bass").program.setCurrentIndex(40)
+    assert len(backend.played) == initial + 3
+    assert window.player._programs["bass"] == 40
+    assert window._timer.isActive() is True
+    window.stop_playback()
+
+
+class _SlowBackend:
+    """Медленный бэкенд, которому нужен WAV: Play не должен его ждать."""
+
+    needs_audio = True
+
+    def __init__(self) -> None:
+        self.played: list[Path] = []
+        self.stops = 0
+
+    def play_file(self, path: Path, offset: float = 0.0) -> None:
+        self.played.append(Path(path))
+
+    def stop(self) -> None:
+        self.stops += 1
+
+
+def test_playback_with_slow_render_does_not_freeze_gui(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = playback.synthesize
+
+    def slow(*args, **kwargs):
+        time.sleep(0.3)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(playback, "synthesize", slow)
+    backend = _SlowBackend()
+    window.player.backend = backend
+    window.player.cleanup()
+    window.player._workdir = None
+    window.roll.set_position(0.0)
+    started = time.monotonic()
+    window.play_button.click()
+    assert time.monotonic() - started < 0.2, "клик Play не ждёт синтеза"
+    assert window.player.is_playing() is True
+    assert window.player.wait_for_render()
+    assert len(backend.played) == 1
+    assert window.roll.position() < 0.3, "playhead не убежал вперёд от звука"
+    window.stop_playback()
+
+
+def test_ensure_midi_suffix_does_not_eat_dotted_name() -> None:
+    assert ensure_midi_suffix(Path("my song v1.2")) == Path("my song v1.2.mid")
+    assert ensure_midi_suffix(Path("my song")) == Path("my song.mid")
+    assert ensure_midi_suffix(Path("song.mid")) == Path("song.mid")
+    assert ensure_midi_suffix(Path("SONG.MID")) == Path("SONG.MID")
+
+
+def test_broken_midi_is_reported_in_log_not_raised(
+    window: MainWindow, tmp_path: Path
+) -> None:
+    bad = tmp_path / "broken.mid"
+    bad.write_bytes(b"this is not a midi file")
+    old_midi = window._midi
+    old_notes = len(window.roll.notes())
+    assert window.load_midi(bad) is False
+    assert "не удалось" in window.log.text().lower()
+    assert window._midi == old_midi
+    assert len(window.roll.notes()) == old_notes
+
+
+def test_parse_args_without_value_does_not_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import sys
+
+    from sunomidi_stemscribe.gui import __main__ as gui_main
+
+    midi, screenshot, error = gui_main.parse_args(["--midi"])
+    assert midi is None and screenshot is None
+    assert error is not None and "--midi" in error
+
+    midi, screenshot, error = gui_main.parse_args(["--midi", "--screenshot", "s.png"])
+    assert midi is None and screenshot == Path("s.png")
+    assert error is not None and "--midi" in error
+
+    midi, screenshot, error = gui_main.parse_args(
+        ["--midi", "song.mid", "--screenshot", "s.png", "--midi=other.mid"]
+    )
+    assert midi == Path("other.mid") and screenshot == Path("s.png") and error is None
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    assert gui_main.main(["--midi"]) == 2
+
+
+def test_read_meta_analysis_is_shared_helper(tmp_path: Path) -> None:
+    root = tmp_path / "out" / "song"
+    (root / "midi").mkdir(parents=True)
+    midi = root / "midi" / "song.mid"
+    (root / "meta.json").write_text(
+        json.dumps({"tempo": {"bpm": 93.5}, "key": {"label": "A minor"}}), encoding="utf-8"
+    )
+    assert read_meta_analysis(midi) == (93.5, "A minor")
+    assert MainWindow._read_bpm(midi) == pytest.approx(93.5)
+
+    (root / "meta.json").write_text("{битый", encoding="utf-8")
+    assert read_meta_analysis(midi) is None
+    assert MainWindow._read_bpm(midi) == pytest.approx(grid.DEFAULT_BPM)
+
+    (root / "meta.json").write_text(json.dumps({"tempo": {"bpm": 100}}), encoding="utf-8")
+    assert read_meta_analysis(midi) == (100.0, "—")

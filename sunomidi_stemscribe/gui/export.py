@@ -76,6 +76,26 @@ def _clamp_program(program: int) -> int:
     return max(0, min(127, int(program)))
 
 
+#: Символы, недопустимые в имени файла на Windows (и разделители путей).
+_ILLEGAL_NAME_CHARS = frozenset('/\\:*?"<>|')
+
+
+def safe_filename(stem: str) -> str:
+    """Имя файла из имени стема: без ``/``, ``..`` и недопустимых символов.
+
+    Стем приходит из MIDI/пайплайна и может содержать что угодно; без чистки
+    ``../x`` уводил бы файл наружу каталога экспорта, а ``:``/``?`` роняли
+    запись на Windows.
+    """
+    text = str(stem)
+    cleaned = "".join("_" if char in _ILLEGAL_NAME_CHARS or ord(char) < 32 else char
+                      for char in text)
+    cleaned = cleaned.strip().strip(".")
+    if not cleaned or cleaned in {".", ".."}:
+        return "track"
+    return cleaned[:120]
+
+
 def build_midi(
     notes: list[ExportNote],
     muted_stems: set[str] | None = None,
@@ -143,14 +163,31 @@ def _relative(path: Path, base: Path) -> str:
         return str(path)
 
 
+def _same_file(source: Path, target: Path) -> bool:
+    """Указывают ли пути на один и тот же файл (сравнение без исключений)."""
+    try:
+        if source.resolve() == target.resolve():
+            return True
+        return target.exists() and source.samefile(target)
+    except OSError:
+        return False
+
+
 def _copy_file(source: Path, target: Path, written: list[str], skipped: list[str], base: Path,
                label: str) -> bool:
-    """Скопировать файл; отсутствие — записать в ``skipped`` и не падать."""
+    """Скопировать файл; отсутствие/совпадение/ошибка — в ``skipped``, не падать."""
     if not source.is_file():
         skipped.append(f"{label}: файл не найден — {source}")
         return False
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
+    if _same_file(source, target):
+        skipped.append(f"{label}: совпадает с исходником — пропущено")
+        return False
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    except OSError as exc:
+        skipped.append(f"{label}: не скопировано — {exc}")
+        return False
     written.append(_relative(target, base))
     return True
 
@@ -209,8 +246,12 @@ def export_bundle(
     skipped: list[str] = []
 
     final_path = dest / final_name
-    counts = write_midi(final_path, note_list, muted, tempo, programs, drum_stems)
-    written.append(_relative(final_path, dest))
+    try:
+        counts = write_midi(final_path, note_list, muted, tempo, programs, drum_stems)
+        written.append(_relative(final_path, dest))
+    except (OSError, ValueError) as exc:
+        counts = {"total": 0}
+        skipped.append(f"финальный MIDI: не записан — {exc}")
 
     if opts.variant in (VARIANT_FINAL_INITIAL, VARIANT_ALL):
         initial = _initial_midi(project, opened)
@@ -230,7 +271,8 @@ def export_bundle(
         _copy_descriptions(project, dest, written, skipped)
 
     if opts.per_track_midi:
-        _write_edited_tracks(dest, note_list, muted, tempo, programs, drum_stems, written)
+        _write_edited_tracks(dest, note_list, muted, tempo, programs, drum_stems,
+                             written, skipped, project)
 
     return {
         "final": str(final_path),
@@ -248,17 +290,17 @@ def _copy_stems(project: Path | None, dest: Path, written: list[str], skipped: l
         skipped.append(f"{label}: каталог не найден")
         return
     roots = sorted(path for path in (project / "stems").iterdir() if path.is_dir())
-    copied = 0
+    found = 0
     for root in roots:
         files = sorted(root.glob("*.wav"))
         manifest = root / "manifest.json"
         if manifest.is_file():
             files.append(manifest)
         for source in files:
+            found += 1
             _copy_file(source, dest / "stems" / root.name / source.name, written, skipped, dest,
                        f"стема {source.name}")
-            copied += 1
-    if not copied:
+    if not found:
         skipped.append(f"{label}: файлов не найдено")
 
 
@@ -271,23 +313,27 @@ def _copy_per_stem_midi(project: Path | None, opened: Path | None, muted: set[st
         skipped.append(f"{label}: каталог midi не найден")
         return
     opened_resolved = opened.resolve() if opened is not None and opened.exists() else None
-    copied = 0
+    found = 0
     for source in sorted(midi_dir.glob("*.mid")):
         if opened_resolved is not None and source.resolve() == opened_resolved:
             continue
+        found += 1
         try:
             file = pretty_midi.PrettyMIDI(str(source))
         except Exception:  # noqa: BLE001 - битый файл не должен ронять экспорт
             skipped.append(f"пер-стем MIDI {source.name}: не читается")
             continue
         if len(file.instruments) != 1:
+            skipped.append(
+                f"пер-стем MIDI {source.name}: инструментов {len(file.instruments)}, "
+                "а не 1 — пропущен"
+            )
             continue
         if file.instruments[0].name in muted:
             continue
         _copy_file(source, dest / "midi" / source.name, written, skipped, dest,
                    f"пер-стем MIDI {source.name}")
-        copied += 1
-    if not copied:
+    if not found:
         skipped.append(f"{label}: файлов не найдено")
 
 
@@ -312,15 +358,50 @@ def _copy_descriptions(project: Path | None, dest: Path, written: list[str],
                    f"{label}: {name}")
 
 
+def _overwrites_source(target: Path, project: Path | None) -> bool:
+    """Совпадает ли цель с исходным ``midi/<name>.mid`` каталога песни."""
+    if project is None:
+        return False
+    source = project / "midi" / target.name
+    if not source.is_file():
+        return False
+    return _same_file(source, target)
+
+
 def _write_edited_tracks(dest: Path, notes: Sequence[ExportNote], muted: set[str],
                          tempo: float | None, programs: Mapping[str, int] | None,
-                         drum_stems: Iterable[str] | None, written: list[str]) -> None:
-    """Собрать ``<stem>.mid`` по дорожкам из отредактированных нот."""
+                         drum_stems: Iterable[str] | None, written: list[str],
+                         skipped: list[str], project: Path | None) -> None:
+    """Собрать ``<stem>.mid`` по дорожкам из отредактированных нот.
+
+    Имена файлов чистятся (:func:`safe_filename`); если каталог экспорта — сам
+    проект записи, оригинальный ``midi/<stem>.mid`` не перезаписывается молча:
+    редактированная дорожка ляжет как ``<stem>-edited.mid`` с записью в
+    ``skipped``.  Ошибка записи одной дорожки не обрывает остальные.
+    """
     by_stem: dict[str, list[ExportNote]] = {}
     for note in notes:
         if keep_note(note, muted):
             by_stem.setdefault(note.stem, []).append(note)
     for stem in sorted(by_stem):
-        target = dest / "midi" / f"{stem}.mid"
-        write_midi(target, by_stem[stem], set(), tempo, programs, drum_stems)
+        safe = safe_filename(stem)
+        target = dest / "midi" / f"{safe}.mid"
+        if _overwrites_source(target, project):
+            suffix = 1
+            while True:
+                alt_name = f"{safe}-edited.mid" if suffix == 1 else f"{safe}-edited-{suffix}.mid"
+                candidate = dest / "midi" / alt_name
+                if not _overwrites_source(candidate, project):
+                    target = candidate
+                    break
+                suffix += 1
+            skipped.append(
+                f"per-track MIDI {stem}: оригинал midi/{safe}.mid не перезаписан — "
+                f"записан как {target.name}"
+            )
+        try:
+            write_midi(target, by_stem[stem], set(), tempo, programs, drum_stems)
+        except (OSError, ValueError) as exc:
+            skipped.append(f"per-track MIDI {stem}: не записан — {exc}")
+            continue
         written.append(_relative(target, dest))

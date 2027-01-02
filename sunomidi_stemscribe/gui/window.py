@@ -38,6 +38,39 @@ from ..config import Settings
 from ..runtime import log_line
 
 
+def project_of(path: Path) -> Path:
+    """Каталог песни ``out/<song>`` по пути ``out/<song>/midi/<song>.mid``."""
+    parent = Path(path).parent
+    return parent.parent if parent.name == "midi" else parent
+
+
+def read_meta_analysis(midi: Path) -> tuple[float, str] | None:
+    """BPM и лад из ``meta.json`` каталога песни; ``None``, если нет/битый.
+
+    Единственное место чтения анализа из ``meta.json``: окно берёт отсюда BPM,
+    а ``__main__`` — пару BPM/лад для верхней панели.
+    """
+    meta = project_of(midi) / "meta.json"
+    if not meta.is_file():
+        return None
+    try:
+        payload = json.loads(meta.read_text(encoding="utf-8"))
+        bpm = float(payload["tempo"]["bpm"])
+        key = payload.get("key")
+        label = str(key.get("label") if isinstance(key, dict) and key.get("label") else "—")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return (bpm, label) if bpm > 0 else None
+
+
+def ensure_midi_suffix(path: Path) -> Path:
+    """Дописать ``.mid`` конкатенацией, не съедая точку в имени вроде ``v1.2``."""
+    target = Path(path)
+    if target.suffix.lower() == ".mid":
+        return target
+    return target.with_name(f"{target.name}.mid")
+
+
 class ToggleDot(QCheckBox):
     """Галочка «оставить»: рисуем сами, чтобы был виден крестик, а не пустой квадрат."""
 
@@ -447,27 +480,29 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _project_of(path: Path) -> Path:
         """Каталог песни ``out/<song>`` по пути ``out/<song>/midi/<song>.mid``."""
-        parent = path.parent
-        return parent.parent if parent.name == "midi" else parent
+        return project_of(path)
 
     @staticmethod
     def _read_bpm(path: Path) -> float:
         """BPM из ``meta.json`` рядом с открытым MIDI; без него — 120."""
-        meta = MainWindow._project_of(path) / "meta.json"
-        if not meta.is_file():
-            return DEFAULT_BPM
-        try:
-            payload = json.loads(meta.read_text(encoding="utf-8"))
-            bpm = float(payload["tempo"]["bpm"])
-        except (OSError, ValueError, KeyError, TypeError):
-            return DEFAULT_BPM
-        return bpm if bpm > 0 else DEFAULT_BPM
+        analysis = read_meta_analysis(path)
+        return analysis[0] if analysis is not None else DEFAULT_BPM
 
-    def load_midi(self, path: Path) -> None:
-        """Показать готовый MIDI: дорожки, ноты, инструменты, длительность, сетку."""
+    def load_midi(self, path: Path) -> bool:
+        """Показать готовый MIDI: дорожки, ноты, инструменты, длительность, сетку.
+
+        Битый/недоступный файл не роняет окно: пишем понятную причину в лог и
+        возвращаем ``False``, оставляя текущее состояние как было.
+        """
         if self.player.is_playing():
             self.stop_playback()
-        midi = pretty_midi.PrettyMIDI(str(path))
+        try:
+            midi = pretty_midi.PrettyMIDI(str(path))
+        except Exception as exc:  # noqa: BLE001 - любовь pretty_midi к битым файлам
+            message = f"Не удалось открыть MIDI {Path(path).name}: {exc}"
+            self.log.setText(message)
+            log_line(message)
+            return False
         notes: list[RollNote] = []
         counts: dict[str, int] = {}
         programs: dict[str, int] = {}
@@ -516,6 +551,7 @@ class MainWindow(QMainWindow):
         self.bpm_chip.setText(f"{self._bpm:.2f} BPM")
         self.log.setText(f"{path.name}: {len(notes)} нот в {len(counts)} дорожках")
         self._refresh_stats()
+        return True
 
     def set_progress(self, value: int, message: str = "") -> None:
         self.progress.setValue(max(0, min(100, value)))
@@ -809,9 +845,7 @@ class MainWindow(QMainWindow):
         )
         if not name:
             return
-        target = Path(name)
-        if target.suffix.lower() != ".mid":
-            target = target.with_suffix(".mid")
+        target = ensure_midi_suffix(Path(name))
         self.save_bundle(options, target)
 
     def save_bundle(self, options: export.ExportOptions, target: Path) -> dict:

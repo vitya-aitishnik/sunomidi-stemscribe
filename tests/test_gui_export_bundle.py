@@ -225,3 +225,110 @@ def test_per_track_only_in_final_variant(tmp_path: Path, project: Path) -> None:
     assert sorted(p.name for p in (dest / "midi").glob("*.mid")) == ["bass.mid"]
     assert not (dest / "song-initial.mid").exists()
     assert not (dest / "stems").exists()
+
+
+# --- надёжность экспорта: samefile, оригиналы, имена, ошибки -------------------
+
+
+def test_export_into_source_project_skips_identical_copies(tmp_path: Path, project: Path) -> None:
+    """Экспорт в каталог источников не падает на samefile и не портит оригиналы."""
+    before = {path: path.read_bytes() for path in project.rglob("*") if path.is_file()}
+    result = export_bundle(
+        project, "song-edited.mid", NOTES, muted_stems=set(), tempo=90.0,
+        programs={"bass": 40}, source_project=project,
+        opened_midi=project / "midi" / "song.mid",
+        options=ExportOptions(variant=VARIANT_ALL, descriptions=True),
+    )
+    assert (project / "song-edited.mid").is_file()
+    reason = " ".join(result["skipped"])
+    assert "совпадает" in reason
+    assert any("стема" in item for item in result["skipped"])
+    assert any("meta.json" in item for item in result["skipped"])
+    for path, data in before.items():
+        assert path.read_bytes() == data, f"оригинал изменён: {path}"
+
+
+def test_per_track_edited_tracks_do_not_overwrite_originals_in_project(
+    tmp_path: Path, project: Path
+) -> None:
+    """Per-track из правки в каталоге проекта пишется с другим именем."""
+    original = (project / "midi" / "bass.mid").read_bytes()
+    notes = [ExportNote("bass", 64, 0.0, 1.0)]
+    result = export_bundle(
+        project, "edited.mid", notes, source_project=project,
+        opened_midi=project / "midi" / "song.mid",
+        options=ExportOptions(variant=VARIANT_FINAL, per_track_midi=True),
+    )
+    assert (project / "midi" / "bass.mid").read_bytes() == original
+    edited = project / "midi" / "bass-edited.mid"
+    assert edited.is_file()
+    loaded = pretty_midi.PrettyMIDI(str(edited))
+    assert loaded.instruments[0].notes[0].pitch == 64
+    assert any("не перезаписан" in item for item in result["skipped"])
+    assert "midi/bass-edited.mid" in result["written"]
+
+
+def test_per_track_filenames_are_sanitized(tmp_path: Path) -> None:
+    """Стемы с ``../`` и недопустимыми символами не уводят файлы наружу."""
+    from sunomidi_stemscribe.gui.export import safe_filename
+
+    assert safe_filename("../evil") == "_evil"
+    assert safe_filename("a/b") == "a_b"
+    assert safe_filename("..") == "track"
+    assert safe_filename('drums:hat?*') == "drums_hat__"
+
+    dest = tmp_path / "export"
+    stems = ["../evil", "a/b", 'drums:hat?*', "ok"]
+    notes = [ExportNote(stem, 60, 0.0, 0.5) for stem in stems]
+    result = export_bundle(
+        dest, "out.mid", notes,
+        options=ExportOptions(variant=VARIANT_FINAL, per_track_midi=True),
+    )
+    midi_dir = dest / "midi"
+    files = sorted(path.name for path in midi_dir.glob("*.mid"))
+    assert files == sorted(["_evil.mid", "a_b.mid", "drums_hat__.mid", "ok.mid"])
+    for path in midi_dir.glob("*.mid"):
+        assert path.resolve().parent == midi_dir.resolve()
+    assert not (tmp_path / "evil.mid").exists()
+    assert not (tmp_path / "midi").exists()
+    assert len(result["written"]) == 5
+
+
+def test_per_track_write_error_goes_to_skipped_and_other_tracks_still_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OSError на одной дорожке не обрывает экспорт: причина в skipped."""
+    import sunomidi_stemscribe.gui.export as export_module
+
+    original = export_module.write_midi
+
+    def flaky(path: Path, notes, *args, **kwargs):
+        if path.name == "bass.mid":
+            raise OSError("диск переполнен")
+        return original(path, notes, *args, **kwargs)
+
+    monkeypatch.setattr(export_module, "write_midi", flaky)
+    notes = [ExportNote("bass", 40, 0.0, 1.0), ExportNote("guitar", 60, 0.0, 1.0)]
+    result = export_bundle(
+        tmp_path / "export", "out.mid", notes,
+        options=ExportOptions(variant=VARIANT_FINAL, per_track_midi=True),
+    )
+    assert (tmp_path / "export" / "midi" / "guitar.mid").is_file()
+    assert any("bass" in item and "не записан" in item for item in result["skipped"])
+
+
+def test_per_stem_midi_with_wrong_instrument_count_is_logged_in_skipped(
+    tmp_path: Path, project: Path
+) -> None:
+    """Пер-стем файл с числом инструментов != 1 пропускается с записью в лог."""
+    _write_midi(project / "midi" / "duo.mid", [
+        _instrument("lead", 60, 0),
+        _instrument("pad", 64, 0),
+    ])
+    result = export_bundle(
+        tmp_path / "export", "edited.mid", NOTES, muted_stems=set(),
+        source_project=project, opened_midi=project / "midi" / "song.mid",
+        options=ExportOptions(variant=VARIANT_ALL),
+    )
+    assert any("duo.mid" in item and "инструментов 2" in item for item in result["skipped"])
+    assert not (tmp_path / "export" / "midi" / "duo.mid").exists()

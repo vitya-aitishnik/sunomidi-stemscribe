@@ -22,10 +22,12 @@ WAV стандартным ``wave`` и проигрываются ``winsound.Pla
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -321,6 +323,27 @@ def write_wav(path: Path | str, pcm: Any, sample_rate: int = SAMPLE_RATE) -> Pat
 # --- бэкенды звука ------------------------------------------------------------
 
 
+def trim_wav(source: Path | str, offset: float, sample_rate: int = SAMPLE_RATE) -> Path:
+    """Копия WAV без первых ``offset`` секунд — старт с середины файла.
+
+    ``winsound.PlaySound`` не умеет seeking, поэтому для старта loop-региона с
+    позиции, чуть ушедшей вперёд, режем PCM заранее (стандартный ``wave``).
+    """
+    import wave  # noqa: PLC0415 - стандартная библиотека рядом с записью
+
+    source_path = Path(source)
+    target = source_path.with_name(f"{source_path.stem}-off{int(round(offset * 1000))}ms.wav")
+    with wave.open(str(source_path), "rb") as src:
+        params = src.getparams()
+        frame_bytes = src.getsampwidth() * src.getnchannels()
+        skip_frames = max(0, int(round(float(offset) * src.getframerate())))
+        frames = src.readframes(src.getnframes())
+    with wave.open(str(target), "wb") as dst:
+        dst.setparams(params)
+        dst.writeframes(frames[skip_frames * frame_bytes:])
+    return target
+
+
 class NullBackend:
     """Беззвучный бэкенд: запоминает, что играли, и ничего не проигрывает."""
 
@@ -328,11 +351,13 @@ class NullBackend:
 
     def __init__(self) -> None:
         self.played: list[Path] = []
+        self.offsets: list[float] = []
         self.stops = 0
 
-    def play_file(self, path: Path) -> None:
-        """Запомнить запущенный файл."""
+    def play_file(self, path: Path, offset: float = 0.0) -> None:
+        """Запомнить запущенный файл и позицию старта внутри него."""
         self.played.append(Path(path))
+        self.offsets.append(float(offset))
 
     def stop(self) -> None:
         """Запомнить остановку."""
@@ -344,12 +369,19 @@ class WinsoundBackend:
 
     needs_audio = True
 
-    def play_file(self, path: Path) -> None:
-        """Запустить WAV без ожидания конца (флаг SND_ASYNC)."""
+    def play_file(self, path: Path, offset: float = 0.0) -> None:
+        """Запустить WAV без ожидания конца (флаг SND_ASYNC).
+
+        При ``offset > 0`` (loop-переход) PlaySound не умеет начинать с
+        середины — режем файл и играем копию, чтобы звук совпал с позицией.
+        """
         import winsound  # noqa: PLC0415 - есть только на Windows  # type: ignore[import-not-found]
 
+        play_path = Path(path)
+        if offset > 0:
+            play_path = trim_wav(play_path, offset)
         winsound.PlaySound(
-            str(path),
+            str(play_path),
             winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
         )
 
@@ -375,10 +407,17 @@ def default_backend() -> NullBackend | WinsoundBackend:
 class Player:
     """Транспорт: позиция, play/stop, loop с переходом на начало региона.
 
-    Звук разбит на два отрезка: сначала играется ``[позиция, конец_loop]``,
-    затем при достижении конца региона запускается заранее (или заново)
-    отрендеренный ``[начало_loop, конец_loop]``.  Позиция считается по
-    переданным часам ``clock``, поэтому тесты подменяют их и не спят.
+    Звук разбит на отрезки: сначала играется ``[позиция, конец_loop]``,
+    затем при достижении конца региона — ``[начало_loop, конец_loop]`` с
+    офсетом, соответствующим ушедшей вперёд позиции.  Синтез и запись WAV
+    идут в фоновом потоке (``threading.Thread``, без Qt), а якорь позиции
+    ставится только после фактического старта звука — поэтому плотная песня
+    не морозит интерфейс и playhead не убегает от звука.  Готовые отрезки
+    кэшируются по нотам, mute/solo, программам, ударным и региону.
+
+    Позиция считается по переданным часам ``clock``, поэтому тесты подменяют
+    их и не спят; :meth:`wait_for_render` ждёт фоновый рендер там, где он
+    нужен тесту.
     """
 
     def __init__(
@@ -394,6 +433,7 @@ class Player:
         self._clock = clock or time.monotonic
         self._workdir: Path | None = Path(workdir) if workdir is not None else None
         self._notes: list[Any] = []
+        self._notes_sig: tuple = ()
         self._duration = 0.0
         self._programs: dict[str, int] = {}
         self._drums: set[str] = set()
@@ -406,9 +446,28 @@ class Player:
         self._playing = False
         self._anchor_clock = 0.0
         self._anchor_pos = 0.0
-        self._loop_wav: Path | None = None
+        self._pending = False
+        self._generation = 0
+        self._cache: dict[str, Path] = {}
+        self._render_thread: threading.Thread | None = None
+        self._lock = threading.RLock()
 
     # --- настройка -------------------------------------------------------
+
+    @staticmethod
+    def _notes_signature(notes: Sequence[Any]) -> tuple:
+        """Устойчивая подпись нот для ключа кэша рендера."""
+        return tuple(
+            (
+                str(getattr(note, "stem", "")),
+                int(note.pitch),
+                round(float(note.start), 6),
+                round(float(note.end), 6),
+                int(getattr(note, "velocity", 100)),
+                bool(getattr(note, "hidden", False)),
+            )
+            for note in notes
+        )
 
     def set_notes(
         self,
@@ -419,41 +478,86 @@ class Player:
         drums: Iterable[str] = (),
     ) -> None:
         """Задать ноты и параметры дорожек (программы, ударные)."""
-        self._notes = list(notes)
-        computed = max((float(note.end) for note in self._notes), default=0.0)
-        self._duration = max(float(duration) if duration is not None else computed, computed, 0.001)
-        self._position = min(self._position, self._duration)
-        self._programs = dict(programs or {})
-        self._drums = set(drums)
-        self._loop_wav = None
+        with self._lock:
+            new_notes = list(notes)
+            signature = self._notes_signature(new_notes)
+            computed = max((float(note.end) for note in new_notes), default=0.0)
+            new_duration = max(
+                float(duration) if duration is not None else computed, computed, 0.001
+            )
+            new_programs = dict(programs or {})
+            new_drums = set(drums)
+            changed = (
+                signature != self._notes_sig
+                or new_programs != self._programs
+                or new_drums != self._drums
+            )
+            if not changed and abs(new_duration - self._duration) < 1e-9:
+                return
+            self._notes = new_notes
+            self._notes_sig = signature
+            self._duration = new_duration
+            self._position = min(self._position, self._duration)
+            self._programs = new_programs
+            self._drums = new_drums
+            if changed:
+                self._cache.clear()
 
     def set_programs(self, programs: Mapping[str, int]) -> None:
-        """Сменить GM-программы дорожек (на следующий запуск звука)."""
-        self._programs = dict(programs)
-        self._loop_wav = None
+        """Сменить GM-программы дорожек; при игре — перезапуск с той же позиции."""
+        with self._lock:
+            new_programs = dict(programs)
+            if new_programs == self._programs:
+                return
+            self._programs = new_programs
+            self._cache.clear()
+            if self._playing:
+                self._restart_from(self.position())
 
     def set_muted(self, stems: Iterable[str]) -> None:
-        """Дорожки, которые не звучат (mute)."""
-        self._muted = set(stems)
-        self._loop_wav = None
+        """Дорожки, которые не звучат (mute); при игре — перезапуск с новой позиции."""
+        with self._lock:
+            new_muted = set(stems)
+            if new_muted == self._muted:
+                return
+            self._muted = new_muted
+            self._cache.clear()
+            if self._playing:
+                self._restart_from(self.position())
 
     def set_solo(self, stems: Iterable[str]) -> None:
-        """Соло-дорожки: если непусто, звучат только они."""
-        self._solo = set(stems)
-        self._loop_wav = None
+        """Соло-дорожки: если непусто, звучат только они; при игре — перезапуск."""
+        with self._lock:
+            new_solo = set(stems)
+            if new_solo == self._solo:
+                return
+            self._solo = new_solo
+            self._cache.clear()
+            if self._playing:
+                self._restart_from(self.position())
 
     def set_loop(self, start: float | None, end: float | None, enabled: bool = True) -> None:
         """Регион повтора; невалидный регион (конец ≤ начала) выключает loop."""
-        valid = start is not None and end is not None and float(end) > float(start) + 1e-9
-        if valid:
-            self._loop_start = max(0.0, float(start))
-            self._loop_end = min(float(end), self._duration)
-            self._loop_enabled = bool(enabled) and self._loop_end > self._loop_start
-        else:
-            self._loop_start = None
-            self._loop_end = None
-            self._loop_enabled = False
-        self._loop_wav = None
+        with self._lock:
+            valid = start is not None and end is not None and float(end) > float(start) + 1e-9
+            if valid:
+                new_start = max(0.0, float(start))
+                new_end = min(float(end), self._duration)
+                new_enabled = bool(enabled) and new_end > new_start
+            else:
+                new_start = None
+                new_end = None
+                new_enabled = False
+            if (
+                new_start == self._loop_start
+                and new_end == self._loop_end
+                and new_enabled == self._loop_enabled
+            ):
+                return
+            self._loop_start = new_start
+            self._loop_end = new_end
+            self._loop_enabled = new_enabled
+            self._cache.clear()
 
     def loop(self) -> tuple[float, float, bool]:
         """Текущий регион loop: ``(начало, конец, включён)``."""
@@ -475,69 +579,198 @@ class Player:
 
     def position(self) -> float:
         """Текущая позиция в секундах (с учётом хода времени)."""
-        if self._playing:
-            self._advance(self._clock())
-        return self._position
+        with self._lock:
+            if self._playing:
+                self._advance(self._clock())
+            return self._position
 
     def is_playing(self) -> bool:
-        """Идёт ли воспроизведение."""
+        """Идёт ли воспроизведение (включая фоновый рендер первого отрезка)."""
         return self._playing
 
     def set_position(self, seconds: float) -> float:
         """Переставить playhead; при игре звук перезапускается с новой точки."""
-        target = max(0.0, min(float(seconds), self._duration))
-        self._position = target
-        if self._playing:
-            self._restart_from(target)
-        return self._position
+        with self._lock:
+            target = max(0.0, min(float(seconds), self._duration))
+            self._position = target
+            if self._playing:
+                self._restart_from(target)
+            return self._position
 
     def play(self, start: float | None = None) -> bool:
         """Начать (или перезапустить) с позиции ``start``; ``False`` без нот."""
-        if start is not None:
-            self._position = max(0.0, min(float(start), self._duration))
-        if not self._notes:
-            return False
-        if self._position >= self._duration - 1e-6:
-            at_loop = self._loop_active() and self._loop_start is not None
-            self._position = self._loop_start if at_loop else 0.0
-        self._restart_from(self._position)
-        return True
+        with self._lock:
+            if start is not None:
+                self._position = max(0.0, min(float(start), self._duration))
+            if not self._notes:
+                return False
+            if self._position >= self._duration - 1e-6:
+                at_loop = self._loop_active() and self._loop_start is not None
+                self._position = self._loop_start if at_loop else 0.0
+            self._restart_from(self._position)
+            return True
 
     def _restart_from(self, position: float) -> None:
-        self.backend.stop()
-        self._position = position
-        self._anchor_pos = position
-        self._anchor_clock = self._clock()
-        self._playing = True
-        segment_end = self._play_end(position)
-        self._start_audio(position, segment_end, "segment.wav", cache=False)
+        """Остановить звук и запустить новый отрезок с ``position``."""
+        with self._lock:
+            self._generation += 1
+            generation = self._generation
+            self.backend.stop()
+            self._position = position
+            self._anchor_pos = position
+            self._anchor_clock = self._clock()
+            self._playing = True
+            self._pending = False
+            segment_end = self._play_end(position)
+            self._request_audio(position, position, segment_end, "segment.wav",
+                                offset=0.0, generation=generation)
 
     def _play_end(self, position: float) -> float:
         if self._loop_active() and self._loop_end is not None and position < self._loop_end:
             return self._loop_end
         return self._duration
 
-    def _start_audio(self, start: float, end: float, name: str, *, cache: bool) -> None:
-        """Отрендерить отрезок (если бэкенду нужен файл) и запустить его."""
-        if cache and self._loop_wav is not None and self._loop_wav.is_file():
-            path = self._loop_wav
-        else:
-            path = self._workdir_path() / name
-            if getattr(self.backend, "needs_audio", True) and end > start:
-                pcm = synthesize(
-                    self._notes,
-                    start=start,
-                    end=end,
-                    muted=self._muted,
-                    solo=self._solo,
-                    programs=self._programs,
-                    drums=self._drums,
-                    sample_rate=self.sample_rate,
-                )
-                write_wav(path, pcm, self.sample_rate)
-            if cache:
-                self._loop_wav = path
+    def _cache_key(self, start: float, end: float) -> str:
+        """Ключ кэша: ноты + mute/solo + программы + ударные + регион."""
+        payload = (
+            self._notes_sig,
+            tuple(sorted(self._muted)),
+            tuple(sorted(self._solo)),
+            tuple(sorted((str(k), int(v)) for k, v in self._programs.items())),
+            tuple(sorted(self._drums)),
+            round(float(start), 6),
+            round(float(end), 6),
+            self.sample_rate,
+        )
+        return hashlib.sha1(repr(payload).encode("utf-8")).hexdigest()
+
+    def _request_audio(
+        self,
+        anchor_pos: float,
+        start: float,
+        end: float,
+        name: str,
+        *,
+        offset: float,
+        generation: int,
+    ) -> None:
+        """Запустить звук отрезка ``[start, end)``, при промахе кэша — в потоке.
+
+        Якорь позиции ставится после фактического старта звука (в
+        :meth:`_play_and_anchor`), поэтому пока идёт синтез, playhead стоит
+        на месте, а не убегает вперёд от ещё не сыгранного звука.
+        """
+        with self._lock:
+            key = self._cache_key(start, end)
+            cached = self._cache.get(key)
+            if cached is not None and cached.is_file():
+                self._play_and_anchor(cached, offset, anchor_pos, generation)
+                return
+            if not getattr(self.backend, "needs_audio", True):
+                path = self._workdir_path() / name
+                self._play_and_anchor(path, offset, anchor_pos, generation)
+                return
+            path = self._workdir_path() / f"{Path(name).stem}-{key[:12]}.wav"
+            snapshot = (
+                list(self._notes),
+                set(self._muted),
+                set(self._solo),
+                dict(self._programs),
+                set(self._drums),
+                start,
+                end,
+            )
+            self._pending = True
+            thread = threading.Thread(
+                target=self._render_worker,
+                args=(key, path, snapshot, generation, anchor_pos, offset),
+                daemon=True,
+                name="stemscribe-render",
+            )
+            self._render_thread = thread
+            thread.start()
+
+    def _render_worker(
+        self,
+        key: str,
+        path: Path,
+        snapshot: tuple,
+        generation: int,
+        anchor_pos: float,
+        offset: float,
+    ) -> None:
+        """Фон: синтезировать отрезок, записать WAV и (если актуально) запустить."""
+        notes, muted, solo, programs, drums, start, end = snapshot
+        try:
+            pcm = synthesize(
+                notes,
+                start=start,
+                end=end,
+                muted=muted,
+                solo=solo,
+                programs=programs,
+                drums=drums,
+                sample_rate=self.sample_rate,
+            )
+            temp = path.with_name(f".{path.name}.{generation}.tmp")
+            write_wav(temp, pcm, self.sample_rate)
+            os.replace(temp, path)
+        except BaseException:  # noqa: BLE001 - ошибка фонового рендера не должна ронять поток
+            with self._lock:
+                self._clear_render_thread()
+                if generation == self._generation:
+                    self._pending = False
+                    self._playing = False
+            return
+        with self._lock:
+            self._cache[key] = path
+            self._clear_render_thread()
+            if generation != self._generation:
+                return
+            self._play_and_anchor(path, offset, anchor_pos, generation)
+
+    def _clear_render_thread(self) -> None:
+        """Снять ссылку на текущий поток, если это он и есть."""
+        if self._render_thread is threading.current_thread():
+            self._render_thread = None
+
+    def _play_and_anchor(
+        self,
+        path: Path,
+        offset: float,
+        anchor_pos: float,
+        generation: int,
+    ) -> None:
+        """Запустить звук и только ПОСЛЕ старта привязать к нему позицию."""
+        if generation != self._generation:
+            return
+        self._play_backend(path, offset)
+        self._anchor_pos = anchor_pos
+        self._anchor_clock = self._clock()
+        self._position = anchor_pos
+        self._pending = False
+
+    def _play_backend(self, path: Path, offset: float) -> None:
+        """Передать файл бэкенду; старые бэкенды без ``offset`` — через обрезку."""
+        if offset > 0:
+            try:
+                self.backend.play_file(path, offset)
+                return
+            except TypeError:
+                trimmed = trim_wav(path, offset)
+                self.backend.play_file(trimmed)
+                return
         self.backend.play_file(path)
+
+    def wait_for_render(self, timeout: float = 5.0) -> bool:
+        """Дождаться фонового рендера (тесты и закрытие окна); ``True`` — готово."""
+        with self._lock:
+            thread = self._render_thread
+        if thread is not None:
+            thread.join(timeout)
+        with self._lock:
+            alive = self._render_thread is not None and self._render_thread.is_alive()
+            return not alive and not self._pending
 
     def _workdir_path(self) -> Path:
         if self._workdir is None:
@@ -547,19 +780,27 @@ class Player:
 
     def stop(self) -> float:
         """Остановить воспроизведение, оставив playhead на текущем месте."""
-        if self._playing:
-            self._advance(self._clock())
-            self._playing = False
-            self.backend.stop()
-        return self._position
+        with self._lock:
+            if self._playing:
+                if not self._pending:
+                    self._advance(self._clock())
+                self._generation += 1
+                self._playing = False
+                self._pending = False
+                self.backend.stop()
+            return self._position
 
     def tick(self, now: float | None = None) -> float:
         """Продвинуть транспорт до ``now`` (по умолчанию — часы плеера)."""
-        if self._playing:
-            self._advance(self._clock() if now is None else float(now))
-        return self._position
+        with self._lock:
+            if self._playing:
+                self._advance(self._clock() if now is None else float(now))
+            return self._position
 
     def _advance(self, now: float) -> None:
+        if self._pending:
+            self._position = self._anchor_pos
+            return
         elapsed = max(0.0, float(now) - self._anchor_clock)
         position = self._anchor_pos + elapsed
         if self._loop_active() and self._loop_start is not None and self._loop_end is not None:
@@ -567,10 +808,15 @@ class Player:
             if self._anchor_pos < loop_end and position >= loop_end:
                 length = loop_end - loop_start
                 wrapped = loop_start + (position - loop_start) % length
+                self._generation += 1
+                generation = self._generation
                 self._position = wrapped
                 self._anchor_pos = wrapped
                 self._anchor_clock = float(now)
-                self._start_audio(loop_start, loop_end, "loop.wav", cache=True)
+                self._request_audio(
+                    wrapped, loop_start, loop_end, "loop.wav",
+                    offset=wrapped - loop_start, generation=generation,
+                )
                 return
             self._position = min(position, loop_end) if self._anchor_pos < loop_end else position
             if self._position >= self._duration:
@@ -585,16 +831,25 @@ class Player:
     def _finish(self) -> None:
         self._position = self._duration
         self._playing = False
+        self._pending = False
         self._anchor_pos = self._position
         self._anchor_clock = self._clock()
         self.backend.stop()
 
     def cleanup(self) -> None:
         """Удалить временные WAV-файлы проигрывания."""
+        with self._lock:
+            self._generation += 1
+            self._pending = False
+            self._playing = False
+            thread = self._render_thread
+            self._render_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(1.0)
         if self._workdir is not None and self._workdir.exists():
             shutil.rmtree(self._workdir, ignore_errors=True)
         self._workdir = None
-        self._loop_wav = None
+        self._cache.clear()
 
 
 __all__ = [
@@ -614,5 +869,6 @@ __all__ = [
     "render_note_array",
     "synthesize",
     "timbre_for",
+    "trim_wav",
     "write_wav",
 ]
